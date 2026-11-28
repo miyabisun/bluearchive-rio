@@ -1,8 +1,8 @@
 //! Reading the battle record (戦闘履歴) from a screen: every part is read right or the
-//! record is not read at all. The fixtures are a 2370×1333 window's records, blacked out
-//! around the parts read; other window sizes are drawn from them. They show players' names,
-//! so the repository does not hold them: they lie in `tests/fixtures/` where Rio is
-//! developed, and these tests fail without them.
+//! record is not read at all. The fixtures are a 2370×1333 window's records (`off-cut` a
+//! 2354×1324 window's), blacked out around the parts read; other window sizes are drawn
+//! from them. They show players' names, so the repository does not hold them: they lie in
+//! `tests/fixtures/` where Rio is developed, and these tests fail without them.
 
 use bluearchive_rio::history::{Battle, Fighter, Party, Plate, Reader};
 use image::{Rgb, RgbImage, imageops};
@@ -39,6 +39,13 @@ fn lost() -> RgbImage {
 /// left. ツクヨ's icon is drawn smaller than the others' and 3 pixels right of their place.
 fn attacked() -> RgbImage {
     screen("attacked")
+}
+
+/// A battle the other fixtures' attacker attacked and won, on a 2354×1324 window as the
+/// game drew it (2026-11-29): the "6" of the damage "16191" lies a quarter of a pixel off
+/// the place its reference was cut at, across and down.
+fn off_cut() -> RgbImage {
+    screen("off-cut")
 }
 
 /// A screen as a window `width` wide draws it.
@@ -190,6 +197,31 @@ fn assert_the_attack_lost(battle: &Battle, width: u32) {
     assert_eq!(battle.defender.team, defense, "the defense, at {width}");
 }
 
+/// The record of the 2354×1324 window: ハスミ（水着）, ホシノ, マリナ, ケイ with イロハ and
+/// ミチル（ドレス） attacked ヒフミ（レーシング）, エイミ, ユウカ, イオリ with イロハ and
+/// ミチル（ドレス）, and won.
+fn assert_the_off_cut(battle: &Battle, width: u32) {
+    assert!(battle.attacker_won, "the attacker won, at {width}");
+    let attack = team([
+        (10124, 1_817_268),
+        (10005, 16191),
+        (10037, 233_213),
+        (10135, 288_879),
+        (20016, 1_859_315),
+        (20053, 0),
+    ]);
+    let defense = team([
+        (10153, 155_650),
+        (10001, 240_152),
+        (13010, 242_613),
+        (10006, 459_401),
+        (20016, 135_466),
+        (20053, 0),
+    ]);
+    assert_eq!(battle.attacker.team, attack, "the attack, at {width}");
+    assert_eq!(battle.defender.team, defense, "the defense, at {width}");
+}
+
 /// Every window size reads a screen as `check` has it or does not read it, and the sizes
 /// of `READ` do read it.
 fn assert_at_other_sizes(screen: &RgbImage, check: fn(&Battle, u32)) {
@@ -223,6 +255,7 @@ fn other_window_sizes_read_the_same_or_nothing() {
     assert_at_other_sizes(&defended(), assert_the_defense);
     assert_at_other_sizes(&lost(), assert_the_defeat);
     assert_at_other_sizes(&attacked(), assert_the_attack_lost);
+    assert_at_other_sizes(&off_cut(), assert_the_off_cut);
 }
 
 #[test]
@@ -296,6 +329,13 @@ fn an_attack_lost_is_read_with_an_icon_off_its_place() {
         !plate(&battle.defender).same(&plate(&named.defender)),
         "another defender"
     );
+}
+
+#[test]
+fn a_digit_a_quarter_pixel_off_its_cut_is_read() {
+    let battle = Reader::new().read(&off_cut()).expect("the record reads");
+    assert_the_off_cut(&battle, 2354);
+    assert!(battle.user_attacked, "the sword on the left");
 }
 
 #[test]

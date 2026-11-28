@@ -336,10 +336,41 @@ const FINE: u32 = 4;
 /// A label's digits are white from this brightness.
 const WHITE: u8 = 200;
 
+/// A digit's place is found by the middle and the rows of its white, which a shade moves:
+/// about every other digit is cut a `FINE`th of a pixel off the place its reference was
+/// cut at. So the cuts next to its place are compared as well, and each reference counts
+/// at the nearest of them (as a face is looked for about its place). Measured on
+/// 2026-11-29 on a 2354×1324 window: the "6" of "16191" lay 13.2 from its reference at its
+/// place, where the "8" lay 19.5, and 7.2 a quarter of a pixel left and down. Over six
+/// screens drawn 1500 to 2370 wide, every 3 pixels, 29 of 1747 were not read for a digit
+/// short of its lead at its place alone (none read wrong); with the cuts about it all are
+/// read, a digit 10.0 at most from its reference and half as far as from the next at most.
+const ABOUT: [(i64, i64); 8] = [
+    (-1, -1),
+    (0, -1),
+    (1, -1),
+    (-1, 0),
+    (1, 0),
+    (-1, 1),
+    (0, 1),
+    (1, 1),
+];
+
 /// The digits of the damage label over a side's `slot` (0 to 5), each brought to
-/// `DIGIT_SIZE`, for `make_refs` and the reader. The label is the one dark thing in its
-/// column: the bars are red and blue.
+/// `DIGIT_SIZE` and cut at its place, for `make_refs`.
 pub fn digit_cells(frame: &RgbImage, right: bool, slot: usize) -> Option<Vec<GrayImage>> {
+    let cuts = digit_cuts(frame, right, slot)?;
+    Some(
+        cuts.into_iter()
+            .map(|mut cuts| cuts.swap_remove(0))
+            .collect(),
+    )
+}
+
+/// The cuts of each digit of the damage label over a side's `slot`: the one at its place
+/// first, then those `ABOUT` it that lie in the label. The label is the one dark thing in
+/// its column: the bars are red and blue.
+fn digit_cuts(frame: &RgbImage, right: bool, slot: usize) -> Option<Vec<Vec<GrayImage>>> {
     let sheet = Sheet::of(frame)?;
     let middle = FACE.0 + slot as f32 * FACE_STEP;
     let column = sheet.crop(
@@ -407,16 +438,23 @@ pub fn digit_cells(frame: &RgbImage, right: bool, slot: usize) -> Option<Vec<Gra
             }
             let x = across / white - step / 2.0;
             let (width, height) = (step.round() as u32, tall.round() as u32);
-            let inside = white > 0.0
-                && x >= 0.0
-                && y >= 0.0
-                && x.round() as u32 + width <= fine.width()
-                && y.round() as u32 + height <= fine.height();
-            inside.then(|| {
-                let cell =
-                    imageops::crop_imm(&fine, x.round() as u32, y.round() as u32, width, height);
-                imageops::resize(&*cell, DIGIT_SIZE.0, DIGIT_SIZE.1, FilterType::Triangle)
-            })
+            let found = white > 0.0 && x >= 0.0 && y >= 0.0;
+            let (x, y) = (x.round() as i64, y.round() as i64);
+            let cut = |(across, down): (i64, i64)| {
+                let (x, y) = (x + across, y + down);
+                let inside = found
+                    && x >= 0
+                    && y >= 0
+                    && x as u32 + width <= fine.width()
+                    && y as u32 + height <= fine.height();
+                inside.then(|| {
+                    let cell = imageops::crop_imm(&fine, x as u32, y as u32, width, height);
+                    imageops::resize(&*cell, DIGIT_SIZE.0, DIGIT_SIZE.1, FilterType::Triangle)
+                })
+            };
+            let mut cuts = vec![cut((0, 0))?];
+            cuts.extend(ABOUT.into_iter().filter_map(cut));
+            Some(cuts)
         })
         .collect()
 }
@@ -841,13 +879,16 @@ impl Reader {
 
     /// The damage on the label over a side's `slot`.
     fn damage(&self, frame: &RgbImage, right: bool, slot: usize) -> Option<u32> {
-        let cells = digit_cells(frame, right, slot)?;
+        let cells = digit_cuts(frame, right, slot)?;
         let mut damage = 0u32;
-        for (at, cell) in cells.iter().enumerate() {
-            let digit = clear(
-                self.digits.iter().map(|known| distance(cell, known)),
-                DIGIT_NEAR,
-            )? as u32;
+        for (at, cuts) in cells.iter().enumerate() {
+            // Each reference at the nearest of the digit's cuts.
+            let nearest = |known: &GrayImage| {
+                cuts.iter()
+                    .map(|cell| distance(cell, known))
+                    .fold(f32::MAX, f32::min)
+            };
+            let digit = clear(self.digits.iter().map(nearest), DIGIT_NEAR)? as u32;
             // A number does not start with 0.
             if at == 0 && digit == 0 && cells.len() > 1 {
                 return None;
