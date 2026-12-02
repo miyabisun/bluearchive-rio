@@ -15,7 +15,8 @@
 //! once from Aoi's glyph bank, and a letter cut from the screen Rio reads lies nearer
 //! than one cut from Aoi's, most of all a kanji in a smaller window. (`standby-apart.png`
 //! and `standby-empty.png` give none: the tests read them with letters they had no part
-//! in.) The words of a place nobody stands in are those of `standby-empty.png`.
+//! in.) The words of a place nobody stands in are those of `standby-empty.png`, and what
+//! the button of a screen turned to the specials says is cut from `standby-special.png`.
 //!
 //! The letters of the time a row of the list of records tells ("5分前") are cut from the
 //! rows of `tests/fixtures/list.png`, `list-scrolled.png` and `list-days.png`. Those rows
@@ -318,6 +319,11 @@ fn main() {
         .expect("the fixture")
         .to_rgb8();
     save(standby::vacant_shape(&empty, 3), "standby-empty");
+    // "SPECIAL", what the button at the lower left says on a screen turned to the specials.
+    let turned = image::open("tests/fixtures/standby-special.png")
+        .expect("the fixture")
+        .to_rgb8();
+    save(standby::turn_shape(&turned), "standby-special");
 
     // The game's letters: those kept, and those of the attack screens' names at the widths
     // the digits are drawn at and at their own. A letter is taken only from a name that

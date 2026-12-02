@@ -338,8 +338,9 @@ pub struct Standing {
 }
 
 impl Standing {
-    /// The team a frame's attack screen shows, or `None` for any other screen.
-    pub fn read(&mut self, reader: &Reader, frame: &RgbImage) -> Option<Team> {
+    /// The team a frame's attack screen shows, and whether the screen is turned to the
+    /// specials; `None` for any other screen.
+    pub fn read(&mut self, reader: &Reader, frame: &RgbImage) -> Option<(Team, bool)> {
         self.sight.read(reader, frame)
     }
 
@@ -347,12 +348,27 @@ impl Standing {
     /// against the opponent (none where no attack is chosen: Rio picks none), and a line
     /// for the trail when the team, the attack or how the one stands to the other is not
     /// what was written down last. A student is the attack's by name: a student in two
-    /// forms has two ids and one name.
-    pub fn see(&mut self, team: &Team, attack: Option<[i64; 6]>) -> (Vec<Mark>, Option<String>) {
+    /// forms has two ids and one name. A screen `turned` to the specials tells no team:
+    /// the button that turns it back is marked instead.
+    pub fn see(
+        &mut self,
+        team: &Team,
+        turned: bool,
+        attack: Option<[i64; 6]>,
+    ) -> (Vec<Mark>, Option<String>) {
         let attack = attack.map(|attack| attack.map(|student| name::names().told_as(student)));
-        let stand = attack.map(|attack| guide::stand(team, attack));
-        let marks = attack.map_or_else(Vec::new, |attack| guide::for_standby(team, attack));
-        let line = format!("standby: team {team:?}; attack {attack:?}; {stand:?}");
+        let (marks, line) = if turned {
+            (
+                attack.map_or_else(Vec::new, |_| guide::for_turned()),
+                format!("standby: turned to the specials; attack {attack:?}"),
+            )
+        } else {
+            let stand = attack.map(|attack| guide::stand(team, attack));
+            (
+                attack.map_or_else(Vec::new, |attack| guide::for_standby(team, attack)),
+                format!("standby: team {team:?}; attack {attack:?}; {stand:?}"),
+            )
+        };
         let changed = self.told.as_ref() != Some(&line);
         if changed {
             self.told = Some(line.clone());
@@ -667,13 +683,14 @@ fn run(
             Some(_) => None,
         };
         match &team {
-            Some(team) => {
+            Some((team, turned)) => {
                 screen = Some(Screen::Standby);
                 let chosen = chosen.lock().unwrap_or_else(PoisonError::into_inner);
                 let choice = counselled
                     .as_ref()
                     .and_then(|opponent| chosen.as_ref().filter(|choice| choice.of(opponent)));
-                let (told, line) = standing.see(team, choice.and_then(|choice| choice.attack));
+                let attack = choice.and_then(|choice| choice.attack);
+                let (told, line) = standing.see(team, *turned, attack);
                 marks = told;
                 if let Some(line) = line {
                     trail.note(clock(), line);
@@ -938,16 +955,16 @@ mod tests {
         let mut standing = Standing::default();
         let team = [1, 2, 3, 4, 21, 22].map(Place::Student);
         // No attack chosen: nothing is marked; the team is written down, once.
-        let (marks, line) = standing.see(&team, None);
+        let (marks, line) = standing.see(&team, false, None);
         assert_eq!(marks, []);
         assert!(line.is_some_and(|line| line.contains("attack None")));
-        assert_eq!(standing.see(&team, None).1, None, "once");
+        assert_eq!(standing.see(&team, false, None).1, None, "once");
         // An attack chosen that has the last two strikers the other way round.
         let attack = Some([1, 2, 4, 3, 21, 22]);
-        let (marks, line) = standing.see(&team, attack);
+        let (marks, line) = standing.see(&team, false, attack);
         assert!(matches!(marks[..], [Mark::Swap(..), Mark::Note { .. }]));
         assert!(line.is_some_and(|line| line.contains("Swap(2, 3)")));
-        let (marks, line) = standing.see(&team, attack);
+        let (marks, line) = standing.see(&team, false, attack);
         assert_eq!(
             (marks.len(), line),
             (2, None),
@@ -955,7 +972,7 @@ mod tests {
         );
         // The two dragged onto each other.
         let dragged = [1, 2, 4, 3, 21, 22].map(Place::Student);
-        let (marks, line) = standing.see(&dragged, attack);
+        let (marks, line) = standing.see(&dragged, false, attack);
         let fits = |marks: &[Mark]| {
             matches!(
                 marks[..],
@@ -968,11 +985,34 @@ mod tests {
         assert!(fits(&marks) && line.is_some_and(|line| line.contains("Fits")));
         // Away from the screen and back: written down anew.
         standing.away();
-        assert!(standing.see(&dragged, attack).1.is_some());
+        assert!(standing.see(&dragged, false, attack).1.is_some());
         // ホシノ（臨戦） has two ids and one name: the attack's under either.
         let team = [10098, 2, 3, 4, 21, 22].map(Place::Student);
-        let (marks, _) = standing.see(&team, Some([10099, 2, 3, 4, 21, 22]));
+        let (marks, _) = standing.see(&team, false, Some([10099, 2, 3, 4, 21, 22]));
         assert!(fits(&marks), "{marks:?}");
+    }
+
+    #[test]
+    fn an_attack_screen_turned_to_the_specials_has_its_button_marked() {
+        use super::Standing;
+        use crate::{guide::Mark, standby::Place};
+        let mut standing = Standing::default();
+        // Turned to the specials the screen names no striker: nobody is told.
+        let nobody = [Place::Untold; 6];
+        let attack = Some([1, 2, 3, 4, 21, 22]);
+        // No attack chosen: nothing is marked, as on the screen that shows the strikers.
+        let (marks, line) = standing.see(&nobody, true, None);
+        assert_eq!(marks, []);
+        assert!(line.is_some_and(|line| line.contains("turned to the specials")));
+        // An attack chosen: the button that turns the screen back, and no words.
+        let (marks, line) = standing.see(&nobody, true, attack);
+        assert!(matches!(marks[..], [Mark::Pick(_)]), "{marks:?}");
+        assert!(line.is_some_and(|line| line.contains("turned to the specials")));
+        assert_eq!(standing.see(&nobody, true, attack).1, None, "written once");
+        // Turned back, with a name not read yet: nothing is told, and nothing marked.
+        let (marks, line) = standing.see(&nobody, false, attack);
+        assert_eq!(marks, []);
+        assert!(line.is_some_and(|line| !line.contains("turned")));
     }
 
     #[test]

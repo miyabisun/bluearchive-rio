@@ -696,10 +696,12 @@ pub struct Reader {
     pub(crate) front: GrayImage,
     /// "編成", the title of the dialog `formation` reads.
     pub(crate) forming: GrayImage,
-    /// "攻撃編成", the title of the screen `standby` reads, and the "STRIKER SLOT" of a
-    /// place of it nobody stands in.
+    /// "攻撃編成", the title of the screen `standby` reads, the "STRIKER SLOT" of a place
+    /// of it nobody stands in, and the "SPECIAL" its button says when it is turned to the
+    /// specials.
     pub(crate) standing: GrayImage,
     pub(crate) vacant: GrayImage,
+    pub(crate) turned: GrayImage,
 }
 
 impl Default for Reader {
@@ -742,6 +744,7 @@ impl Reader {
             forming: reference(include_bytes!("../data/formation.png")),
             standing: reference(include_bytes!("../data/standby.png")),
             vacant: reference(include_bytes!("../data/standby-empty.png")),
+            turned: reference(include_bytes!("../data/standby-special.png")),
             digits: (0..10)
                 .map(|digit| {
                     imageops::crop_imm(&digits, digit * DIGIT_SIZE.0, 0, DIGIT_SIZE.0, DIGIT_SIZE.1)

@@ -8,9 +8,13 @@
 //!
 //! Seen on the game that day: dragging a striker's figure onto another's changes the two
 //! strikers' places, and the plates stay as they are until the figure is let go; the
-//! specials cannot be dragged (a press on a special's picture moves its plate a little and
-//! opens the student's page); a notice (that the time to form the team is up) and the
-//! formation dialog lie over the screen and dim it, the title still showing.
+//! specials' pictures cannot be dragged (a press on one moves its plate a little and opens
+//! the student's page); a notice (that the time to form the team is up) and the
+//! formation dialog lie over the screen and dim it, the title still showing. The button at
+//! the lower left ("STRIKER" in red) turns the screen to the specials: they stand as
+//! figures then, on wider plates (and can be dragged onto each other, by the user's
+//! account), the strikers are four small pictures under them with no name, and the button
+//! says "SPECIAL" in blue. Turned so, the screen tells no team.
 
 use image::{
     GrayImage, Rgb, RgbImage,
@@ -19,7 +23,7 @@ use image::{
 
 use crate::{
     Squad,
-    history::{Area, INKED, LIKE, Reader, Sheet, TITLE_SIZE, ink, likeness, shape},
+    history::{Area, INKED, LIKE, Reader, Sheet, TITLE_SIZE, blue, ink, likeness, shape},
     name::{self, Ink},
 };
 
@@ -86,11 +90,29 @@ pub(crate) const FORM_BUTTON: Area = (2152.5, 235.5, 2303.5, 411.0);
 /// The band between the screen's top bar and the figures' heads, where nothing is written:
 /// the middle of words there, and how tall they are.
 pub(crate) const BAND: (f32, f32) = (196.0, 52.0);
+/// The button at the lower left that turns the screen between the strikers and the
+/// specials: its white plate with the key's hint ("Tab") that stands on the plate's top
+/// edge, and room for a frame around both (the hint begins 981.5 down, the plate ends
+/// 304 across and 1095.5 down). The screen's left edge is the plate's.
+pub(crate) const TURN_BUTTON: Area = (2.0, 968.0, 318.0, 1110.0);
+/// Where the button says what the screen is turned to, right of its two arrows: "STRIKER"
+/// in red or "SPECIAL" in blue (the letters reach 120 to 269 and 120 to 264 of a 2354 wide
+/// screen). And the size the letters' shape is compared at.
+pub(crate) const TURN: Area = (113.5, 1035.0, 278.0, 1077.5);
+const TURN_SIZE: (u32, u32) = (44, 12);
 
 /// The shape of the title's place, for `make_refs` and the reader.
 pub fn title_shape(frame: &RgbImage) -> Option<GrayImage> {
     let sheet = Sheet::of(frame)?;
     Some(shape(&sheet.crop(TITLE, 0.0)?, ink, TITLE_SIZE))
+}
+
+/// The shape of what the button at the lower left says, by how blue it is, for `make_refs`
+/// and the reader: "SPECIAL" is blue on the white plate, "STRIKER" red, which is no bluer
+/// than the plate.
+pub fn turn_shape(frame: &RgbImage) -> Option<GrayImage> {
+    let sheet = Sheet::of(frame)?;
+    Some(shape(&sheet.crop(TURN, 0.0)?, blue, TURN_SIZE))
 }
 
 /// How far a pixel is from the plate's white: the pale red and grey of "STRIKER SLOT"
@@ -182,9 +204,20 @@ impl Reader {
                 .is_some_and(|shape| likeness(&shape, &self.vacant) >= LIKE)
     }
 
-    /// The team a frame's attack screen shows, or `None` for any other screen.
+    /// Whether a frame's attack screen is turned to the specials: its button says
+    /// "SPECIAL". Measured on 2026-12-02 over the screen turned so, drawn at six widths
+    /// from 1500 to 2354: 0.985 like the reference at least. A screen that says "STRIKER"
+    /// (three teams at the same widths, and the frames of the button being pressed) has
+    /// nothing blue there: a flat shape, like nothing. As the button is pressed the
+    /// letters come up within two frames (0.52, then 0.98).
+    pub fn turned(&self, frame: &RgbImage) -> bool {
+        turn_shape(frame).is_some_and(|shape| likeness(&shape, &self.turned) >= LIKE)
+    }
+
+    /// The team a frame's attack screen shows, or `None` for any other screen. Turned to
+    /// the specials (`turned`), the screen tells nobody.
     pub fn standby(&self, frame: &RgbImage) -> Option<Team> {
-        Sight::default().read(self, frame)
+        Sight::default().read(self, frame).map(|(team, _)| team)
     }
 }
 
@@ -209,12 +242,18 @@ pub struct Sight {
 }
 
 impl Sight {
-    /// The team a frame's attack screen shows, or `None` for any other screen.
-    pub fn read(&mut self, reader: &Reader, frame: &RgbImage) -> Option<Team> {
+    /// The team a frame's attack screen shows, and whether the screen is turned to the
+    /// specials (`Reader::turned`); `None` for any other screen. Turned so, the screen
+    /// names no striker, and the specials' names stand elsewhere: nobody is told, and no
+    /// name is looked for.
+    pub fn read(&mut self, reader: &Reader, frame: &RgbImage) -> Option<(Team, bool)> {
         if !reader.standing(frame) {
             return None;
         }
         let mut team = [Place::Untold; 6];
+        if reader.turned(frame) {
+            return Some((team, true));
+        }
         for (place, shown) in team.iter_mut().enumerate() {
             let tell = |area: &RgbImage| name::names().told(&lines_of(area)?, squad(place));
             *shown = match self.told(place, area(frame, place), tell) {
@@ -223,7 +262,7 @@ impl Sight {
                 None => Place::Untold,
             };
         }
-        Some(team)
+        Some((team, false))
     }
 
     /// Who the `area` at `place` names: as told before for the same ink, or as `tell`

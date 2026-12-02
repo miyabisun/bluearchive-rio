@@ -6,7 +6,8 @@
 //! says whether the record is kept, and over the list of records which rows' records are:
 //! the user's eyes stay on the game. On the attack screen, where the team stands before
 //! and after the dialog, it tells whether the team is the attack's: the two strikers to
-//! change places by dragging, or that students are to be changed in the dialog.
+//! change places by dragging, or that students are to be changed in the dialog; turned to
+//! the specials, that screen names no striker, and the button that turns it back is marked.
 
 use std::{
     cmp::Ordering,
@@ -24,7 +25,8 @@ use crate::{
     list::BUTTON,
     opponent::{CARD, CARD_SIDE, CARD_STEP},
     standby::{
-        BAND, COLUMN, COLUMN_STEP, FIGURE_FOOT, FORM_BUTTON, PICTURE, PICTURE_STEP, Place, Team,
+        BAND, COLUMN, COLUMN_STEP, FIGURE_FOOT, FORM_BUTTON, PICTURE, PICTURE_STEP, Place,
+        TURN_BUTTON, Team,
     },
 };
 
@@ -845,8 +847,9 @@ pub enum Stand {
 
 /// How a `team` as the attack screen shows it (the four strikers, then the specials)
 /// stands to the `attack` chosen (A1 to A4, then the specials). The specials are the
-/// attack's either way round: which of the two stands left makes no difference in battle
-/// (see `history::Team`), and the screen does not let them change places.
+/// attack's either way round: which of the two stands left makes next to no difference
+/// in battle (see `history::Team`), and they change places only on the screen turned to
+/// them (the user's account of 2026-12-02), where no team is told.
 pub fn stand(team: &Team, attack: [i64; 6]) -> Stand {
     let stranger = |place: &usize| matches!(team[*place], Place::Student(student) if !attack.contains(&student));
     let strangers: Vec<usize> = (0..6).filter(stranger).collect();
@@ -936,6 +939,13 @@ pub fn for_standby(team: &Team, attack: [i64; 6]) -> Vec<Mark> {
     }
 }
 
+/// The mark over an attack screen turned to the specials, for a user who chose an attack:
+/// the button that turns it back to the strikers. Turned so, the screen shows no striker's
+/// name, and the team is told (`for_standby`) once the strikers stand again.
+pub fn for_turned() -> Vec<Mark> {
+    vec![Mark::Pick(TURN_BUTTON)]
+}
+
 /// Half the width of the words that students are to be changed, on their ground `BAND.1`
 /// tall: twelve letters, each 0.69 as wide as the ground is tall, and the room at the ends.
 const CHANGE_HALF: f32 = 231.0;
@@ -1000,8 +1010,8 @@ mod tests {
 
     use super::{
         Lead, Mark, Rank, Roll, Seat, Stand, Visit, Way, Words, for_formation, for_list,
-        for_opponent, for_record, for_standby, names, next, opened_with, ranked, roll, rows_to,
-        school_place, stand, way,
+        for_opponent, for_record, for_standby, for_turned, names, next, opened_with, ranked, roll,
+        rows_to, school_place, stand, way,
     };
     use crate::{
         formation::{Card, Formation, Tab},
@@ -2257,5 +2267,20 @@ mod tests {
         );
         // Not told: nothing.
         assert_eq!(for_standby(&team([1, 2, 3, 0, 21, 22]), ATTACK), []);
+    }
+
+    #[test]
+    fn a_screen_turned_to_the_specials_is_marked_at_its_button() {
+        use crate::standby::{COLUMN, TURN};
+        let marks = for_turned();
+        let [Mark::Pick(button)] = marks[..] else {
+            panic!("{marks:?}");
+        };
+        // The frame is 8 thick inside its area: what the button says lies clear of it, and
+        // the frame ends left of the first striker's plate.
+        let clear = 8.0;
+        assert!(button.0 + clear < TURN.0 && TURN.2 < button.2 - clear);
+        assert!(button.1 + clear < TURN.1 && TURN.3 < button.3 - clear);
+        assert!(button.2 < COLUMN.0, "left of the team");
     }
 }
