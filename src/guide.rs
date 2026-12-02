@@ -4,7 +4,9 @@
 //! leftmost empty place, so the picks are told one at a time, each for that place; students
 //! who stood elsewhere before are moved after the dialog, by dragging. Over a battle record it
 //! says whether the record is kept, and over the list of records which rows' records are:
-//! the user's eyes stay on the game.
+//! the user's eyes stay on the game. On the attack screen, where the team stands before
+//! and after the dialog, it tells whether the team is the attack's: the two strikers to
+//! change places by dragging, or that students are to be changed in the dialog.
 
 use std::{
     cmp::Ordering,
@@ -21,6 +23,9 @@ use crate::{
     history::Area,
     list::BUTTON,
     opponent::{CARD, CARD_SIDE, CARD_STEP},
+    standby::{
+        BAND, COLUMN, COLUMN_STEP, FIGURE_FOOT, FORM_BUTTON, PICTURE, PICTURE_STEP, Place, Team,
+    },
 };
 
 /// The way to scroll the list to a student it does not show.
@@ -60,6 +65,15 @@ pub enum Mark {
         at: (f32, f32),
         tall: f32,
     },
+    /// Words on a ground of their own, `tall` high, about a middle.
+    Note {
+        words: Words,
+        middle: (f32, f32),
+        tall: f32,
+    },
+    /// Two students to change places by dragging one onto the other: both framed, and an
+    /// arrow with two heads over them from one to the other.
+    Swap(Area, Area),
 }
 
 /// What Rio says over the game.
@@ -77,16 +91,25 @@ pub enum Words {
     Unread,
     /// The list was up before Rio looked: its rows are read once it is opened anew.
     Reopen,
+    /// The team is the attack's, two strikers stand in each other's way.
+    Swap,
+    /// Students of the team are not the attack's.
+    Change,
+    /// The team stands as the attack has it.
+    Fits,
 }
 
 impl Words {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 9] = [
         Self::Reading,
         Self::Kept,
         Self::Known,
         Self::Read,
         Self::Unread,
         Self::Reopen,
+        Self::Swap,
+        Self::Change,
+        Self::Fits,
     ];
 
     /// The words as the user reads them.
@@ -98,6 +121,9 @@ impl Words {
             Self::Read => "読み取り済み",
             Self::Unread => "未読",
             Self::Reopen => "開き直すと読み取ります",
+            Self::Swap => "ドラッグで左右交換",
+            Self::Change => "メンバーの交換が必要です",
+            Self::Fits => "編成は合っています",
         }
     }
 
@@ -110,6 +136,9 @@ impl Words {
             Self::Read => "read",
             Self::Unread => "unread",
             Self::Reopen => "reopen",
+            Self::Swap => "swap",
+            Self::Change => "change",
+            Self::Fits => "fits",
         }
     }
 }
@@ -797,6 +826,120 @@ pub fn for_formation(
     marks
 }
 
+/// How the team on the attack screen stands to the attack chosen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stand {
+    /// The team is not the attack's, and is to be changed in the formation dialog: a
+    /// student stands in it that the attack does not have, or a striker's place is empty.
+    /// The places (0 to 5) of the students to take out.
+    Change(Vec<usize>),
+    /// The team is the attack's, but two of its strikers stand in each other's way: the
+    /// leftmost place that has another striker than the attack's, and the place where the
+    /// attack's stands. Dragging one onto the other changes their places.
+    Swap(usize, usize),
+    /// The team is the attack's, each striker in the attack's place.
+    Fits,
+    /// Not told: a plate does not read, and none that reads tells of a change.
+    Untold,
+}
+
+/// How a `team` as the attack screen shows it (the four strikers, then the specials)
+/// stands to the `attack` chosen (A1 to A4, then the specials). The specials are the
+/// attack's either way round: which of the two stands left makes no difference in battle
+/// (see `history::Team`), and the screen does not let them change places.
+pub fn stand(team: &Team, attack: [i64; 6]) -> Stand {
+    let stranger = |place: &usize| matches!(team[*place], Place::Student(student) if !attack.contains(&student));
+    let strangers: Vec<usize> = (0..6).filter(stranger).collect();
+    if !strangers.is_empty() || team.contains(&Place::Empty) {
+        return Stand::Change(strangers);
+    }
+    let read: Option<Vec<i64>> = team
+        .iter()
+        .map(|place| match place {
+            Place::Student(student) => Some(*student),
+            _ => None,
+        })
+        .collect();
+    let Some(read) = read else {
+        return Stand::Untold;
+    };
+    // The attack's students, each once: its strikers among the strikers, its specials
+    // among the specials.
+    let (strikers, specials) = attack.split_at(4);
+    let all = |wanted: &[i64], stand: &[i64]| wanted.iter().all(|student| stand.contains(student));
+    if !all(strikers, &read[..4]) || !all(specials, &read[4..]) {
+        return Stand::Untold;
+    }
+    match (0..4).find(|&place| read[place] != strikers[place]) {
+        Some(place) => {
+            let from = read[..4]
+                .iter()
+                .position(|student| *student == strikers[place]);
+            from.map_or(Stand::Untold, |from| Stand::Swap(place, from))
+        }
+        None => Stand::Fits,
+    }
+}
+
+/// Where a place of the team is marked for a student to take out: a striker's figure down
+/// to the plate's bar, a special's picture. The name stays to read.
+fn figure(place: usize) -> Area {
+    if place < 4 {
+        let (left, top, right, _) = column(place);
+        (left, top, right, FIGURE_FOOT)
+    } else {
+        let across = (place - 4) as f32 * PICTURE_STEP;
+        let (left, top, right, bottom) = PICTURE;
+        (left + across, top, right + across, bottom)
+    }
+}
+
+/// A striker's column: the figure and its plate.
+fn column(place: usize) -> Area {
+    let across = place as f32 * COLUMN_STEP;
+    let (left, top, right, bottom) = COLUMN;
+    (left + across, top, right + across, bottom)
+}
+
+/// The marks over the attack screen for a `team` as it shows and the `attack` chosen (see
+/// `stand`): the two strikers to change places by dragging, with words over them; or the
+/// button that opens the formation dialog, words by it and the students to take out; or
+/// words alone for a team that stands as the attack has it. Nothing where the team is not
+/// told. The words lie in the band over the figures (`BAND`).
+pub fn for_standby(team: &Team, attack: [i64; 6]) -> Vec<Mark> {
+    let note = |words, across: f32| Mark::Note {
+        words,
+        middle: (across, BAND.0),
+        tall: BAND.1,
+    };
+    let middle = |area: Area| (area.0 + area.2) / 2.0;
+    match stand(team, attack) {
+        Stand::Change(places) => {
+            // The words end over the button's right edge.
+            let words = note(Words::Change, FORM_BUTTON.2 - CHANGE_HALF);
+            let out = places.into_iter().map(|place| Mark::Drop(figure(place)));
+            [Mark::Pick(FORM_BUTTON), words]
+                .into_iter()
+                .chain(out)
+                .collect()
+        }
+        Stand::Swap(place, from) => {
+            let (left, right) = (column(place.min(from)), column(place.max(from)));
+            let between = (middle(left) + middle(right)) / 2.0;
+            vec![Mark::Swap(left, right), note(Words::Swap, between)]
+        }
+        Stand::Fits => vec![note(
+            Words::Fits,
+            (middle(column(1)) + middle(column(2))) / 2.0,
+        )],
+        Stand::Untold => Vec::new(),
+    }
+}
+
+/// Half the width of the words that students are to be changed, on their ground `BAND.1`
+/// tall: twelve letters, each 0.69 as wide as the ground is tall, and the room at the ends.
+const CHANGE_HALF: f32 = 231.0;
+
 /// The dialog is taken to have closed when it was not read for this long, and to have
 /// opened under Rio's eyes when frames without it were read for this long before it.
 const AWAY: Duration = Duration::from_secs(2);
@@ -856,12 +999,14 @@ mod tests {
     };
 
     use super::{
-        Lead, Mark, Rank, Roll, Seat, Visit, Way, Words, for_formation, for_list, for_opponent,
-        for_record, names, next, opened_with, ranked, roll, rows_to, school_place, way,
+        Lead, Mark, Rank, Roll, Seat, Stand, Visit, Way, Words, for_formation, for_list,
+        for_opponent, for_record, for_standby, names, next, opened_with, ranked, roll, rows_to,
+        school_place, stand, way,
     };
     use crate::{
         formation::{Card, Formation, Tab},
         opponent::Front,
+        standby::{Place, Team},
     };
 
     fn rank(level: u8, rarity: u8, bond: u8) -> Rank {
@@ -1997,5 +2142,120 @@ mod tests {
         );
         assert_eq!(said[1].0, Words::Read);
         assert_eq!(for_list(&[], false).len(), 1, "with no row told as well");
+    }
+
+    /// The attack chosen in the tests of the attack screen: the strikers 1 to 4, the
+    /// specials 21 and 22.
+    const ATTACK: [i64; 6] = [1, 2, 3, 4, 21, 22];
+
+    /// A team as the attack screen reads it: 0 for a name that does not read, -1 for a
+    /// place nobody stands in.
+    fn team(students: [i64; 6]) -> Team {
+        students.map(|student| match student {
+            0 => Place::Untold,
+            -1 => Place::Empty,
+            student => Place::Student(student),
+        })
+    }
+
+    #[test]
+    fn the_team_stands_to_the_attack_as_its_names_tell() {
+        let told = |students| stand(&team(students), ATTACK);
+        assert_eq!(told([1, 2, 3, 4, 21, 22]), Stand::Fits);
+        assert_eq!(
+            told([1, 2, 3, 4, 22, 21]),
+            Stand::Fits,
+            "the specials either way"
+        );
+        // Two strikers in each other's places.
+        assert_eq!(told([1, 4, 3, 2, 21, 22]), Stand::Swap(1, 3));
+        // Three out of place: the leftmost place first, with the place its student stands
+        // in; that done, the next.
+        assert_eq!(told([2, 3, 1, 4, 21, 22]), Stand::Swap(0, 2));
+        assert_eq!(told([1, 3, 2, 4, 21, 22]), Stand::Swap(1, 2));
+        // Students the attack does not have, a striker and a special.
+        assert_eq!(told([1, 9, 3, 4, 21, 29]), Stand::Change(vec![1, 5]));
+        assert_eq!(
+            told([0, 9, 3, 4, 21, 22]),
+            Stand::Change(vec![1]),
+            "told though another name does not read"
+        );
+        // A place nobody stands in: the attack has a student for it, and nobody to take
+        // out. Told though the strikers who stand are the attack's, and though a name
+        // does not read.
+        assert_eq!(told([1, 2, 3, -1, 21, 22]), Stand::Change(vec![]));
+        assert_eq!(told([0, 9, 3, -1, 21, 22]), Stand::Change(vec![1]));
+        // A name that does not read, and no stranger: the attack's students may all stand.
+        assert_eq!(told([1, 2, 3, 0, 21, 22]), Stand::Untold);
+        assert_eq!(told([1, 2, 3, 4, 21, 0]), Stand::Untold);
+        assert_eq!(
+            told([1, 1, 3, 4, 21, 22]),
+            Stand::Untold,
+            "a student read twice is no team"
+        );
+    }
+
+    #[test]
+    fn the_attack_screen_is_marked_for_what_is_to_do() {
+        use crate::standby::NAMES;
+        let inside = |area: &(f32, f32, f32, f32), point: (f32, f32)| {
+            area.0 < point.0 && point.0 < area.2 && area.1 < point.1 && point.1 < area.3
+        };
+        // As the attack has them: words alone.
+        let marks = for_standby(&team([1, 2, 3, 4, 22, 21]), ATTACK);
+        assert!(
+            matches!(
+                marks[..],
+                [Mark::Note {
+                    words: Words::Fits,
+                    ..
+                }]
+            ),
+            "{marks:?}"
+        );
+        // Two strikers to change places: both framed, figure and plate, and the words
+        // between the two.
+        let marks = for_standby(&team([1, 4, 3, 2, 21, 22]), ATTACK);
+        let [Mark::Swap(left, right), Mark::Note { words, middle, .. }] = marks[..] else {
+            panic!("{marks:?}");
+        };
+        assert_eq!(words, Words::Swap);
+        assert!(inside(&left, NAMES[1]) && inside(&right, NAMES[3]));
+        assert!(left.2 < right.0, "the frames lie side by side");
+        assert!(left.0 < middle.0 && middle.0 < right.2 && middle.1 < left.1);
+        // Students the attack does not have: the button that opens the formation dialog,
+        // the words, and each of them veiled, the name left to read.
+        let marks = for_standby(&team([1, 9, 3, 4, 21, 29]), ATTACK);
+        let [
+            Mark::Pick(button),
+            Mark::Note { words, .. },
+            Mark::Drop(striker),
+            Mark::Drop(special),
+        ] = marks[..]
+        else {
+            panic!("{marks:?}");
+        };
+        assert_eq!(words, Words::Change);
+        assert!(button.0 > NAMES[3].0, "the button lies right of the team");
+        assert!(striker.0 < NAMES[1].0 && NAMES[1].0 < striker.2 && striker.3 < NAMES[1].1);
+        assert!(special.2 < NAMES[5].0 && special.1 < NAMES[5].1 && NAMES[5].1 < special.3);
+        assert!(!inside(&striker, NAMES[1]) && !inside(&special, NAMES[5]));
+        // A place nobody stands in: the button and the words, nothing to take out.
+        let marks = for_standby(&team([1, 2, 3, -1, 21, 22]), ATTACK);
+        assert!(
+            matches!(
+                marks[..],
+                [
+                    Mark::Pick(_),
+                    Mark::Note {
+                        words: Words::Change,
+                        ..
+                    }
+                ]
+            ),
+            "{marks:?}"
+        );
+        // Not told: nothing.
+        assert_eq!(for_standby(&team([1, 2, 3, 0, 21, 22]), ATTACK), []);
     }
 }

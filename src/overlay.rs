@@ -34,14 +34,23 @@ const ARROW_GAP: f32 = 6.0;
 const ARROW_TALL: f32 = 30.0;
 const ARROW_WIDE: f32 = 56.0;
 
+/// Over two students to change places: how far over their frames the arrow's middle lies,
+/// how long and how tall its heads are, and how thick its shaft. On the measured screen.
+const SWAP_OVER: f32 = 32.0;
+const SWAP_HEAD: (f32, f32) = (40.0, 44.0);
+const SWAP_SHAFT: f32 = 14.0;
+
 /// The words' pictures (`data/words`, drawn by `make_refs`), in the order of `Words::ALL`.
-const WORDS: [&[u8]; 6] = [
+const WORDS: [&[u8]; 9] = [
     include_bytes!("../data/words/reading.png"),
     include_bytes!("../data/words/kept.png"),
     include_bytes!("../data/words/known.png"),
     include_bytes!("../data/words/read.png"),
     include_bytes!("../data/words/unread.png"),
     include_bytes!("../data/words/reopen.png"),
+    include_bytes!("../data/words/swap.png"),
+    include_bytes!("../data/words/change.png"),
+    include_bytes!("../data/words/fits.png"),
 ];
 
 /// The digits and the unit the rows to a student sought are written with (`data/words`,
@@ -119,8 +128,10 @@ impl Canvas {
         square
     }
 
-    /// Words on their ground, `tall` high: the ground's left end and middle at `at`.
-    fn say(&mut self, words: Words, at: (f32, f32), tall: f32) {
+    /// Words as they are written `tall` high: their letters as large as the picture draws
+    /// them, and the colour of their ground. What is to do stands on the ground of what is
+    /// to press.
+    fn written(&self, words: Words, tall: f32) -> Option<(GrayImage, Rgba<u8>)> {
         let (letters, ground) = match words {
             Words::Reading => (WORDS[0], GROUND),
             Words::Kept => (WORDS[1], DONE),
@@ -128,24 +139,63 @@ impl Canvas {
             Words::Read => (WORDS[3], DONE),
             Words::Unread => (WORDS[4], PICK),
             Words::Reopen => (WORDS[5], GROUND),
+            Words::Swap => (WORDS[6], PICK),
+            Words::Change => (WORDS[7], PICK),
+            Words::Fits => (WORDS[8], DONE),
         };
-        let Ok(letters) = image::load_from_memory(letters) else {
-            return;
-        };
-        let letters = letters.to_luma8();
+        let letters = image::load_from_memory(letters).ok()?.to_luma8();
         // The picture's height is the ground's.
         let drawn = tall * self.scale / letters.height() as f32;
         let (wide, high) = (
             (letters.width() as f32 * drawn).round().max(1.0) as u32,
             (letters.height() as f32 * drawn).round().max(1.0) as u32,
         );
-        let letters = imageops::resize(&letters, wide, high, FilterType::Triangle);
+        Some((
+            imageops::resize(&letters, wide, high, FilterType::Triangle),
+            ground,
+        ))
+    }
+
+    /// Words on their ground, `tall` high: the ground's left end and middle at `at`, or
+    /// (`about`) the ground about `at`.
+    fn say(&mut self, words: Words, at: (f32, f32), tall: f32, about: bool) {
+        let Some((letters, ground)) = self.written(words, tall) else {
+            return;
+        };
         let room = tall * SAY_ROOM;
+        let wide = room * 2.0 + letters.width() as f32 / self.scale;
+        let left = if about { at.0 - wide / 2.0 } else { at.0 };
         let top = at.1 - tall / 2.0;
-        let right = at.0 + room * 2.0 + wide as f32 / self.scale;
-        self.fill((at.0, top, right, top + tall), ground);
-        let (left, top, _, _) = self.pixels((at.0 + room, top, right, top + tall));
+        self.fill((left, top, left + wide, top + tall), ground);
+        let (left, top, _, _) = self.pixels((left + room, top, left + wide, top + tall));
         self.ink(&letters, left, top);
+    }
+
+    /// Two students to change places: each framed, and over the frames an arrow from the
+    /// one's middle to the other's, a head at either end.
+    fn swap(&mut self, left: Area, right: Area) {
+        self.frame(left, PICK);
+        self.frame(right, PICK);
+        let (from, to) = ((left.0 + left.2) / 2.0, (right.0 + right.2) / 2.0);
+        let y = left.1.min(right.1) - SWAP_OVER;
+        let ((long, tall), half) = (SWAP_HEAD, SWAP_SHAFT / 2.0);
+        self.fill((from + long, y - half, to - long, y + half), PICK);
+        // A head widens from its tip, column by column of the picture.
+        let size = self.picture.dimensions();
+        let columns = (long * self.scale).round() as i64;
+        for (tip, inwards) in [(from, 1), (to, -1)] {
+            let (tip, middle) = spot(size, self.scale, (tip, y));
+            for column in 0..columns {
+                let half = (column as f32 + 0.5) / columns as f32 * tall * self.scale / 2.0;
+                let x = tip.round() as i64 + inwards * column - i64::from(inwards < 0);
+                for row in (middle - half).round() as i64..(middle + half).round() as i64 {
+                    if (0..i64::from(size.0)).contains(&x) && (0..i64::from(size.1)).contains(&row)
+                    {
+                        self.picture.put_pixel(x as u32, row as u32, PICK);
+                    }
+                }
+            }
+        }
     }
 
     /// Letters in white over what the picture holds, as much as each pixel of `letters`
@@ -266,7 +316,13 @@ pub fn draw(marks: &[Mark], width: u32, height: u32) -> RgbaImage {
                 }
             }
             Mark::Rows { rows, middle } => canvas.rows(rows, middle),
-            Mark::Say { words, at, tall } => canvas.say(words, at, tall),
+            Mark::Say { words, at, tall } => canvas.say(words, at, tall, false),
+            Mark::Note {
+                words,
+                middle,
+                tall,
+            } => canvas.say(words, middle, tall, true),
+            Mark::Swap(left, right) => canvas.swap(left, right),
         }
     }
     canvas.picture
@@ -492,7 +548,7 @@ mod window {
 
 #[cfg(test)]
 mod tests {
-    use super::{GROUND, GUESS, PICK, draw};
+    use super::{DONE, GROUND, GUESS, PICK, draw};
     use crate::guide::{Mark, Way, Words};
 
     const CARD: Mark = Mark::Pick((1000.0, 400.0, 1200.0, 600.0));
@@ -648,5 +704,75 @@ mod tests {
             0,
             "not where 2370 wide draws it"
         );
+    }
+
+    #[test]
+    fn words_about_a_middle_lie_as_far_to_either_side() {
+        let note = |words| Mark::Note {
+            words,
+            middle: (1185.0, 196.0),
+            tall: 52.0,
+        };
+        let picture = draw(&[note(Words::Fits)], 2370, 1333);
+        let ground: Vec<u32> = (0..2370)
+            .filter(|&x| picture.get_pixel(x, 196).0[3] > 0)
+            .collect();
+        let (left, right) = (ground[0], ground[ground.len() - 1]);
+        assert!(
+            (1185 - left).abs_diff(right - 1185) <= 1,
+            "{left} to {right}"
+        );
+        assert!(right - left > 300, "nine letters wide");
+        assert_eq!(picture.get_pixel(left + 3, 196), &DONE, "a team that fits");
+        assert_eq!(picture.get_pixel(1185, 168).0[3], 0, "nothing above it");
+        assert_eq!(picture.get_pixel(1185, 224).0[3], 0, "nothing under it");
+        // What is to do stands on the ground of what is to press.
+        for words in [Words::Swap, Words::Change] {
+            let picture = draw(&[note(words)], 2370, 1333);
+            let left = (0..2370).find(|&x| picture.get_pixel(x, 196).0[3] > 0);
+            assert_eq!(
+                picture.get_pixel(left.unwrap() + 3, 196),
+                &PICK,
+                "{words:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_students_to_change_places_are_framed_with_an_arrow_over_them() {
+        let (left, right) = (
+            (400.0, 300.0, 800.0, 1000.0),
+            (1200.0, 300.0, 1600.0, 1000.0),
+        );
+        let picture = draw(&[Mark::Swap(left, right)], 2370, 1333);
+        for (x, y) in [(402, 600), (798, 600), (1202, 600), (1598, 600), (600, 302)] {
+            assert_eq!(picture.get_pixel(x, y), &PICK, "a frame at ({x}, {y})");
+        }
+        for x in [600, 1000, 1400] {
+            assert_eq!(
+                picture.get_pixel(x, 600).0[3],
+                0,
+                "the figures show through"
+            );
+        }
+        // The arrow lies over the frames, from the one's middle to the other's: its shaft
+        // between them, a head at either end, each widest away from its tip.
+        let inked = |x: u32| {
+            (200..300)
+                .filter(|&y| picture.get_pixel(x, y) == &PICK)
+                .count()
+        };
+        assert!(inked(1000) > 8, "the shaft");
+        assert!(inked(604) > 0 && inked(1396) > 0, "the tips");
+        assert!(
+            inked(630) > inked(1000) && inked(1370) > inked(1000),
+            "the heads"
+        );
+        assert!(
+            inked(610) < inked(630) && inked(1390) < inked(1370),
+            "narrow at the tips"
+        );
+        assert_eq!(inked(590) + inked(1410), 0, "nothing past the middles");
+        assert_eq!(picture.get_pixel(1000, 296).0[3], 0, "clear of the frames");
     }
 }

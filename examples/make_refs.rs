@@ -8,7 +8,14 @@
 //! are the defender's picture and name in `tests/fixtures/anonymous.png` (the name is the
 //! word of the game, not a player's), the opponent's dialog's title
 //! that of `tests/fixtures/opponent.png`, and the formation dialog's (it lies in the same
-//! place) that of `tests/fixtures/formation.png`.
+//! place) that of `tests/fixtures/formation.png`. The attack screen's title is that of
+//! `tests/fixtures/standby.png`, and the letters of the strikers' and specials' names on
+//! it and on `standby-seven.png` and `standby-nine.png` are added to the game's letters
+//! the students' names are told by (`data/names/letters.*`, see `name`): those were copied
+//! once from Aoi's glyph bank, and a letter cut from the screen Rio reads lies nearer
+//! than one cut from Aoi's, most of all a kanji in a smaller window. (`standby-apart.png`
+//! and `standby-empty.png` give none: the tests read them with letters they had no part
+//! in.) The words of a place nobody stands in are those of `standby-empty.png`.
 //!
 //! The letters of the time a row of the list of records tells ("5分前") are cut from the
 //! rows of `tests/fixtures/list.png`, `list-scrolled.png` and `list-days.png`. Those rows
@@ -19,7 +26,10 @@
 //!
 //! With the folder of Noto Sans JP's fonts (`NotoSansJP-Bold.otf` from
 //! [noto-cjk](https://github.com/notofonts/noto-cjk/tree/main/Sans/SubsetOTF/JP), under the
-//! SIL Open Font License) the words Rio says over the game are drawn too, into `data/words`:
+//! SIL Open Font License) the words Rio says over the game are drawn too, into `data/words`,
+//! and with `NotoSansJP-Regular.otf` the glyphs the students' names are drawn with (see
+//! `name`), into `data/names/glyphs.*`: one for every letter of the snapshot's names, so
+//! they are drawn anew only when a student's name brings a new letter.
 //!   cargo run --example make_refs -- <folder of the fonts>
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
@@ -27,7 +37,8 @@ use bluearchive_rio::{
     guide::{ROWS_UNIT, Words},
     history::{self, digit_cells, icon_shape, role_shape, title_shape},
     list::{self, DIGIT_SIZE, DIGIT_WIDE, KANJI, KANJI_SIZE},
-    opponent,
+    name::{self, CELL, GLYPHS_ROW, PEN, TILE, TILES_ROW},
+    opponent, standby,
 };
 use image::{GrayImage, Luma, RgbImage, imageops};
 
@@ -210,6 +221,65 @@ fn words(font: &FontVec, text: &str) -> GrayImage {
     picture
 }
 
+/// The students the attack screen's fixtures name, by their places:
+/// - マリナ, ホシノ, ケイ and ヒビキ（応援団）, with ミチル（ドレス） and イロハ;
+/// - ハナコ（水着）, イロハ（水着）, ヒナ（ドレス） and シロコ＊テラー: seven letters, in one line
+///   of smaller letters;
+/// - マリナ（チーパオ）, カズサ（バンド）, マリー（アイドル） and ヨシミ（バンド）: nine letters in
+///   lines of seven and two, eight in lines of six and two.
+const STANDING: [(&str, [i64; 6]); 3] = [
+    ("standby", [10037, 10005, 10135, 16010, 20053, 20016]),
+    ("standby-seven", [10074, 10148, 10086, 10100, 20053, 20016]),
+    ("standby-nine", [10103, 10091, 10105, 10092, 20053, 20016]),
+];
+
+/// A letter cut from a screen is kept unless one kept for it lies this near: a letter read
+/// right lies some 5 to 10 from Aoi's, so one within 3 adds nothing.
+const ALIKE: f32 = 3.0;
+
+/// The size the names' glyphs are drawn at (Aoi draws its names so), and how far under a
+/// cell's top the letters' tops lie at most.
+const GLYPH_SIZE: f32 = 64.0;
+const GLYPH_TOP: f32 = 0.2;
+
+/// The glyphs of `letters` side by side, `GLYPHS_ROW` a row, each in a cell (`CELL`) with
+/// the pen `PEN` from its left: a pixel is ink where the letter covers more than half of
+/// it. With how far the pen moves after each.
+fn glyphs(font: &FontVec, letters: &[char]) -> (GrayImage, Vec<f32>) {
+    let size = PxScale::from(GLYPH_SIZE);
+    let scaled = font.as_scaled(size);
+    let line = GLYPH_SIZE * GLYPH_TOP + scaled.ascent();
+    let rows = (letters.len() as u32).div_ceil(GLYPHS_ROW);
+    let mut picture = GrayImage::new(GLYPHS_ROW * CELL.0, rows * CELL.1);
+    let mut advances = Vec::new();
+    for (at, letter) in letters.iter().enumerate() {
+        let (left, top) = (
+            at as u32 % GLYPHS_ROW * CELL.0,
+            at as u32 / GLYPHS_ROW * CELL.1,
+        );
+        let glyph = scaled.glyph_id(*letter);
+        assert_ne!(glyph.0, 0, "the font has no {letter}");
+        advances.push(scaled.h_advance(glyph));
+        let placed = glyph.with_scale_and_position(size, point(PEN as f32, line));
+        let outline = font.outline_glyph(placed).expect("a letter with ink");
+        let bounds = outline.px_bounds();
+        outline.draw(|x, y, cover| {
+            let (x, y) = (
+                bounds.min.x as i64 + i64::from(x),
+                bounds.min.y as i64 + i64::from(y),
+            );
+            assert!(
+                x >= 0 && y >= 0 && x < i64::from(CELL.0) && y < i64::from(CELL.1),
+                "{letter} reaches out of its cell"
+            );
+            if cover > 0.5 {
+                picture.put_pixel(left + x as u32, top + y as u32, Luma([255]));
+            }
+        });
+    }
+    (picture, advances)
+}
+
 fn main() {
     let screen = image::open("tests/fixtures/history.png")
         .expect("the fixture")
@@ -239,6 +309,67 @@ fn main() {
         .expect("the fixture")
         .to_rgb8();
     save(opponent::title_shape(&forming), "formation");
+    let standing = image::open("tests/fixtures/standby.png")
+        .expect("the fixture")
+        .to_rgb8();
+    save(standby::title_shape(&standing), "standby");
+    // "STRIKER SLOT", where the fourth striker's place of `standby-empty.png` is empty.
+    let empty = image::open("tests/fixtures/standby-empty.png")
+        .expect("the fixture")
+        .to_rgb8();
+    save(standby::vacant_shape(&empty, 3), "standby-empty");
+
+    // The game's letters: those kept, and those of the attack screens' names at the widths
+    // the digits are drawn at and at their own. A letter is taken only from a name that
+    // compares as its student's.
+    let (names, mut letters) = (name::names(), name::game_letters());
+    for (fixture, team) in STANDING {
+        let standing = image::open(format!("tests/fixtures/{fixture}.png"))
+            .unwrap_or_else(|error| panic!("the fixture {fixture}: {error}"))
+            .to_rgb8();
+        for drawn in WIDTHS.into_iter().chain([standing.width()]) {
+            let tall =
+                (standing.height() as f32 * drawn as f32 / standing.width() as f32).round() as u32;
+            let screen = imageops::resize(&standing, drawn, tall, imageops::FilterType::Triangle);
+            for (place, student) in team.into_iter().enumerate() {
+                let lines = standby::lines(&screen, place)
+                    .unwrap_or_else(|| panic!("{fixture}: the name at {place}, {drawn} wide"));
+                let near = names.nearest(&lines, standby::squad(place), None);
+                assert_eq!(
+                    near.map(|near| near.student),
+                    Some(student),
+                    "{fixture}: the name at {place}, {drawn} wide"
+                );
+                for cut in names.cut(&lines, student).expect("a name of the snapshot") {
+                    let kept = letters.entry(cut.letter).or_default();
+                    let known = |kept: &name::Tile| name::distance(&cut.tile, kept) < ALIKE;
+                    if !kept.iter().any(known) {
+                        kept.push(cut.tile);
+                    }
+                }
+            }
+        }
+    }
+    let tiles: Vec<&name::Tile> = letters.values().flatten().collect();
+    let rows = (tiles.len() as u32).div_ceil(TILES_ROW);
+    let side = TILE as u32;
+    let mut picture = GrayImage::new(TILES_ROW * side, rows * side);
+    for (at, tile) in tiles.iter().enumerate() {
+        let (left, top) = (at as u32 % TILES_ROW * side, at as u32 / TILES_ROW * side);
+        for (i, value) in tile.iter().enumerate() {
+            picture.put_pixel(
+                left + i as u32 % side,
+                top + i as u32 / side,
+                Luma([*value]),
+            );
+        }
+    }
+    save(Some(picture), "names/letters");
+    let index = serde_json::json!({
+        "letters": letters.keys().collect::<String>(),
+        "counts": letters.values().map(Vec::len).collect::<Vec<_>>(),
+    });
+    std::fs::write("data/names/letters.json", index.to_string()).expect("data/ is written");
 
     // Each digit is the mean of the cells showing it.
     let mut sums: Vec<Vec<u32>> = vec![Vec::new(); 10];
@@ -345,5 +476,23 @@ fn main() {
             );
         }
         save(Some(words(&font, ROWS_UNIT)), "words/rows");
+
+        // The glyphs the students' names are drawn with.
+        let path = format!("{fonts}/NotoSansJP-Regular.otf");
+        let font = std::fs::read(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let font = FontVec::try_from_vec(font).expect("a font");
+        let letters: std::collections::BTreeSet<char> = bluearchive_rio::students()
+            .iter()
+            .flat_map(|student| student.name.chars().collect::<Vec<_>>())
+            .collect();
+        let letters: Vec<char> = letters.into_iter().collect();
+        let (picture, advance) = glyphs(&font, &letters);
+        std::fs::create_dir_all("data/names").expect("data/ is written");
+        save(Some(picture), "names/glyphs");
+        let index = serde_json::json!({
+            "letters": letters.iter().collect::<String>(),
+            "advance": advance,
+        });
+        std::fs::write("data/names/glyphs.json", index.to_string()).expect("data/ is written");
     }
 }

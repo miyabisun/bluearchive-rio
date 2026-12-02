@@ -696,6 +696,10 @@ pub struct Reader {
     pub(crate) front: GrayImage,
     /// "編成", the title of the dialog `formation` reads.
     pub(crate) forming: GrayImage,
+    /// "攻撃編成", the title of the screen `standby` reads, and the "STRIKER SLOT" of a
+    /// place of it nobody stands in.
+    pub(crate) standing: GrayImage,
+    pub(crate) vacant: GrayImage,
 }
 
 impl Default for Reader {
@@ -736,6 +740,8 @@ impl Reader {
             anonymous: reference(include_bytes!("../data/anonymous.png")),
             front: reference(include_bytes!("../data/opponent.png")),
             forming: reference(include_bytes!("../data/formation.png")),
+            standing: reference(include_bytes!("../data/standby.png")),
+            vacant: reference(include_bytes!("../data/standby-empty.png")),
             digits: (0..10)
                 .map(|digit| {
                     imageops::crop_imm(&digits, digit * DIGIT_SIZE.0, 0, DIGIT_SIZE.0, DIGIT_SIZE.1)

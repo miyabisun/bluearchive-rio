@@ -1,8 +1,9 @@
 //! Reading the game in a thread of its own: every frame of its window is read for a battle
 //! record (kept), the list of records (its rows kept, for the times they tell), an
 //! opponent's dialog and the formation dialog (what the records say against the opponent
-//! goes to the window, and what the user chooses there is marked over the game). What it
-//! finds is reported to the window (`app`).
+//! goes to the window, and what the user chooses there is marked over the game), and the
+//! attack screen the team stands on (marked for the attack chosen too). What it finds is
+//! reported to the window (`app`).
 
 use std::{
     path::PathBuf,
@@ -10,11 +11,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+use image::RgbImage;
+
 use crate::{
-    history::Plate,
+    guide::{self, Mark},
+    history::{Plate, Reader},
     list::{self, ROW_ACROSS, ROW_TALL, Row, Shown},
     listing::{self, Band, Fight, Pointed, Told},
+    name,
     opponent::Front,
+    standby::{Sight, Team},
     store::{Counsel, Kept, Store, Who},
     tier::Tier,
 };
@@ -31,6 +37,8 @@ pub enum Screen {
     Opponent,
     /// The formation dialog (編成).
     Formation,
+    /// The attack screen (攻撃編成), where the team stands before a battle.
+    Standby,
 }
 
 /// Where the reading stands.
@@ -321,6 +329,44 @@ impl Listing {
     }
 }
 
+/// The attack screen from frame to frame: its names as they were read (see `Sight`), and
+/// what was written down of it last.
+#[derive(Default)]
+pub struct Standing {
+    sight: Sight,
+    told: Option<String>,
+}
+
+impl Standing {
+    /// The team a frame's attack screen shows, or `None` for any other screen.
+    pub fn read(&mut self, reader: &Reader, frame: &RgbImage) -> Option<Team> {
+        self.sight.read(reader, frame)
+    }
+
+    /// The marks for a `team` the attack screen shows and the `attack` the user chose
+    /// against the opponent (none where no attack is chosen: Rio picks none), and a line
+    /// for the trail when the team, the attack or how the one stands to the other is not
+    /// what was written down last. A student is the attack's by name: a student in two
+    /// forms has two ids and one name.
+    pub fn see(&mut self, team: &Team, attack: Option<[i64; 6]>) -> (Vec<Mark>, Option<String>) {
+        let attack = attack.map(|attack| attack.map(|student| name::names().told_as(student)));
+        let stand = attack.map(|attack| guide::stand(team, attack));
+        let marks = attack.map_or_else(Vec::new, |attack| guide::for_standby(team, attack));
+        let line = format!("standby: team {team:?}; attack {attack:?}; {stand:?}");
+        let changed = self.told.as_ref() != Some(&line);
+        if changed {
+            self.told = Some(line.clone());
+        }
+        (marks, changed.then_some(line))
+    }
+
+    /// A frame that does not show the attack screen: the next one that does is written
+    /// down anew.
+    pub fn away(&mut self) {
+        self.told = None;
+    }
+}
+
 /// The time now, in seconds since 1970.
 pub fn clock() -> i64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
@@ -370,7 +416,7 @@ fn run(
         aoi,
         capture::{self, Seen, Shot},
         guide::{self, Visit, Words},
-        history::{self, Battle, Reader, Steady},
+        history::{self, Battle, Steady},
         listing::{Shows, Up},
         opponent,
         overlay::Overlay,
@@ -424,6 +470,8 @@ fn run(
     // Since when a record shows, and whether the one told last was kept just then.
     let mut record_since: Option<Instant> = None;
     let mut fresh = false;
+    // The attack screen, from frame to frame.
+    let mut standing = Standing::default();
 
     let (seen, window) = channel();
     let frames = capture::frames(move |what| {
@@ -611,6 +659,27 @@ fn run(
                     None => behind.map_or_else(Vec::new, guide::for_opponent),
                 };
             }
+        }
+        // The attack screen, with no dialog over it: marked for the attack the user chose
+        // against the opponent whose dialog was open last.
+        let team = match screen {
+            None => standing.read(&reader, frame),
+            Some(_) => None,
+        };
+        match &team {
+            Some(team) => {
+                screen = Some(Screen::Standby);
+                let chosen = chosen.lock().unwrap_or_else(PoisonError::into_inner);
+                let choice = counselled
+                    .as_ref()
+                    .and_then(|opponent| chosen.as_ref().filter(|choice| choice.of(opponent)));
+                let (told, line) = standing.see(team, choice.and_then(|choice| choice.attack));
+                marks = told;
+                if let Some(line) = line {
+                    trail.note(clock(), line);
+                }
+            }
+            None => standing.away(),
         }
         if let Some(overlay) = &mut overlay {
             match shot.origin {
@@ -857,6 +926,53 @@ mod tests {
         assert!(!choice.of(&opponent(front, None)), "no name");
         let other = Front { first: 9, ..front };
         assert!(!choice.of(&opponent(other, Some(5))), "another front");
+    }
+
+    #[test]
+    fn the_attack_screen_is_marked_for_the_attack_chosen_and_written_down_once() {
+        use super::Standing;
+        use crate::{
+            guide::{Mark, Words},
+            standby::Place,
+        };
+        let mut standing = Standing::default();
+        let team = [1, 2, 3, 4, 21, 22].map(Place::Student);
+        // No attack chosen: nothing is marked; the team is written down, once.
+        let (marks, line) = standing.see(&team, None);
+        assert_eq!(marks, []);
+        assert!(line.is_some_and(|line| line.contains("attack None")));
+        assert_eq!(standing.see(&team, None).1, None, "once");
+        // An attack chosen that has the last two strikers the other way round.
+        let attack = Some([1, 2, 4, 3, 21, 22]);
+        let (marks, line) = standing.see(&team, attack);
+        assert!(matches!(marks[..], [Mark::Swap(..), Mark::Note { .. }]));
+        assert!(line.is_some_and(|line| line.contains("Swap(2, 3)")));
+        let (marks, line) = standing.see(&team, attack);
+        assert_eq!(
+            (marks.len(), line),
+            (2, None),
+            "marked in every frame, written once"
+        );
+        // The two dragged onto each other.
+        let dragged = [1, 2, 4, 3, 21, 22].map(Place::Student);
+        let (marks, line) = standing.see(&dragged, attack);
+        let fits = |marks: &[Mark]| {
+            matches!(
+                marks[..],
+                [Mark::Note {
+                    words: Words::Fits,
+                    ..
+                }]
+            )
+        };
+        assert!(fits(&marks) && line.is_some_and(|line| line.contains("Fits")));
+        // Away from the screen and back: written down anew.
+        standing.away();
+        assert!(standing.see(&dragged, attack).1.is_some());
+        // ホシノ（臨戦） has two ids and one name: the attack's under either.
+        let team = [10098, 2, 3, 4, 21, 22].map(Place::Student);
+        let (marks, _) = standing.see(&team, Some([10099, 2, 3, 4, 21, 22]));
+        assert!(fits(&marks), "{marks:?}");
     }
 
     #[test]
