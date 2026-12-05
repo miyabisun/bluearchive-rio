@@ -1006,7 +1006,7 @@ mod tests {
         assert!(line.is_some_and(|line| line.contains("turned to the specials")));
         // An attack chosen: the button that turns the screen back, and no words.
         let (marks, line) = standing.see(&nobody, true, attack);
-        assert!(matches!(marks[..], [Mark::Pick(_)]), "{marks:?}");
+        assert!(matches!(marks[..], [Mark::Pick(_, _)]), "{marks:?}");
         assert!(line.is_some_and(|line| line.contains("turned to the specials")));
         assert_eq!(standing.see(&nobody, true, attack).1, None, "written once");
         // Turned back, with a name not read yet: nothing is told, and nothing marked.

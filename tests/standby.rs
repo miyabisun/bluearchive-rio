@@ -182,7 +182,13 @@ fn the_button_of_a_turned_screen_is_framed_for_an_attack_chosen() {
     // No attack chosen: nothing over the game.
     assert_eq!(standing.see(&team, specials, None).0, []);
     let (marks, _) = standing.see(&team, specials, Some(STUDENTS));
-    assert!(matches!(marks[..], [Mark::Pick(_)]), "{marks:?}");
+    assert!(
+        matches!(
+            marks[..],
+            [Mark::Pick(_, bluearchive_rio::guide::Shape::Rounded)]
+        ),
+        "{marks:?}"
+    );
     let over = overlay::draw(&marks, turned.width(), turned.height());
     let marked = |x: u32, y: u32| over.get_pixel(x, y).0[3] > 0;
     // What the button says is the blue of the screen's lower left corner: no letter of it

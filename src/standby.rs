@@ -82,8 +82,8 @@ const SPECK: f32 = 6.8;
 pub(crate) const COLUMN: Area = (367.5, 287.0, 762.0, 1059.0);
 pub(crate) const COLUMN_STEP: f32 = 414.8;
 pub(crate) const FIGURE_FOOT: f32 = 906.0;
-/// A special's picture, the first one's, left of its plate; the step to the second's.
-pub(crate) const PICTURE: Area = (521.5, 1133.5, 733.0, 1307.0);
+/// A special's slanted portrait core, the first one's, left of its plate; the step to the second's.
+pub(crate) const PICTURE: Area = (532.0, 1139.0, 718.0, 1301.0);
 pub(crate) const PICTURE_STEP: f32 = 645.4;
 /// The button "編成" that opens the formation dialog, with its label.
 pub(crate) const FORM_BUTTON: Area = (2152.5, 235.5, 2303.5, 411.0);

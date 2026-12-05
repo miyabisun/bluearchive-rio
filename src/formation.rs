@@ -53,6 +53,9 @@ pub(crate) const TEAM: [(f32, f32); 6] = [
     (1131.0, 1111.0),
 ];
 pub(crate) const TEAM_SIDE: f32 = 169.0;
+/// Half-width and half-height of a team card's slanted core (177x163, centred 2 px above `TEAM`).
+pub(crate) const TEAM_CARD: (f32, f32) = (88.5, 81.5);
+pub(crate) const TEAM_CARD_Y_OFFSET: f32 = -2.0;
 /// The tabs "STRIKER" and "SPECIAL".
 pub(crate) const TABS: [Area; 2] = [
     (1037.0, 259.0, 1254.0, 330.0),

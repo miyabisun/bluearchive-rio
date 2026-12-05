@@ -19,7 +19,8 @@ use crate::{
     Squad, Student,
     aoi::Held,
     formation::{
-        CARD_AROUND, COLUMNS, FRONT_SIDE, Formation, HIDDEN, LIST, TABS, TEAM, TEAM_SIDE, Tab, seat,
+        CARD_AROUND, COLUMNS, FRONT_SIDE, Formation, HIDDEN, LIST, TABS, TEAM, TEAM_CARD,
+        TEAM_CARD_Y_OFFSET, Tab, seat,
     },
     history::Area,
     list::BUTTON,
@@ -39,18 +40,27 @@ pub enum Way {
     Either,
 }
 
+/// The outline a framed mark follows on the game's screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    /// An upright rounded rectangle (list cards, buttons, striker columns).
+    Rounded,
+    /// A 10-degree slanted rounded parallelogram (student cards, tabs, special portraits).
+    Slanted,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Mark {
-    /// A student expected where the game shows "?": the icon about a middle, in a square.
+    /// A student expected where the game shows "?": the icon about a middle, clipped to a slanted card.
     Guess {
         student: i64,
         middle: (f32, f32),
         side: f32,
     },
-    /// Something to press: a card of the list to pick, or the other tab.
-    Pick(Area),
-    /// A card of the team to take out.
-    Drop(Area),
+    /// Something to press: a card of the list to pick, a tab, or a button.
+    Pick(Area, Shape),
+    /// A card or figure of the team to take out.
+    Drop(Area, Shape),
     /// A student to pick that the list does not show: the icon, and the way to scroll.
     Seek {
         student: i64,
@@ -184,7 +194,10 @@ pub fn for_list(rows: &[(f32, bool)], timed: bool) -> Vec<Mark> {
     }
     for &(top, read) in rows {
         if !read {
-            marks.push(Mark::Pick((left, top + up, right, top + down)));
+            marks.push(Mark::Pick(
+                (left, top + up, right, top + down),
+                Shape::Rounded,
+            ));
         }
         marks.push(Mark::Say {
             words: if read { Words::Read } else { Words::Unread },
@@ -783,8 +796,12 @@ pub fn for_formation(
     let placed = |student: &i64| shown.placed.contains(&Some(*student));
     for (slot, student) in shown.placed.iter().enumerate() {
         if student.is_some_and(|student| !attack.contains(&student)) {
-            let ((x, y), half) = (TEAM[slot], TEAM_SIDE / 2.0);
-            marks.push(Mark::Drop((x - half, y - half, x + half, y + half)));
+            let ((x, y), (hw, hy)) = (TEAM[slot], TEAM_CARD);
+            let cy = y + TEAM_CARD_Y_OFFSET;
+            marks.push(Mark::Drop(
+                (x - hw, cy - hy, x + hw, cy + hy),
+                Shape::Slanted,
+            ));
         }
     }
     let (strikers, specials) = attack.split_at(4);
@@ -798,12 +815,15 @@ pub fn for_formation(
     let card = student.and_then(|student| shown.cards.iter().find(|card| card.student == student));
     if let Some(card) = card {
         let ((x, y), (side, up, down)) = (card.middle, CARD_AROUND);
-        marks.push(Mark::Pick((
-            x - side,
-            (y - up).max(LIST.0),
-            x + side,
-            (y + down).min(LIST.1),
-        )));
+        marks.push(Mark::Pick(
+            (
+                x - side,
+                (y - up).max(LIST.0),
+                x + side,
+                (y + down).min(LIST.1),
+            ),
+            Shape::Rounded,
+        ));
     } else if let Some(student) = student {
         let way = way(student, &in_sight, &lead.known, &roll.ranks);
         let middle = match way {
@@ -823,7 +843,7 @@ pub fn for_formation(
         }
     }
     if wanted.iter().all(placed) && !others.iter().all(placed) {
-        marks.push(Mark::Pick(other_tab));
+        marks.push(Mark::Pick(other_tab, Shape::Slanted));
     }
     marks
 }
@@ -920,8 +940,15 @@ pub fn for_standby(team: &Team, attack: [i64; 6]) -> Vec<Mark> {
         Stand::Change(places) => {
             // The words end over the button's right edge.
             let words = note(Words::Change, FORM_BUTTON.2 - CHANGE_HALF);
-            let out = places.into_iter().map(|place| Mark::Drop(figure(place)));
-            [Mark::Pick(FORM_BUTTON), words]
+            let out = places.into_iter().map(|place| {
+                let shape = if place < 4 {
+                    Shape::Rounded
+                } else {
+                    Shape::Slanted
+                };
+                Mark::Drop(figure(place), shape)
+            });
+            [Mark::Pick(FORM_BUTTON, Shape::Rounded), words]
                 .into_iter()
                 .chain(out)
                 .collect()
@@ -943,7 +970,7 @@ pub fn for_standby(team: &Team, attack: [i64; 6]) -> Vec<Mark> {
 /// the button that turns it back to the strikers. Turned so, the screen shows no striker's
 /// name, and the team is told (`for_standby`) once the strikers stand again.
 pub fn for_turned() -> Vec<Mark> {
-    vec![Mark::Pick(TURN_BUTTON)]
+    vec![Mark::Pick(TURN_BUTTON, Shape::Rounded)]
 }
 
 /// Half the width of the words that students are to be changed, on their ground `BAND.1`
@@ -1009,7 +1036,7 @@ mod tests {
     };
 
     use super::{
-        Lead, Mark, Rank, Roll, Seat, Stand, Visit, Way, Words, for_formation, for_list,
+        Lead, Mark, Rank, Roll, Seat, Shape, Stand, Visit, Way, Words, for_formation, for_list,
         for_opponent, for_record, for_standby, for_turned, names, next, opened_with, ranked, roll,
         rows_to, school_place, stand, way,
     };
@@ -1851,7 +1878,7 @@ mod tests {
         );
         assert_eq!(
             marks(Some(9)),
-            [Mark::Pick((1102.0, 654.0, 1298.0, 922.0))],
+            [Mark::Pick((1102.0, 654.0, 1298.0, 922.0), Shape::Rounded)],
             "9 stands: 8"
         );
     }
@@ -1878,12 +1905,12 @@ mod tests {
                 guess(302, 498.0),
                 guess(303, 631.0),
                 // 3 and 4 leave the strikers, 203 the specials.
-                Mark::Drop((455.5, 1026.5, 624.5, 1195.5)),
-                Mark::Drop((645.5, 1026.5, 814.5, 1195.5)),
-                Mark::Drop((1046.5, 1026.5, 1215.5, 1195.5)),
+                Mark::Drop((451.5, 1027.5, 628.5, 1190.5), Shape::Slanted),
+                Mark::Drop((641.5, 1027.5, 818.5, 1190.5), Shape::Slanted),
+                Mark::Drop((1042.5, 1027.5, 1219.5, 1190.5), Shape::Slanted),
                 // 8 is the second card of the second row; the list cuts the card's foot.
                 // 9 is told once 8 stands.
-                Mark::Pick((1102.0, 654.0, 1298.0, 922.0)),
+                Mark::Pick((1102.0, 654.0, 1298.0, 922.0), Shape::Rounded),
             ]
         );
     }
@@ -1901,7 +1928,7 @@ mod tests {
         );
         assert_eq!(
             marks.last(),
-            Some(&Mark::Pick((1102.0, 776.0, 1298.0, 962.0))),
+            Some(&Mark::Pick((1102.0, 776.0, 1298.0, 962.0), Shape::Rounded)),
             "cut at the list's foot"
         );
     }
@@ -1919,8 +1946,8 @@ mod tests {
         assert_eq!(
             marks,
             [
-                Mark::Drop((1046.5, 1026.5, 1215.5, 1195.5)),
-                Mark::Pick((1256.0, 259.0, 1472.0, 330.0)),
+                Mark::Drop((1042.5, 1027.5, 1219.5, 1190.5), Shape::Slanted),
+                Mark::Pick((1256.0, 259.0, 1472.0, 330.0), Shape::Slanted),
             ],
             "the strikers stand: the specials' tab"
         );
@@ -2117,7 +2144,7 @@ mod tests {
         let framed: Vec<_> = marks
             .iter()
             .filter_map(|mark| match mark {
-                Mark::Pick(area) => Some(*area),
+                Mark::Pick(area, Shape::Rounded) => Some(*area),
                 _ => None,
             })
             .collect();
@@ -2237,10 +2264,10 @@ mod tests {
         // the words, and each of them veiled, the name left to read.
         let marks = for_standby(&team([1, 9, 3, 4, 21, 29]), ATTACK);
         let [
-            Mark::Pick(button),
+            Mark::Pick(button, Shape::Rounded),
             Mark::Note { words, .. },
-            Mark::Drop(striker),
-            Mark::Drop(special),
+            Mark::Drop(striker, Shape::Rounded),
+            Mark::Drop(special, Shape::Slanted),
         ] = marks[..]
         else {
             panic!("{marks:?}");
@@ -2256,7 +2283,7 @@ mod tests {
             matches!(
                 marks[..],
                 [
-                    Mark::Pick(_),
+                    Mark::Pick(_, Shape::Rounded),
                     Mark::Note {
                         words: Words::Change,
                         ..
@@ -2273,7 +2300,7 @@ mod tests {
     fn a_screen_turned_to_the_specials_is_marked_at_its_button() {
         use crate::standby::{COLUMN, TURN};
         let marks = for_turned();
-        let [Mark::Pick(button)] = marks[..] else {
+        let [Mark::Pick(button, Shape::Rounded)] = marks[..] else {
             panic!("{marks:?}");
         };
         // The frame is 8 thick inside its area: what the button says lies clear of it, and
