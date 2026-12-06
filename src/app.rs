@@ -13,6 +13,7 @@ use std::{
 use futures::channel::mpsc::UnboundedSender;
 
 use crate::{
+    live::LiveState,
     source::Source,
     store::{Amended, Kept, Registered, Store, Who},
     tier::Tier,
@@ -134,6 +135,7 @@ pub struct Core {
     pub places: Places,
     paused: Arc<AtomicBool>,
     chosen: Arc<Mutex<Option<Choice>>>,
+    live: LiveState,
     changed: UnboundedSender<()>,
 }
 
@@ -144,13 +146,20 @@ impl Core {
             places,
             paused: Arc::new(AtomicBool::new(false)),
             chosen: Arc::default(),
+            live: LiveState::new(),
             changed,
         }
+    }
+
+    /// Shared live observation handle for on-demand MCP state and screenshot queries.
+    pub fn live(&self) -> LiveState {
+        self.live.clone()
     }
 
     /// Takes what the user chose against an opponent (`None`: nothing), for the window to
     /// show and the reading to mark.
     pub fn choose(&self, choice: Option<Choice>) {
+        self.live.set_choice(choice.as_ref());
         *self.chosen.lock().unwrap_or_else(PoisonError::into_inner) = choice;
         let _ = self.changed.unbounded_send(());
     }
@@ -262,6 +271,7 @@ impl Core {
         };
         let (front, who) = (opponent.front, Who::of(opponent.name.as_ref()));
         opponent.counsel = (store.counsel(&front, who, watch::clock())).map_err(not_kept)?;
+        self.live.set_opponent(Some(&opponent));
         self.update(|snapshot| snapshot.opponent = Some(opponent));
         Ok(())
     }
@@ -277,10 +287,11 @@ impl Core {
     /// Starts reading the game.
     pub fn watch(self: &Arc<Self>) {
         let core = Arc::downgrade(self);
-        watch::start(
+        watch::start_observing(
             self.places.database.clone(),
             self.paused.clone(),
             self.chosen.clone(),
+            self.live.clone(),
             move |status, update| {
                 if let Some(core) = core.upgrade() {
                     core.update(|snapshot| snapshot.apply(status, update));
@@ -310,6 +321,7 @@ impl Core {
     /// reading tells where it stands with its next frame.
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Relaxed);
+        self.live.set_paused(paused);
         self.update(|snapshot| {
             snapshot.status = if paused {
                 Status::Paused

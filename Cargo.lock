@@ -586,6 +586,7 @@ dependencies = [
  "gpui-pre-platform",
  "image",
  "include_dir",
+ "raw-window-handle",
  "rusqlite",
  "serde",
  "serde_json",

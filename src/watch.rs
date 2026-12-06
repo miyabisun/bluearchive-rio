@@ -18,6 +18,7 @@ use crate::{
     history::{Plate, Reader},
     list::{self, ROW_ACROSS, ROW_TALL, Row, Shown},
     listing::{self, Band, Fight, Pointed, Told},
+    live::LiveState,
     name,
     opponent::Front,
     standby::{Sight, Team},
@@ -473,8 +474,21 @@ pub fn start(
     chosen: Arc<Mutex<Option<Choice>>>,
     report: impl Fn(Status, Option<Update>) + Send + 'static,
 ) {
+    start_observing(database, paused, chosen, LiveState::new(), report);
+}
+
+/// Starts reading the game while publishing live window, recognition, and overlay metadata
+/// to `live` for on-demand MCP queries without impacting the 60fps capture loop.
+pub fn start_observing(
+    database: PathBuf,
+    paused: Arc<AtomicBool>,
+    chosen: Arc<Mutex<Option<Choice>>>,
+    live: LiveState,
+    report: impl Fn(Status, Option<Update>) + Send + 'static,
+) {
     std::thread::spawn(move || {
-        if let Err(error) = run(&database, &paused, &chosen, &report) {
+        if let Err(error) = run(&database, &paused, &chosen, &live, &report) {
+            live.note_idle_or_paused(Status::Failed(error.clone()), false);
             report(Status::Failed(error), None);
         }
     });
@@ -485,6 +499,7 @@ fn run(
     _database: &std::path::Path,
     _paused: &AtomicBool,
     _chosen: &Mutex<Option<Choice>>,
+    _live: &LiveState,
     _report: &dyn Fn(Status, Option<Update>),
 ) -> Result<(), String> {
     Err("ゲームのウィンドウを読めるのは Windows だけです。".to_owned())
@@ -495,6 +510,7 @@ fn run(
     database: &std::path::Path,
     paused: &AtomicBool,
     chosen: &Mutex<Option<Choice>>,
+    live: &LiveState,
     report: &dyn Fn(Status, Option<Update>),
 ) -> Result<(), String> {
     use std::sync::{
@@ -511,6 +527,7 @@ fn run(
         guide::{self, Visit, Words},
         history::{self, Battle, LIKE, Steady, likeness},
         listing::{Shows, Up},
+        live::{CaptureBackend, FrameObservation, RecognitionDiagnostics},
         opponent,
         overlay::Overlay,
         trail::Trail,
@@ -637,6 +654,41 @@ fn run(
         inside.then(|| history::measured(size, scale, (x, y)))
     }
 
+    fn diagnostics_for(read: &ReadScreen) -> RecognitionDiagnostics {
+        match read {
+            ReadScreen::Record { .. } => RecognitionDiagnostics {
+                last_read_kind: "record",
+                ..Default::default()
+            },
+            ReadScreen::List { rows, .. } => RecognitionDiagnostics {
+                last_read_kind: "list",
+                list_row_count: Some(rows.len()),
+                ..Default::default()
+            },
+            ReadScreen::Opponent { .. } => RecognitionDiagnostics {
+                last_read_kind: "opponent",
+                ..Default::default()
+            },
+            ReadScreen::Formation(shown) => RecognitionDiagnostics {
+                last_read_kind: "formation",
+                formation_tab: Some(shown.tab),
+                formation_placed: Some(shown.placed),
+                formation_visible_cards: Some(shown.cards.len()),
+                ..Default::default()
+            },
+            ReadScreen::Standby { team, turned } => RecognitionDiagnostics {
+                last_read_kind: "standby",
+                standby_turned: Some(*turned),
+                standby_team: Some(*team),
+                ..Default::default()
+            },
+            ReadScreen::Other => RecognitionDiagnostics {
+                last_read_kind: "other",
+                ..Default::default()
+            },
+        }
+    }
+
     let records = |error: rusqlite::Error| format!("戦闘の記録を読み書きできません: {error}");
     if let Some(dir) = database.parent() {
         std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
@@ -682,6 +734,7 @@ fn run(
 
     let latest = LatestFrame::new();
     *LATEST_FRAME.lock().unwrap_or_else(PoisonError::into_inner) = Some(latest.clone());
+    live.attach_gpu_frame(latest.clone());
 
     let (seen, window) = channel();
     let frames = capture::frames(reader.clone(), latest.clone(), move |what| {
@@ -701,10 +754,18 @@ fn run(
         for what in window.try_iter() {
             trouble = match what {
                 Seen::Failed(message) => {
-                    Some(format!("ゲームのウィンドウを取り込めません: {message}"))
+                    let formatted = format!("ゲームのウィンドウを取り込めません: {message}");
+                    live.note_capture_error(Some(formatted.clone()));
+                    Some(formatted)
                 }
-                Seen::Found | Seen::Gone => {
+                Seen::Found => {
                     resync.mark_stale();
+                    live.note_window_found();
+                    None
+                }
+                Seen::Gone => {
+                    resync.mark_stale();
+                    live.note_window_gone();
                     None
                 }
             };
@@ -720,11 +781,13 @@ fn run(
                 if idle_trim.should_trim_on_idle() {
                     latest.trim_idle();
                 }
-                let now = if paused.load(Ordering::Relaxed) {
+                let is_paused = paused.load(Ordering::Relaxed);
+                let now = if is_paused {
                     Status::Paused
                 } else {
                     trouble.clone().map_or(Status::NoGame, Status::Failed)
                 };
+                live.note_idle_or_paused(now.clone(), is_paused);
                 tell(now, &mut status);
                 continue;
             }
@@ -732,7 +795,7 @@ fn run(
         };
         idle_trim.note_active();
         let now = Instant::now();
-        let (origin, in_front, size, frame_changed) = match event {
+        let (origin, in_front, size, frame_changed, backend) = match event {
             FrameEvent::Changed {
                 origin,
                 in_front,
@@ -755,18 +818,20 @@ fn run(
                         last_read = ReadScreen::Other;
                     }
                     last_list_marks = None;
-                    (origin, in_front, size, true)
+                    (origin, in_front, size, true, CaptureBackend::Gpu)
                 } else {
-                    (origin, in_front, size, false)
+                    (origin, in_front, size, false, CaptureBackend::Gpu)
                 }
             }
             FrameEvent::Cpu(shot) => {
-                let size = shot.image.dimensions();
+                let frame = Arc::new(shot.image);
+                live.set_cpu_frame(Some(Arc::clone(&frame)));
+                let size = frame.dimensions();
                 let tops = listing.tops().to_vec();
-                last_read = inspect_cpu(&reader, &mut standing, &shot.image, &tops);
+                last_read = inspect_cpu(&reader, &mut standing, &frame, &tops);
                 last_list_marks = None;
                 resync.mark_synced();
-                (shot.origin, shot.in_front, size, true)
+                (shot.origin, shot.in_front, size, true, CaptureBackend::Cpu)
             }
         };
 
@@ -825,6 +890,7 @@ fn run(
                 let (front, who) = (&opponent.front, Who::of(opponent.name.as_ref()));
                 opponent.counsel = store.counsel(front, who, clock()).map_err(records)?;
                 trail.note(clock(), opponent.trail());
+                live.set_opponent(Some(&opponent));
                 report(status.clone(), Some(Update::Opponent(opponent.clone())));
                 counselled = Some(opponent);
             }
@@ -911,6 +977,7 @@ fn run(
                     held: held.map(|held| held.iter().filter_map(|one| one.id).collect()),
                 };
                 trail.note(clock(), opponent.trail());
+                live.set_opponent(Some(&opponent));
                 report(status.clone(), Some(Update::Opponent(opponent.clone())));
                 counselled = Some(opponent);
             }
@@ -952,6 +1019,20 @@ fn run(
                 _ => overlay.hide(),
             }
         }
+        let overlay_visible =
+            overlay.is_some() && origin.is_some() && in_front && !marks.is_empty();
+        live.record_frame(FrameObservation {
+            origin,
+            size,
+            in_front,
+            backend,
+            frame_changed,
+            now,
+            screen,
+            marks: &marks,
+            overlay_visible,
+            diagnostics: frame_changed.then(|| diagnostics_for(&last_read)),
+        });
         tell(Status::Watching(screen), &mut status);
     }
 }

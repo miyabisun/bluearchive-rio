@@ -1708,6 +1708,20 @@ pub fn opening_place<D: Copy>(
     Some((*display, bounds))
 }
 
+#[cfg(windows)]
+fn window_hwnd(window: &Window) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn window_hwnd(_window: &Window) -> Option<isize> {
+    None
+}
+
 /// Opens the window over what `core` keeps, its changes signalled on `changes`: where it was
 /// left (`opening_place`), or else centred on the primary monitor.
 pub fn open(
@@ -1743,6 +1757,7 @@ pub fn open(
             ..Default::default()
         },
         |window, cx| {
+            core.live().set_rio_window_hwnd(window_hwnd(window));
             cx.set_global(Theme::chosen(settings.theme, window.appearance()));
             let rio = cx.new(|cx| Rio::new(core, changes, settings, window, cx));
             rio.focus_handle(cx).focus(window, cx);
@@ -1762,9 +1777,16 @@ pub fn run(places: Places) {
             let (changed, changes) = mpsc::unbounded();
             let core = Arc::new(Core::new(places, changed));
             core.watch();
+            let live = core.live();
+            let mcp_server =
+                std::sync::Mutex::new(crate::http_mcp::start_live_default(live.clone()));
             let _ = open(core, changes, settings, cx);
-            cx.on_window_closed(|cx, _| {
+            cx.on_window_closed(move |cx, _| {
                 if cx.windows().is_empty() {
+                    live.set_rio_window_hwnd(None);
+                    if let Ok(mut guard) = mcp_server.lock() {
+                        guard.take();
+                    }
                     cx.quit();
                 }
             })
