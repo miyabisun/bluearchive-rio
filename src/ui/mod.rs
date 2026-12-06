@@ -45,8 +45,9 @@ use crate::{
     draft::Draft,
     settings::{Placement, Settings, ThemeChoice},
     sheet::{self, SheetBiasPolicy},
+    similar::InferredAttack,
     source,
-    store::{Kept, Player, Registered, SheetSyncReport},
+    store::{Kept, Player, Registered, SHOWN, SheetSyncReport},
     view::{self, Out, UpdateState},
     watch::{self, Choice, Status},
 };
@@ -80,6 +81,8 @@ const TOAST_STAYS: Duration = Duration::from_secs(3);
 /// defenses and in the history's rows; and how tall a history row is.
 const SEAT: (f32, f32) = (64., 36.);
 const SMALL: Pixels = px(36.);
+/// Icon size for the source similar defense shown under an inferred attack candidate.
+const BASIS_FACE: Pixels = px(22.);
 const BATTLE_ROW: Pixels = px(116.);
 /// What a team's row takes beside its six icons: the gaps, the specials' distance and the
 /// icons' frames.
@@ -970,10 +973,19 @@ impl Rio {
             .and_then(|name| self.plate(&name.png(), theme, window, cx))
             .map(|(picture, wide)| plate_picture(picture, wide, "相手の名前"));
         let names = self.names.clone();
-        let state = match (counsel.likely.is_empty(), &chosen) {
-            (true, _) => "同じ D1 とスペシャルの防衛は、まだ登録がありません。",
-            (false, None) => "D2〜D4 は、下の候補から選ぶと出ます。",
-            (false, Some(_)) => "D2〜D4 は、選んだ候補です。",
+        let chosen_inferred = counsel.likely.is_empty()
+            && chosen.as_ref().is_some_and(|choice| {
+                counsel.inferred.iter().any(|inferred| {
+                    let source = inferred.basis.source_defense;
+                    choice.rest == [source[1], source[2], source[3]]
+                        && choice.attack == Some(inferred.tried.attack)
+                })
+            });
+        let state = match (counsel.likely.is_empty(), chosen_inferred, &chosen) {
+            (true, true, _) => "D2〜D4 は、選んだ類似防衛です。",
+            (true, false, _) => "同じ D1 とスペシャルの防衛は、まだ登録がありません。",
+            (false, _, None) => "D2〜D4 は、下の候補から選ぶと出ます。",
+            (false, _, Some(_)) => "D2〜D4 は、選んだ候補です。",
         };
         let mut page = page
             .child(group(theme, "相手の防衛", name))
@@ -991,6 +1003,115 @@ impl Rio {
                 known.unwrap_or_else(|| format!("生徒#{student}"))
             };
             students.iter().map(name).collect::<Vec<_>>().join("、")
+        };
+        let render_inferred_row = |id: String,
+                                   inferred: &InferredAttack,
+                                   aside: bool,
+                                   taken: bool,
+                                   to: Option<Choice>,
+                                   indent: Pixels,
+                                   cx: &mut Context<Self>|
+         -> AnyElement {
+            let tried = &inferred.tried;
+            let mut why = Vec::new();
+            let faces: Vec<_> = (tried.attack.into_iter().enumerate())
+                .map(|(slot, student)| {
+                    let key = format!("{id}-{slot}");
+                    let out = view::out(student, held, &barred);
+                    let (kind, standing) = match (out.any(), aside) {
+                        (true, _) => ("out", Standing::Out(out)),
+                        (false, true) => ("face", Standing::Faint),
+                        (false, false) => ("face", Standing::Plain),
+                    };
+                    if out.any() {
+                        why.push(view::left_out(&named(&[student]), out).replace('\n', " "));
+                    }
+                    let selector = format!("{kind}:{key}");
+                    portrait(theme, &names, key, student, SMALL, standing, told)
+                        .debug_selector(move || selector.clone())
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            Self::asks_menu(rio.clone(), Asked::Student(student)),
+                        )
+                        .when(slot == 4, |face| face.ml(SP_2))
+                })
+                .collect();
+            let row = if aside {
+                let label = format!("類似推論の攻撃候補（除外）: {}", named(&tried.attack));
+                widgets::set_aside(theme, &id, &label, &why.join("、"))
+            } else {
+                let label = format!("類似推論の攻撃候補: {}", named(&tried.attack));
+                widgets::candidate(theme, &id, &label, taken)
+                    .on_click(cx.listener(move |this, _, _, cx| this.choose(to.clone(), cx)))
+            };
+            let parts = view::fared_parts(tried).into_iter();
+            let video_links = sheet_video_links(theme, &id, tried, told);
+            let fared = div()
+                .id(SharedString::from(format!("fared-{id}")))
+                .flex()
+                .flex_wrap()
+                .flex_1()
+                .min_w_0()
+                .gap_x(SP_2)
+                .font_features(theme::tabular())
+                .children(parts.map(|part| text(part).flex_none().whitespace_nowrap()))
+                .children(video_links);
+            let top_line = div()
+                .flex()
+                .items_center()
+                .gap(SP_2)
+                .w_full()
+                .child(div().flex().flex_none().gap(SP_1).children(faces))
+                .child(fared);
+            let basis_faces =
+                inferred
+                    .basis
+                    .source_defense
+                    .into_iter()
+                    .enumerate()
+                    .map(|(slot, student)| {
+                        let key = format!("basis-{id}-{slot}");
+                        let selector = format!("basis:{id}-{slot}");
+                        face(theme, &names, key, student, BASIS_FACE)
+                            .debug_selector(move || selector.clone())
+                            .border_1()
+                            .border_color(theme.border)
+                            .when(slot == 4, |face| face.ml(SP_1))
+                    });
+            let basis_line = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_x(SP_2)
+                .gap_y(SP_1)
+                .text_size(FS_CAPTION)
+                .text_color(theme.muted)
+                .child(text("根拠").flex_none().whitespace_nowrap())
+                .child(div().flex().flex_none().gap(px(2.)).children(basis_faces))
+                .child(
+                    text(inferred.basis.signature.clone())
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .font_features(theme::tabular()),
+                )
+                .child(
+                    text(view::inferred_basis_text(inferred))
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .font_features(theme::tabular()),
+                );
+            row.ml(indent)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(SP_1)
+                        .child(top_line)
+                        .child(basis_line),
+                )
+                .into_any_element()
         };
         let mut ground = None;
         for (rank, likely) in counsel.likely.iter().enumerate() {
@@ -1067,6 +1188,7 @@ impl Rio {
             // user can take, those set aside for a student left out. A student's menu (the
             // right button) bars the student or lets the student back in.
             let offered = view::offered(&likely.attacks, held, &barred);
+            let usable_exact = offered.iter().filter(|(_, aside)| !*aside).count();
             for (nth, (tried, aside)) in offered.into_iter().enumerate() {
                 let taken = picked.is_some_and(|choice| choice.attack == Some(tried.attack));
                 let to = Some(choose((!taken).then_some(tried.attack)));
@@ -1107,47 +1229,7 @@ impl Rio {
                 // takes the registration away. Video links from the external spreadsheet
                 // open in the browser without toggling attack selection.
                 let parts = view::fared_parts(tried).into_iter();
-                let videos: Vec<String> = tried
-                    .sheet
-                    .as_ref()
-                    .map(|sheet| {
-                        sheet
-                            .video_urls
-                            .iter()
-                            .filter(|url| source::of_web(url))
-                            .take(3)
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let video_count = videos.len();
-                let video_links = videos.into_iter().enumerate().map(|(idx, url)| {
-                    let label = if video_count == 1 {
-                        "動画".to_owned()
-                    } else {
-                        format!("動画{}", idx + 1)
-                    };
-                    let selector = format!("video:{id}:{idx}");
-                    let tip = format!("{url}\n押すとブラウザで開きます。");
-                    div()
-                        .id(SharedString::from(format!("video-{id}-{idx}")))
-                        .debug_selector(move || selector.clone())
-                        .role(gpui::Role::Link)
-                        .aria_label(url.clone())
-                        .tab_stop(true)
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .text_color(theme.muted)
-                        .underline()
-                        .cursor_pointer()
-                        .when(told, |link| link.tooltip(widgets::tooltip(tip)))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            cx.open_url(&url);
-                        })
-                        .child(text(label))
-                });
+                let video_links = sheet_video_links(theme, &id, tried, told);
                 let fared = div()
                     .id(SharedString::from(format!("fared-{id}")))
                     .flex()
@@ -1182,6 +1264,68 @@ impl Rio {
                 // Where an attack's icons would start.
                 let indent = RANK + SP_2 * 3. + widgets::TICK;
                 page = page.child(widgets::quiet(theme, none).ml(indent).py(SP_1));
+            }
+            if usable_exact < SHOWN && !likely.inferred.is_empty() {
+                let heading_selector = format!("similar-heading:likely-{rank}");
+                let heading = div()
+                    .debug_selector(move || heading_selector.clone())
+                    .ml(RANK + SP_2)
+                    .mt(SP_2)
+                    .pt(SP_1)
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .text_size(FS_CAPTION)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.muted)
+                    .child(text("類似防衛からの推論"));
+                page = page.child(heading);
+                let inferred_offered = view::offered_inferred(&likely.inferred, held, &barred);
+                for (nth, (inferred, aside)) in inferred_offered.into_iter().enumerate() {
+                    let taken =
+                        picked.is_some_and(|choice| choice.attack == Some(inferred.tried.attack));
+                    let to = Some(choose((!taken).then_some(inferred.tried.attack)));
+                    page = page.child(render_inferred_row(
+                        format!("inferred-{rank}-{nth}"),
+                        inferred,
+                        aside,
+                        taken,
+                        to,
+                        RANK + SP_2,
+                        cx,
+                    ));
+                }
+            }
+        }
+        if counsel.likely.is_empty() && !counsel.inferred.is_empty() {
+            let how = widgets::quiet(theme, "攻撃を選ぶと、編成の画面で案内します")
+                .font_weight(FontWeight::NORMAL)
+                .into_any_element();
+            page = page.child(
+                group(theme, "類似防衛からの推論", Some(how))
+                    .debug_selector(|| "similar-heading:front".to_owned()),
+            );
+            let inferred_offered = view::offered_inferred(&counsel.inferred, held, &barred);
+            for (nth, (inferred, aside)) in inferred_offered.into_iter().enumerate() {
+                let source = inferred.basis.source_defense;
+                let basis_rest = [source[1], source[2], source[3]];
+                let taken = chosen.as_ref().is_some_and(|choice| {
+                    choice.rest == basis_rest && choice.attack == Some(inferred.tried.attack)
+                });
+                let to = (!taken).then(|| Choice {
+                    front,
+                    name: opponent.name.clone(),
+                    rest: basis_rest,
+                    attack: Some(inferred.tried.attack),
+                });
+                page = page.child(render_inferred_row(
+                    format!("front-inferred-{nth}"),
+                    inferred,
+                    aside,
+                    taken,
+                    to,
+                    px(0.),
+                    cx,
+                ));
             }
         }
         page.into_any_element()
@@ -1784,6 +1928,62 @@ impl Rio {
             .child(widgets::quiet(theme, records))
             .into_any_element()
     }
+}
+
+/// External spreadsheet video links for an attack row: muted underlined text that opens
+/// in the browser without toggling attack selection.
+fn sheet_video_links(
+    theme: &Theme,
+    id: &str,
+    tried: &crate::store::Tried,
+    told: bool,
+) -> Vec<AnyElement> {
+    let videos: Vec<String> = tried
+        .sheet
+        .as_ref()
+        .map(|sheet| {
+            sheet
+                .video_urls
+                .iter()
+                .filter(|url| source::of_web(url))
+                .take(3)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let video_count = videos.len();
+    videos
+        .into_iter()
+        .enumerate()
+        .map(|(idx, url)| {
+            let label = if video_count == 1 {
+                "動画".to_owned()
+            } else {
+                format!("動画{}", idx + 1)
+            };
+            let selector = format!("video:{id}:{idx}");
+            let tip = format!("{url}\n押すとブラウザで開きます。");
+            div()
+                .id(SharedString::from(format!("video-{id}-{idx}")))
+                .debug_selector(move || selector.clone())
+                .role(gpui::Role::Link)
+                .aria_label(url.clone())
+                .tab_stop(true)
+                .flex_none()
+                .whitespace_nowrap()
+                .text_color(theme.muted)
+                .underline()
+                .cursor_pointer()
+                .when(told, |link| link.tooltip(widgets::tooltip(tip)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    cx.open_url(&url);
+                })
+                .child(text(label))
+                .into_any_element()
+        })
+        .collect()
 }
 
 /// A group of a page under its heading (body-sm, bold, over a rule), with what stands at the

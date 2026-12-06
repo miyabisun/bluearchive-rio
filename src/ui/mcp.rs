@@ -2251,6 +2251,7 @@ mod tests {
                                 sheet: None,
                             },
                         ],
+                        inferred: Vec::new(),
                     },
                     Likely {
                         rest: rest_1,
@@ -2264,8 +2265,10 @@ mod tests {
                         registered: false,
                         sheet_count: 0,
                         attacks: Vec::new(),
+                        inferred: Vec::new(),
                     },
                 ],
+                inferred: Vec::new(),
             },
             // 10124 is intentionally missing from `held` so `attack_unheld` is set aside.
             held: Some(vec![

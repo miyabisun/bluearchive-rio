@@ -1886,7 +1886,7 @@ mod tests {
         let opponent = |front: Front, name: Option<u32>| Opponent {
             front,
             name: name.map(plate),
-            counsel: Counsel { likely: Vec::new() },
+            counsel: Counsel::default(),
             held: None,
         };
         let choice = Choice {

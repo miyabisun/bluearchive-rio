@@ -161,6 +161,7 @@ fn opponent() -> Opponent {
         registered: false,
         sheet_count: 0,
         attacks: vec![tried(ATTACKS[0], 2, 3), tried(ATTACKS[1], 1, 2)],
+        inferred: Vec::new(),
     };
     let others = Likely {
         rest: BEHIND[1],
@@ -174,12 +175,14 @@ fn opponent() -> Opponent {
         registered: false,
         sheet_count: 0,
         attacks: Vec::new(),
+        inferred: Vec::new(),
     };
     Opponent {
         front: FRONT,
         name: None,
         counsel: Counsel {
             likely: vec![own, others],
+            inferred: Vec::new(),
         },
         held: None,
     }
@@ -352,7 +355,7 @@ fn a_front_never_seen_says_so(cx: &mut TestAppContext) {
     let (_, core, vcx) = open(cx);
     set(&core, vcx, |snapshot| {
         let mut unseen = opponent();
-        unseen.counsel = Counsel { likely: Vec::new() };
+        unseen.counsel = Counsel::default();
         snapshot.opponent = Some(unseen);
     });
     assert!(shows(
@@ -996,7 +999,7 @@ fn a_formation_is_registered_once_it_is_whole_and_shows_against_its_front(cx: &m
     // An opponent with the front, nothing known behind it.
     set(&core, vcx, |snapshot| {
         let mut unseen = opponent();
-        unseen.counsel = Counsel { likely: Vec::new() };
+        unseen.counsel = Counsel::default();
         snapshot.opponent = Some(unseen);
     });
     let registered = |core: &Core| {
@@ -1253,7 +1256,7 @@ fn one_barred_is_put_into_a_formation_and_an_opponents_like_anybody(cx: &mut Tes
     // An opponent with the front, nothing known behind it.
     set(&core, vcx, |snapshot| {
         let mut unseen = opponent();
-        unseen.counsel = Counsel { likely: Vec::new() };
+        unseen.counsel = Counsel::default();
         snapshot.opponent = Some(unseen);
     });
     // トキ of a tier, whom the user cannot send: she stands where her tier puts her, before
@@ -1525,7 +1528,7 @@ fn a_formation_is_registered_with_the_record_and_the_page_it_was_told_with(
     let (rio, core, vcx) = compose(cx);
     set(&core, vcx, |snapshot| {
         let mut unseen = opponent();
-        unseen.counsel = Counsel { likely: Vec::new() };
+        unseen.counsel = Counsel::default();
         snapshot.opponent = Some(unseen);
     });
     fill(&rio, vcx, 0, ATTACKS[0]);
@@ -2473,6 +2476,7 @@ fn match_tab_shows_sheet_reference_candidates_and_video_links_without_selecting_
                     }),
                 },
             ],
+            inferred: Vec::new(),
         }];
         // Bar トキ (10062), who stands in ATTACKS[1]: excluded just like user battles.
         snapshot.barred = vec![10062];
@@ -2516,7 +2520,7 @@ fn settings_sheet_sync_bias_policy_and_clear_work_offline(cx: &mut TestAppContex
     // Place an opponent with empty counsel so we can observe live refresh on sync & bias toggle.
     set(&core, vcx, |snapshot| {
         let mut opp = opponent();
-        opp.counsel = Counsel { likely: Vec::new() };
+        opp.counsel = Counsel::default();
         snapshot.opponent = Some(opp);
     });
 
@@ -2589,4 +2593,192 @@ fn startup_auto_sync_runs_once_when_needed_and_skips_when_recent(cx: &mut TestAp
         1,
         "recent sync is not repeated"
     );
+}
+
+#[gpui::test]
+fn match_tab_displays_inferred_attacks_separately_and_selects_into_choice(cx: &mut TestAppContext) {
+    use crate::similar::{ArmorFit, InferenceBasis, InferredAttack, SignatureMatch};
+
+    let inferred_usable = [10005, 10006, 10007, 10008, 20016, 20027];
+    let inferred_barred = [10005, 10006, MIKA, 10008, 20016, 20027];
+    let basis_defense = [13010, 10005, 10006, 10000, 20016, 20053];
+
+    let (_, core, vcx) = open(cx);
+    set(&core, vcx, |snapshot| {
+        let mut opp = opponent();
+        opp.counsel.likely[0].inferred = vec![
+            InferredAttack {
+                tried: Tried {
+                    attack: inferred_barred,
+                    wins: 4,
+                    battles: 4,
+                    registered: false,
+                    reported: None,
+                    sheet: None,
+                },
+                score: 94,
+                basis: InferenceBasis {
+                    source_defense: basis_defense,
+                    signature: "3c / 3 / 6c / 7c".to_owned(),
+                    similarity: 95,
+                    signature_match: SignatureMatch::Exact,
+                    same_strikers: 3,
+                    same_specials: 2,
+                    armor_fit: ArmorFit::Favorable,
+                    reasons: vec![
+                        "隊列一致".to_owned(),
+                        "SP 2一致".to_owned(),
+                        "相性有利".to_owned(),
+                    ],
+                },
+            },
+            InferredAttack {
+                tried: Tried {
+                    attack: inferred_usable,
+                    wins: 3,
+                    battles: 4,
+                    registered: false,
+                    reported: None,
+                    sheet: None,
+                },
+                score: 88,
+                basis: InferenceBasis {
+                    source_defense: basis_defense,
+                    signature: "3c / 3 / 6c / 7c".to_owned(),
+                    similarity: 92,
+                    signature_match: SignatureMatch::Exact,
+                    same_strikers: 3,
+                    same_specials: 2,
+                    armor_fit: ArmorFit::Favorable,
+                    reasons: vec![
+                        "隊列一致".to_owned(),
+                        "SP 2一致".to_owned(),
+                        "相性有利".to_owned(),
+                    ],
+                },
+            },
+        ];
+        // Bar MIKA so `inferred_barred` is moved below `inferred_usable` and marked with red slash.
+        snapshot.barred = vec![MIKA];
+        snapshot.opponent = Some(opp);
+    });
+
+    // Clear separation between exact attacks and inferred attacks.
+    assert!(has(vcx, "similar-heading:likely-0"));
+    assert!(shows(vcx, "類似防衛からの推論"));
+    assert!(shows(vcx, "3c / 3 / 6c / 7c"));
+    assert!(shows(vcx, "類似 92%・隊列一致・SP 2一致・相性有利"));
+
+    // Usable inferred attack comes first; barred inferred attack moves below with red-slash marker.
+    let usable_row = bounds(vcx, "candidate:inferred-0-0").expect("usable inferred row");
+    let excluded_row = bounds(vcx, "excluded:inferred-0-1").expect("excluded inferred row");
+    assert!(usable_row.top() < excluded_row.top());
+    assert!(
+        has(vcx, "out:inferred-0-1-2"),
+        "barred student gets red slash"
+    );
+
+    // Basis defense shows all 6 icons on a single horizontal line.
+    let mut prev_left = usable_row.left();
+    let first_basis = bounds(vcx, "basis:inferred-0-0-0").expect("basis D1");
+    for slot in 0..6 {
+        let icon = bounds(vcx, &format!("basis:inferred-0-0-{slot}")).expect("basis icon");
+        assert!(icon.left() >= prev_left, "slot {slot} stands to the right");
+        assert!(
+            (icon.top() - first_basis.top()).abs() < px(1.),
+            "basis defense icons stay on one row without wrapping"
+        );
+        prev_left = icon.left();
+    }
+
+    // Clicking the usable inferred attack selects it into `Choice` for overlay guidance.
+    click(vcx, "candidate:inferred-0-0");
+    assert_eq!(core.chosen(), choice(BEHIND[0], Some(inferred_usable)));
+    assert!(has(vcx, "chosen:inferred-0-0"));
+
+    // Clicking again clears the attack choice while keeping the defense.
+    click(vcx, "chosen:inferred-0-0");
+    assert_eq!(core.chosen(), choice(BEHIND[0], None));
+}
+
+#[gpui::test]
+fn match_tab_displays_front_inferred_attacks_when_no_exact_defense_exists(cx: &mut TestAppContext) {
+    use crate::similar::{ArmorFit, InferenceBasis, InferredAttack, SignatureMatch};
+
+    let inferred_attack = [10005, 10006, 10007, 10008, 20016, 20027];
+    let basis_defense = [13010, 10005, 10006, 10002, 20001, 20016];
+    let basis_rest = [10005, 10006, 10002];
+
+    let (_, core, vcx) = open(cx);
+    // Test at minimum window width (528px) to verify 1-row non-wrapping layout.
+    vcx.simulate_resize(size(px(super::WINDOW_LEAST.0), px(super::WINDOW_LEAST.1)));
+    set(&core, vcx, |snapshot| {
+        let mut opp = opponent();
+        opp.counsel = Counsel {
+            likely: Vec::new(),
+            inferred: vec![InferredAttack {
+                tried: Tried {
+                    attack: inferred_attack,
+                    wins: 2,
+                    battles: 2,
+                    registered: false,
+                    reported: None,
+                    sheet: None,
+                },
+                score: 84,
+                basis: InferenceBasis {
+                    source_defense: basis_defense,
+                    signature: "3c / 3 / 6c / 7c".to_owned(),
+                    similarity: 86,
+                    signature_match: SignatureMatch::FrontOnly { d1_same_code: true },
+                    same_strikers: 1,
+                    same_specials: 1,
+                    armor_fit: ArmorFit::Favorable,
+                    reasons: vec![
+                        "D1 一致".to_owned(),
+                        "SP 1一致".to_owned(),
+                        "相性有利".to_owned(),
+                    ],
+                },
+            }],
+        };
+        snapshot.opponent = Some(opp);
+    });
+
+    assert!(shows(
+        vcx,
+        "同じ D1 とスペシャルの防衛は、まだ登録がありません。"
+    ));
+    assert!(!shows(vcx, "防衛の候補"));
+    assert!(has(vcx, "similar-heading:front"));
+    assert!(shows(vcx, "類似防衛からの推論"));
+    assert!(shows(vcx, "3c / 3 / 6c / 7c"));
+
+    // Verify all 6 attack icons and all 6 basis icons stay on single rows at minimum width.
+    let atk0 = bounds(vcx, "face:front-inferred-0-0").expect("attack A1");
+    for slot in 1..6 {
+        let icon = bounds(vcx, &format!("face:front-inferred-0-{slot}")).expect("attack icon");
+        assert!(
+            (icon.top() - atk0.top()).abs() < px(1.),
+            "attack icon {slot} must not wrap at minimum width"
+        );
+    }
+    let bas0 = bounds(vcx, "basis:front-inferred-0-0").expect("basis D1");
+    for slot in 1..6 {
+        let icon = bounds(vcx, &format!("basis:front-inferred-0-{slot}")).expect("basis icon");
+        assert!(
+            (icon.top() - bas0.top()).abs() < px(1.),
+            "basis icon {slot} must not wrap at minimum width"
+        );
+    }
+
+    // Clicking the front-inferred candidate selects it into `Choice` for overlay guidance.
+    click(vcx, "candidate:front-inferred-0");
+    assert_eq!(core.chosen(), choice(basis_rest, Some(inferred_attack)));
+    assert!(has(vcx, "chosen:front-inferred-0"));
+    assert!(shows(vcx, "D2〜D4 は、選んだ類似防衛です。"));
+
+    // Clicking again clears selection completely.
+    click(vcx, "chosen:front-inferred-0");
+    assert_eq!(core.chosen(), None);
 }

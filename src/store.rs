@@ -12,7 +12,7 @@
 //! tells roughly when its battle was, and a record opened from a row is that row's battle.
 //! A row is kept with the row seen right above it; nothing else orders the rows.
 
-use std::{cell::RefCell, path::Path};
+use std::{cell::RefCell, collections::HashMap, path::Path};
 
 use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value};
 
@@ -23,6 +23,7 @@ use crate::{
     listing::{self, Fight, Listed, Match, Sight, Sighting, Sights, Told},
     opponent::Front,
     sheet::{ParseResult, SheetBiasPolicy},
+    similar::{self, DefensePoolEntry, InferredAttack, StudentIndex},
     source::{self, Reported, Source},
     tier::Tier,
 };
@@ -271,6 +272,9 @@ pub struct Likely {
     /// The attacks that won against it at least once, the best first: all of them, for
     /// the window to offer those the user can take (`view::offered`).
     pub attacks: Vec<Tried>,
+    /// Attack formations inferred from similar defenses across own battles, registrations,
+    /// and imported spreadsheet records (excluding attacks already in `attacks`).
+    pub inferred: Vec<InferredAttack>,
 }
 
 /// How long ago, in seconds, a battle still tells what the opponent uses now (a month), and
@@ -311,11 +315,15 @@ impl<'a> Who<'a> {
 pub const SHOWN: usize = 5;
 
 /// What the records say against an opponent's front: the defenses that may stand behind
-/// it, the likeliest first, `SHOWN` at most. Which of them does, and which attack to take,
+/// it, the likeliest first, `SHOWN` at most, and attack candidates inferred from similar
+/// defenses when no exact-front defense exists. Which of them does, and which attack to take,
 /// is the user's to say.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Counsel {
     pub likely: Vec<Likely>,
+    /// Attacks inferred from similar defenses based on the visible front (D1 + specials)
+    /// when `likely` is empty.
+    pub inferred: Vec<InferredAttack>,
 }
 
 impl Counsel {
@@ -520,6 +528,7 @@ fn likely(
                 registered: found.registered,
                 sheet_count: found.sheet_count,
                 attacks: Vec::new(),
+                inferred: Vec::new(),
             };
             (likely, order)
         })
@@ -1242,7 +1251,198 @@ impl Store {
             });
             defense.attacks = tried;
         }
-        Ok(Counsel { likely })
+        let pool = self.defense_pool(bias)?;
+        let index = StudentIndex::snapshot();
+        let inferred = if likely.is_empty() {
+            similar::infer_for_front(*front, &pool, bias, &index)
+        } else {
+            for defense in &mut likely {
+                let [second, third, fourth] = defense.rest;
+                let [left, right] = specials;
+                let whole = [front.first, second, third, fourth, left, right];
+                let exclude: Vec<[i64; 6]> = defense.attacks.iter().map(|t| t.attack).collect();
+                defense.inferred = similar::infer_for_defense(whole, &exclude, &pool, bias, &index);
+            }
+            Vec::new()
+        };
+        Ok(Counsel { likely, inferred })
+    }
+
+    /// Aggregates winning attacks per defense across own battles, manual registrations, and
+    /// imported spreadsheet records (respecting `bias`) for similar-defense inference.
+    pub fn defense_pool(&self, bias: SheetBiasPolicy) -> rusqlite::Result<Vec<DefensePoolEntry>> {
+        let team_at = |row: &rusqlite::Row<'_>, offset: usize| -> rusqlite::Result<[i64; 6]> {
+            let mut team = [0i64; 6];
+            for (slot, student) in team.iter_mut().enumerate() {
+                *student = row.get(offset + slot)?;
+            }
+            team[4..].sort_unstable();
+            Ok(team)
+        };
+        let mut by_defense: HashMap<[i64; 6], HashMap<[i64; 6], Tried>> = HashMap::new();
+
+        // 1. Own battle records.
+        let mut battle_stmt = self.0.prepare(
+            "SELECT d1, d2, d3, d4, dsp1, dsp2, a1, a2, a3, a4, asp1, asp2,
+                    SUM(attacker_won), COUNT(*)
+             FROM battles
+             GROUP BY d1, d2, d3, d4, dsp1, dsp2, a1, a2, a3, a4, asp1, asp2",
+        )?;
+        let battle_rows = battle_stmt.query_map([], |row| {
+            Ok((
+                team_at(row, 0)?,
+                team_at(row, 6)?,
+                row.get::<_, u32>(12)?,
+                row.get::<_, u32>(13)?,
+            ))
+        })?;
+        for row in battle_rows {
+            let (defense, attack, wins, battles) = row?;
+            let entry = by_defense.entry(defense).or_default();
+            let slot = entry.entry(attack).or_insert_with(|| Tried {
+                attack,
+                wins: 0,
+                battles: 0,
+                registered: false,
+                reported: None,
+                sheet: None,
+            });
+            slot.wins = slot.wins.saturating_add(wins);
+            slot.battles = slot.battles.saturating_add(battles);
+        }
+
+        // 2. Manual registrations.
+        let mut reg_stmt = self.0.prepare(
+            "SELECT d1, d2, d3, d4, dsp1, dsp2, a1, a2, a3, a4, asp1, asp2,
+                    reported_battles, reported_wins
+             FROM registered",
+        )?;
+        let reg_rows = reg_stmt.query_map([], |row| {
+            let (battles, wins): (Option<u32>, Option<u32>) = (row.get(12)?, row.get(13)?);
+            let reported = battles.zip(wins).and_then(|(b, w)| Reported::new(b, w));
+            Ok((team_at(row, 0)?, team_at(row, 6)?, reported))
+        })?;
+        for row in reg_rows {
+            let (defense, attack, reported) = row?;
+            let entry = by_defense.entry(defense).or_default();
+            let slot = entry.entry(attack).or_insert_with(|| Tried {
+                attack,
+                wins: 0,
+                battles: 0,
+                registered: false,
+                reported: None,
+                sheet: None,
+            });
+            slot.registered = true;
+            slot.reported = reported;
+        }
+
+        // 3. Imported external spreadsheet records (respecting `SheetBiasPolicy`).
+        let stats_filter = if bias == SheetBiasPolicy::Exclude {
+            " WHERE stats = 1"
+        } else {
+            ""
+        };
+        let mut sheet_stmt = self.0.prepare(&format!(
+            "SELECT d1, d2, d3, d4, dsp1, dsp2, a1, a2, a3, a4, asp1, asp2,
+                    attacker_won, stats, video_url
+             FROM sheet_battles{stats_filter}
+             ORDER BY attacker_won DESC, id DESC"
+        ))?;
+        let sheet_rows = sheet_stmt.query_map([], |row| {
+            Ok((
+                team_at(row, 0)?,
+                team_at(row, 6)?,
+                row.get::<_, bool>(12)?,
+                row.get::<_, bool>(13)?,
+                row.get::<_, Option<String>>(14)?,
+            ))
+        })?;
+        for row in sheet_rows {
+            let (defense, attack, won, stats, video_url) = row?;
+            let entry = by_defense.entry(defense).or_default();
+            let slot = entry.entry(attack).or_insert_with(|| Tried {
+                attack,
+                wins: 0,
+                battles: 0,
+                registered: false,
+                reported: None,
+                sheet: None,
+            });
+            let record = slot.sheet.get_or_insert_with(SheetRecord::default);
+            if stats {
+                record.stats_battles = record.stats_battles.saturating_add(1);
+                if won {
+                    record.stats_wins = record.stats_wins.saturating_add(1);
+                }
+            } else {
+                record.biased_battles = record.biased_battles.saturating_add(1);
+                if won {
+                    record.biased_wins = record.biased_wins.saturating_add(1);
+                }
+            }
+            if let Some(url) = video_url
+                && source::of_web(&url)
+                && record.video_urls.len() < 5
+                && !record.video_urls.contains(&url)
+            {
+                record.video_urls.push(url);
+            }
+        }
+
+        let mut pool: Vec<DefensePoolEntry> = by_defense
+            .into_iter()
+            .filter_map(|(defense, attacks)| {
+                let winning: Vec<Tried> = attacks
+                    .into_values()
+                    .filter(|tried| {
+                        tried.wins > 0
+                            || tried.registered
+                            || tried.sheet.as_ref().is_some_and(|s| s.total_wins() > 0)
+                    })
+                    .collect();
+                (!winning.is_empty()).then_some(DefensePoolEntry {
+                    defense,
+                    attacks: winning,
+                })
+            })
+            .collect();
+        pool.sort_by_key(|entry| entry.defense);
+        Ok(pool)
+    }
+
+    /// Infers attacks against a full 6-student `defense` from similar defenses across all
+    /// stored sources (`battles`, `registered`, `sheet_battles`).
+    pub fn infer_similar_defense(
+        &self,
+        defense: [i64; 6],
+        exclude_attacks: &[[i64; 6]],
+        bias: SheetBiasPolicy,
+    ) -> rusqlite::Result<Vec<InferredAttack>> {
+        let pool = self.defense_pool(bias)?;
+        Ok(similar::infer_for_defense(
+            defense,
+            exclude_attacks,
+            &pool,
+            bias,
+            &StudentIndex::snapshot(),
+        ))
+    }
+
+    /// Infers attacks against a visible `Front` (D1 + specials) from similar defenses across
+    /// all stored sources when no exact-front defense exists.
+    pub fn infer_similar_front(
+        &self,
+        front: &Front,
+        bias: SheetBiasPolicy,
+    ) -> rusqlite::Result<Vec<InferredAttack>> {
+        let pool = self.defense_pool(bias)?;
+        Ok(similar::infer_for_front(
+            *front,
+            &pool,
+            bias,
+            &StudentIndex::snapshot(),
+        ))
     }
 
     /// Imports parsed spreadsheet rows into `sheet_battles` (deduplicating against existing
@@ -3799,6 +3999,176 @@ mod tests {
                 .unwrap()
                 .likely
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn similar_defense_inference_crosses_all_three_sources_and_handles_unseen_front() {
+        use crate::{
+            history::{Battle, Fighter, Party},
+            sheet::{ParseResult, SheetBattle, SheetBiasPolicy},
+            similar::SignatureMatch,
+            source::{Reported, Source},
+        };
+
+        let store = store();
+        let make_battle = |attack: [i64; 6], defense: [i64; 6], won: bool, dmg: u32| {
+            let team = |ids: [i64; 6], base: u32| -> [Fighter; 6] {
+                std::array::from_fn(|i| Fighter {
+                    student: ids[i],
+                    damage: base + i as u32,
+                })
+            };
+            Battle {
+                attacker: Party {
+                    plate: Some(plate(1)),
+                    team: team(attack, dmg),
+                },
+                defender: Party {
+                    plate: Some(plate(2)),
+                    team: team(defense, dmg + 100),
+                },
+                attacker_won: won,
+                user_attacked: true,
+            }
+        };
+
+        // Target defense: ユウカ(3c), ホシノ(3), イオリ(6c), ハルナ(7c) | イロハ(20016), 水シロコ(20027)
+        let target_def = [13010, 10005, 10006, 10002, 20016, 20027];
+        let target_front = Front {
+            first: 13010,
+            specials: [20016, 20027],
+        };
+        // Exact attack already recorded against target_def (must not be duplicated in `inferred`).
+        let exact_atk = [10005, 10037, 10059, 10006, 20016, 20008];
+        store
+            .save(&make_battle(exact_atk, target_def, true, 1000))
+            .unwrap();
+
+        // Source 1 (own battles): similar defense with exact same signature `3c / 3 / 6c / 7c`
+        // (ハルナ 10002 -> アル 10000, both 7c DamageDealer).
+        let sim_own_def = [13010, 10005, 10006, 10000, 20016, 20027];
+        let sim_own_atk = [10005, 10006, 10007, 10008, 20016, 20027];
+        store
+            .save(&make_battle(sim_own_atk, sim_own_def, true, 2000))
+            .unwrap();
+        store
+            .save(&make_battle(exact_atk, sim_own_def, true, 2100))
+            .unwrap();
+
+        // Source 2 (manual registration): similar defense with 1 special swapped (水シロコ -> ヒビキ).
+        let sim_reg_def = [13010, 10005, 10006, 10002, 20001, 20016];
+        let sim_reg_atk = [10005, 10006, 10012, 10016, 20016, 20027];
+        store
+            .register(
+                sim_reg_atk,
+                sim_reg_def,
+                &Source {
+                    reported: Reported::new(5, 4),
+                    url: None,
+                },
+            )
+            .unwrap();
+
+        // Source 3 (imported spreadsheet): biased-only winning attack on another similar defense.
+        let sim_sheet_def = [13010, 10005, 10006, 10000, 20001, 20016];
+        let sim_sheet_atk = [10005, 10006, 10017, 10018, 20016, 20027];
+        let parsed = ParseResult {
+            battles: vec![SheetBattle {
+                attack: sim_sheet_atk,
+                defense: sim_sheet_def,
+                attacker_won: true,
+                video_url: Some("https://youtu.be/sim1".to_owned()),
+                note: None,
+                version: Some("v1".to_owned()),
+                stats: false,
+                fingerprint: "sim-sheet-1".to_owned(),
+            }],
+            duplicates: 0,
+            skipped: 0,
+            unresolved: Vec::new(),
+        };
+        store
+            .import_sheet_battles("https://example.com/sheet.csv", &parsed, 1_000)
+            .unwrap();
+
+        // Case A: Exact-front defense exists -> `likely[0].inferred` gathers candidates from all 3 sources
+        // without duplicating `exact_atk`.
+        let counsel = store
+            .counsel_with(
+                &target_front,
+                Who::Untold,
+                NOW,
+                SheetBiasPolicy::ReferenceOnly,
+            )
+            .unwrap();
+        assert!(counsel.inferred.is_empty());
+        let first_likely = counsel
+            .likely
+            .iter()
+            .find(|l| l.rest == [10005, 10006, 10002])
+            .expect("target defense is in likely");
+        let inferred_attacks: Vec<[i64; 6]> = first_likely
+            .inferred
+            .iter()
+            .map(|i| i.tried.attack)
+            .collect();
+        assert!(
+            !inferred_attacks.contains(&exact_atk),
+            "exact attack must not duplicate in inferred"
+        );
+        assert!(inferred_attacks.contains(&sim_own_atk));
+        assert!(inferred_attacks.contains(&sim_reg_atk));
+        assert!(inferred_attacks.contains(&sim_sheet_atk));
+        let own_inf = first_likely
+            .inferred
+            .iter()
+            .find(|i| i.tried.attack == sim_own_atk)
+            .unwrap();
+        assert_eq!(own_inf.basis.source_defense, sim_own_def);
+        assert_eq!(own_inf.basis.signature, "3c / 3 / 6c / 7c");
+        assert_eq!(own_inf.basis.signature_match, SignatureMatch::Exact);
+
+        // Under Exclude policy, biased-only sheet attack disappears from inference too.
+        let excluded = store
+            .counsel_with(&target_front, Who::Untold, NOW, SheetBiasPolicy::Exclude)
+            .unwrap();
+        let excluded_likely = excluded
+            .likely
+            .iter()
+            .find(|l| l.rest == [10005, 10006, 10002])
+            .unwrap();
+        assert!(
+            !excluded_likely
+                .inferred
+                .iter()
+                .any(|i| i.tried.attack == sim_sheet_atk)
+        );
+
+        // Case B: Unseen front (same D1 ユウカ + SP イロハ / アコ, no exact defense recorded)
+        // -> `counsel.likely` is empty, `counsel.inferred` recommends attacks from similar fronts.
+        let unseen_front = Front {
+            first: 13010,
+            specials: [20008, 20016],
+        };
+        let front_counsel = store
+            .counsel_with(
+                &unseen_front,
+                Who::Untold,
+                NOW,
+                SheetBiasPolicy::ReferenceOnly,
+            )
+            .unwrap();
+        assert!(front_counsel.likely.is_empty());
+        assert!(
+            !front_counsel.inferred.is_empty(),
+            "unseen front still gets inferred attack candidates from similar defenses"
+        );
+        assert!(
+            front_counsel
+                .inferred
+                .iter()
+                .any(|i| i.tried.attack == sim_own_atk)
         );
     }
 }

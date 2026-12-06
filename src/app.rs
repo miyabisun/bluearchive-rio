@@ -463,7 +463,7 @@ mod tests {
                 specials: [2, 3],
             },
             name: None,
-            counsel: Counsel { likely: Vec::new() },
+            counsel: Counsel::default(),
             held: None,
         };
         let watching = Status::Watching(Some(Screen::Opponent));

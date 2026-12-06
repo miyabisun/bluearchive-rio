@@ -156,6 +156,8 @@ mod tests {
             role: Role::Tanker,
             attack: Attack::Pierce,
             armor: Armor::HeavyArmor,
+            range: 350,
+            cover: false,
             school: String::new(),
             reading: None,
         };
@@ -206,6 +208,8 @@ mod tests {
             role: Role::Tanker,
             attack: Attack::Pierce,
             armor: Armor::HeavyArmor,
+            range: 350,
+            cover: false,
             school: String::new(),
             reading: None,
         };

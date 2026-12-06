@@ -1,9 +1,9 @@
 # Refreshes the SchaleDB snapshot Rio reads the students with: the students released in
 # Japan, sorted by Id, each with the squad it fights in (Main: striker, Support: special),
-# its class (role), attack type, armor type and school, and, where the name is not written in kana,
-# how it is read; their icons, the faces the game draws under a battle record's bars; and
-# the icons SchaleDB shows the classes and the types with. The tests and the app read only
-# this snapshot, never the network.
+# its class (role), attack type, armor type, attack range, cover usage and school, and,
+# where the name is not written in kana, how it is read; their icons, the faces the game
+# draws under a battle record's bars; and the icons SchaleDB shows the classes and the types
+# with. The tests and the app read only this snapshot, never the network.
 #   powershell -File tools/schaledb/update.ps1
 $ErrorActionPreference = 'Stop'
 $root = Join-Path $PSScriptRoot '..\..\data\schaledb'
@@ -13,7 +13,7 @@ Add-Type -AssemblyName System.Web.Extensions
 
 # The response has no charset, which Windows PowerShell would read as Latin-1, and
 # ConvertFrom-Json refuses keys that differ only in case, which students.json has.
-$bytes = (Invoke-WebRequest -UseBasicParsing 'https://schaledb.com/data/jp/students.json').RawContentStream.ToArray()
+$bytes = (Invoke-WebRequest -UseBasicParsing -Headers @{ 'User-Agent' = 'bluearchive-rio' } 'https://schaledb.com/data/jp/students.json').RawContentStream.ToArray()
 $parser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
 $parser.MaxJsonLength = [int]::MaxValue
 $students = $parser.DeserializeObject([Text.Encoding]::UTF8.GetString($bytes)).Values |
@@ -29,6 +29,8 @@ $lines = foreach ($student in $students) {
     role = $student.TacticRole
     attack = $student.BulletType
     armor = $student.ArmorType
+    range = [int]$student.Range
+    cover = [bool]$student.Cover
     school = $student.School
   }
   # A name with letters other than kana (the variant in brackets aside) cannot be found by

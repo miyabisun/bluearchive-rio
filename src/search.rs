@@ -83,6 +83,8 @@ mod tests {
             role,
             attack,
             armor,
+            range: 650,
+            cover: false,
             school: String::new(),
             reading: None,
         }

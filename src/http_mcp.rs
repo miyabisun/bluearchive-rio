@@ -1457,7 +1457,7 @@ mod tests {
         live.set_opponent(Some(&Opponent {
             front,
             name: None,
-            counsel: Counsel { likely: Vec::new() },
+            counsel: Counsel::default(),
             held: None,
         }));
         live.set_choice(Some(&Choice {

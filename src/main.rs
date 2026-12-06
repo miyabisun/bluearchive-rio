@@ -143,6 +143,32 @@ fn foretell(
                 }
             }
         }
+        if !likely.inferred.is_empty() {
+            told.push_str("\n     類似防衛からの推論:");
+            for (inferred, aside) in view::offered_inferred(&likely.inferred, held, barred) {
+                told.push_str(&format!(
+                    "\n       {}{} {} （{}・{}）",
+                    if aside { "除外 " } else { "" },
+                    view::fared(&inferred.tried),
+                    team(&inferred.tried.attack, 'A', names),
+                    inferred.basis.signature,
+                    view::inferred_basis_text(inferred),
+                ));
+            }
+        }
+    }
+    if counsel.likely.is_empty() && !counsel.inferred.is_empty() {
+        told.push_str("\n  類似防衛からの推論:");
+        for (inferred, aside) in view::offered_inferred(&counsel.inferred, held, barred) {
+            told.push_str(&format!(
+                "\n    {}{} {} （{}・{}）",
+                if aside { "除外 " } else { "" },
+                view::fared(&inferred.tried),
+                team(&inferred.tried.attack, 'A', names),
+                inferred.basis.signature,
+                view::inferred_basis_text(inferred),
+            ));
+        }
     }
     told
 }
@@ -323,6 +349,7 @@ mod tests {
             registered: false,
             sheet_count: 0,
             attacks,
+            inferred: Vec::new(),
         };
         let won = Tried {
             attack: [1, 2, 3, 4, 5, 6],
@@ -356,6 +383,7 @@ mod tests {
                 likely([2, 9, 99], Ground::Theirs, 0, vec![better, won, told]),
                 likely([2, 8, 9], Ground::Trend, 2, Vec::new()),
             ],
+            inferred: Vec::new(),
         };
         assert_eq!(
             foretell(&front, &counsel, Some(&held), &[8], &names()),
@@ -369,7 +397,7 @@ mod tests {
   2. D2 マリナ / D3 トキ / D4 イオリ （ほか 2人）
      勝った攻撃は、まだ登録がありません"
         );
-        let none = Counsel { likely: Vec::new() };
+        let none = Counsel::default();
         assert_eq!(
             foretell(&front, &none, None, &[], &names()),
             "対戦相手の防衛: D1 アツコ | SP イロハ / SP ミチル（ドレス）

@@ -33,6 +33,7 @@ pub mod overlay;
 pub mod search;
 pub mod settings;
 pub mod sheet;
+pub mod similar;
 pub mod source;
 pub mod standby;
 pub mod store;
@@ -168,6 +169,10 @@ pub struct Student {
     pub role: Role,
     pub attack: Attack,
     pub armor: Armor,
+    /// Attack range in game units (e.g. 350, 450, 650, 750, 1000).
+    pub range: u32,
+    /// Whether the student takes cover during combat.
+    pub cover: bool,
     /// The school, by SchaleDB's name for it (`guide::SCHOOLS` has the game's order of them).
     pub school: String,
     /// How the name is read, where it is not written in kana (初音ミク: はつねミク).
@@ -257,5 +262,24 @@ mod tests {
         }
         assert!(mark(ATTACK_MARK).is_some() && mark(ARMOR_MARK).is_some());
         assert!(mark("Role_Nobody").is_none());
+    }
+
+    #[test]
+    fn every_student_has_range_and_cover_metadata() {
+        let students = students();
+        assert!(students.len() > 200);
+        for student in &students {
+            assert!(
+                student.range > 0,
+                "{} ({}) has no attack range",
+                student.name,
+                student.id
+            );
+        }
+        // Spot-check known cover and non-cover strikers.
+        let yuuka = students.iter().find(|s| s.id == 13010).expect("Yuuka");
+        assert_eq!((yuuka.range, yuuka.cover), (350, true));
+        let hoshino = students.iter().find(|s| s.id == 10005).expect("Hoshino");
+        assert_eq!((hoshino.range, hoshino.cover), (350, false));
     }
 }

@@ -3,6 +3,7 @@
 //! window.
 
 use crate::{
+    similar::InferredAttack,
     source::Reported,
     store::{Fought, Ground, Likely, SHOWN, SheetSyncReport, Tried},
     tier::Sorted,
@@ -218,6 +219,33 @@ pub fn out(student: i64, held: Option<&[i64]>, barred: &[i64]) -> Out {
     }
 }
 
+fn offer_by<'a, T>(
+    items: &'a [T],
+    held: Option<&[i64]>,
+    barred: &[i64],
+    tried_of: impl Fn(&T) -> &Tried + Copy,
+) -> Vec<(&'a T, bool)> {
+    let aside = |item: &T| {
+        tried_of(item)
+            .attack
+            .iter()
+            .any(|student| out(*student, held, barred).any())
+    };
+    let of = |kind: bool| {
+        let mut others = 0;
+        items
+            .iter()
+            .filter(move |item| aside(item) == kind)
+            .filter(move |item| {
+                let registered = tried_of(item).registered;
+                others += usize::from(!registered);
+                registered || others <= SHOWN
+            })
+            .map(move |item| (item, kind))
+    };
+    of(false).chain(of(true)).collect()
+}
+
 /// The attacks as the window offers them, each with whether it is set aside (one of its
 /// students is left out): those the user can take first, then those set aside, each kind in
 /// the order given. Of a kind, those the user registered are all offered, and `SHOWN` of
@@ -227,20 +255,31 @@ pub fn offered<'a>(
     held: Option<&[i64]>,
     barred: &[i64],
 ) -> Vec<(&'a Tried, bool)> {
-    let aside = |tried: &Tried| {
-        let mut team = tried.attack.iter();
-        team.any(|student| out(*student, held, barred).any())
-    };
-    let of = |kind: bool| {
-        let mut others = 0;
-        let of_kind = attacks.iter().filter(move |tried| aside(tried) == kind);
-        let told = of_kind.filter(move |tried| {
-            others += usize::from(!tried.registered);
-            tried.registered || others <= SHOWN
-        });
-        told.map(move |tried| (tried, kind))
-    };
-    of(false).chain(of(true)).collect()
+    offer_by(attacks, held, barred, |tried| tried)
+}
+
+/// Inferred attack candidates ordered and filtered with the exact same availability rules as
+/// `offered`: usable candidates first, then set-aside candidates (not held or barred).
+pub fn offered_inferred<'a>(
+    inferred: &'a [InferredAttack],
+    held: Option<&[i64]>,
+    barred: &[i64],
+) -> Vec<(&'a InferredAttack, bool)> {
+    offer_by(inferred, held, barred, |item| &item.tried)
+}
+
+/// Short summary of why an inferred attack matches the target defense: similarity percentage
+/// followed by match, diff, and armor-fit tokens (e.g. `"類似 92%・隊列一致・SP 2一致・相性有利"`).
+pub fn inferred_basis_text(inferred: &InferredAttack) -> String {
+    if inferred.basis.reasons.is_empty() {
+        format!("類似 {}%", inferred.basis.similarity)
+    } else {
+        format!(
+            "類似 {}%・{}",
+            inferred.basis.similarity,
+            inferred.basis.reasons.join("・")
+        )
+    }
 }
 
 /// What a hover says of a student in an attack: the name, and under it why the student is
@@ -396,6 +435,7 @@ mod tests {
             registered: false,
             sheet_count: 0,
             attacks: Vec::new(),
+            inferred: Vec::new(),
         };
         assert_eq!(basis(&likely), ["本人 11-17"]);
         (likely.others, likely.others_before, likely.mine) = (3, 1, true);
@@ -615,6 +655,7 @@ mod tests {
             registered: false,
             sheet_count: 4,
             attacks: Vec::new(),
+            inferred: Vec::new(),
         };
         assert_eq!(super::ground(Ground::Sheet), "スプレッドシートの参考編成");
         assert_eq!(basis(&likely), ["シート 4件"]);
@@ -682,6 +723,52 @@ mod tests {
         assert_eq!(
             super::sheet_summary(&report),
             "最終更新 12-07 01:15 ・ 保存 120件（新規 10件 / 重複 110件 / スキップ 3件）"
+        );
+    }
+
+    #[test]
+    fn inferred_attacks_follow_the_same_availability_rules_as_exact_attacks() {
+        use crate::similar::{ArmorFit, InferenceBasis, InferredAttack, SignatureMatch};
+
+        let make = |first: i64| InferredAttack {
+            tried: Tried {
+                attack: [first, 2, 3, 4, 5, 6],
+                wins: 2,
+                battles: 2,
+                registered: false,
+                reported: None,
+                sheet: None,
+            },
+            score: 90,
+            basis: InferenceBasis {
+                source_defense: [10, 11, 12, 13, 14, 15],
+                signature: "3c / 6 / 6c / 7c".to_owned(),
+                similarity: 92,
+                signature_match: SignatureMatch::Exact,
+                same_strikers: 3,
+                same_specials: 2,
+                armor_fit: ArmorFit::Favorable,
+                reasons: vec![
+                    "隊列一致".to_owned(),
+                    "SP 2一致".to_owned(),
+                    "相性有利".to_owned(),
+                ],
+            },
+        };
+        let list = [make(90), make(1), make(80), make(7)];
+        let held = [1, 2, 3, 4, 5, 6, 7, 80];
+        let offered: Vec<(i64, bool)> = super::offered_inferred(&list, Some(&held), &[80])
+            .into_iter()
+            .map(|(item, aside)| (item.tried.attack[0], aside))
+            .collect();
+        assert_eq!(
+            offered,
+            [(1, false), (7, false), (90, true), (80, true)],
+            "usable inferred attacks precede unheld/barred ones"
+        );
+        assert_eq!(
+            super::inferred_basis_text(&list[0]),
+            "類似 92%・隊列一致・SP 2一致・相性有利"
         );
     }
 }
