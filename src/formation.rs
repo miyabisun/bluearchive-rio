@@ -8,7 +8,7 @@ use image::{Rgb, RgbImage};
 
 use crate::{
     Squad,
-    history::{Area, LIKE, Reader, Sheet, likeness},
+    history::{Area, FaceQuery, LIKE, Reader, Sheet, likeness},
     opponent::{CARD_ROWS, Front, title_shape},
 };
 
@@ -174,27 +174,8 @@ impl Reader {
             return None;
         }
         let sheet = Sheet::of(frame)?;
-        let face = |middle, side, squad| self.face(&sheet, middle, side, &CARD_ROWS, squad);
-        let mut specials = [
-            face(FRONT[1], FRONT_SIDE, Squad::Support)?,
-            face(FRONT[2], FRONT_SIDE, Squad::Support)?,
-        ];
-        specials.sort_unstable();
-        let front = Front {
-            first: face(FRONT[0], FRONT_SIDE, Squad::Main)?,
-            specials,
-        };
         let [strikers, others] = TABS.map(|tab| sheet.crop(tab, 0.0));
         let tab = open([filled(&strikers?), filled(&others?)])?;
-        let mut placed = [None; 6];
-        for (slot, place) in placed.iter_mut().enumerate() {
-            let squad = if slot < 4 {
-                Squad::Main
-            } else {
-                Squad::Support
-            };
-            *place = face(TEAM[slot], TEAM_SIDE, squad);
-        }
 
         // The rows are found by the first column's labels: every row has a card there.
         let ((x, top), (_, bottom)) =
@@ -210,13 +191,174 @@ impl Reader {
             Tab::Striker => Squad::Main,
             Tab::Special => Squad::Support,
         };
-        let mut cards = Vec::new();
+
+        let mut queries = Vec::with_capacity(9 + 18);
+        // 0..3: opponent front (D1, SP0, SP1)
+        queries.push(FaceQuery {
+            middle: FRONT[0],
+            side: FRONT_SIDE,
+            rows: CARD_ROWS,
+            squad: Squad::Main,
+        });
+        queries.push(FaceQuery {
+            middle: FRONT[1],
+            side: FRONT_SIDE,
+            rows: CARD_ROWS,
+            squad: Squad::Support,
+        });
+        queries.push(FaceQuery {
+            middle: FRONT[2],
+            side: FRONT_SIDE,
+            rows: CARD_ROWS,
+            squad: Squad::Support,
+        });
+        // 3..9: placed team (4 strikers, 2 specials)
+        for (slot, &middle) in TEAM.iter().enumerate() {
+            queries.push(FaceQuery {
+                middle,
+                side: TEAM_SIDE,
+                rows: CARD_ROWS,
+                squad: if slot < 4 {
+                    Squad::Main
+                } else {
+                    Squad::Support
+                },
+            });
+        }
+        // 9..: visible roster cards
+        let mut card_middles = Vec::new();
         for row in rows(label) {
-            for column in 0..COLUMNS {
-                let middle = (COLUMN + column as f32 * COLUMN_STEP, row);
-                if let Some(student) = face(middle, CARD_SIDE, squad) {
-                    cards.push(Card { student, middle });
-                }
+            for col in 0..COLUMNS {
+                let middle = (COLUMN + col as f32 * COLUMN_STEP, row);
+                card_middles.push(middle);
+                queries.push(FaceQuery {
+                    middle,
+                    side: CARD_SIDE,
+                    rows: CARD_ROWS,
+                    squad,
+                });
+            }
+        }
+
+        let matched = self.faces_cpu(&sheet, &queries);
+        let mut specials = [matched[1]?, matched[2]?];
+        specials.sort_unstable();
+        let front = Front {
+            first: matched[0]?,
+            specials,
+        };
+        let placed = std::array::from_fn(|slot| matched[3 + slot]);
+        let mut cards = Vec::with_capacity(card_middles.len());
+        for (middle, student) in card_middles.into_iter().zip(&matched[9..]) {
+            if let Some(student) = *student {
+                cards.push(Card { student, middle });
+            }
+        }
+        Some(Formation {
+            front,
+            tab,
+            placed,
+            cards,
+        })
+    }
+
+    /// Reads the formation dialog directly from the GPU-resident frame with a single
+    /// batched GPU compute dispatch for all front, placed, and visible list faces.
+    #[cfg(windows)]
+    pub fn formation_gpu(&self, gpu: &mut crate::gpu::GpuEngine) -> Option<Formation> {
+        if likeness(&crate::opponent::title_shape_gpu(gpu)?, &self.forming) < LIKE {
+            return None;
+        }
+        self.formation_gpu_body(gpu)
+    }
+
+    /// Reads the formation dialog from the GPU-resident frame assuming its title has
+    /// already been matched.
+    #[cfg(windows)]
+    pub(crate) fn formation_gpu_body(&self, gpu: &mut crate::gpu::GpuEngine) -> Option<Formation> {
+        let size = gpu.frame_dimensions()?;
+        let scale = gpu.frame_scale()?;
+        let (x, top) = crate::history::spot(size, scale, (LABEL_X, LIST.0));
+        let (_, bottom) = crate::history::spot(size, scale, (LABEL_X, LIST.1));
+        let (x, top, bottom) = (x.round() as u32, top.round() as u32, bottom.round() as u32);
+        if x >= size.0 || bottom > size.1 || bottom <= top {
+            return None;
+        }
+        // Read both tabs and the 1-pixel label column in ONE GPU sync.
+        let r0 = gpu.area_rect(TABS[0], 0.0)?;
+        let r1 = gpu.area_rect(TABS[1], 0.0)?;
+        let rois = gpu
+            .read_rois_rgb(&[r0, r1, (x, top, 1, bottom - top)])
+            .ok()?;
+        let tab = open([filled(&rois[0]), filled(&rois[1])])?;
+        let col_img = &rois[2];
+        let column: Vec<bool> = (0..col_img.height())
+            .map(|y| navy(col_img.get_pixel(0, y)))
+            .collect();
+        let label = label_top(&column, LABEL_TALL * scale)?;
+        let label = LIST.0 + label as f32 / scale;
+        let squad = match tab {
+            Tab::Striker => Squad::Main,
+            Tab::Special => Squad::Support,
+        };
+
+        let mut queries = Vec::with_capacity(9 + 18);
+        queries.push(FaceQuery {
+            middle: FRONT[0],
+            side: FRONT_SIDE,
+            rows: CARD_ROWS,
+            squad: Squad::Main,
+        });
+        queries.push(FaceQuery {
+            middle: FRONT[1],
+            side: FRONT_SIDE,
+            rows: CARD_ROWS,
+            squad: Squad::Support,
+        });
+        queries.push(FaceQuery {
+            middle: FRONT[2],
+            side: FRONT_SIDE,
+            rows: CARD_ROWS,
+            squad: Squad::Support,
+        });
+        for (slot, &middle) in TEAM.iter().enumerate() {
+            queries.push(FaceQuery {
+                middle,
+                side: TEAM_SIDE,
+                rows: CARD_ROWS,
+                squad: if slot < 4 {
+                    Squad::Main
+                } else {
+                    Squad::Support
+                },
+            });
+        }
+        let mut card_middles = Vec::new();
+        for row in rows(label) {
+            for col in 0..COLUMNS {
+                let middle = (COLUMN + col as f32 * COLUMN_STEP, row);
+                card_middles.push(middle);
+                queries.push(FaceQuery {
+                    middle,
+                    side: CARD_SIDE,
+                    rows: CARD_ROWS,
+                    squad,
+                });
+            }
+        }
+
+        let matched = self.faces_gpu(gpu, &queries)?;
+        let mut specials = [matched[1]?, matched[2]?];
+        specials.sort_unstable();
+        let front = Front {
+            first: matched[0]?,
+            specials,
+        };
+        let placed = std::array::from_fn(|slot| matched[3 + slot]);
+        let mut cards = Vec::with_capacity(card_middles.len());
+        for (middle, student) in card_middles.into_iter().zip(&matched[9..]) {
+            if let Some(student) = *student {
+                cards.push(Card { student, middle });
             }
         }
         Some(Formation {

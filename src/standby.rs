@@ -16,10 +16,7 @@
 //! account), the strikers are four small pictures under them with no name, and the button
 //! says "SPECIAL" in blue. Turned so, the screen tells no team.
 
-use image::{
-    GrayImage, Rgb, RgbImage,
-    imageops::{self, FilterType},
-};
+use image::{GrayImage, Rgb, RgbImage};
 
 use crate::{
     Squad,
@@ -150,18 +147,105 @@ fn area(frame: &RgbImage, place: usize) -> Option<RgbImage> {
     Sheet::of(frame)?.crop((x - left, y - down, x + right, y + down), 0.0)
 }
 
+/// Lanczos-3 kernel matching `image::imageops::FilterType::Lanczos3`.
+fn lanczos3(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax >= 3.0 {
+        return 0.0;
+    }
+    if ax == 0.0 {
+        return 1.0;
+    }
+    let px = std::f32::consts::PI * ax;
+    let p3 = px / 3.0;
+    (px.sin() / px) * (p3.sin() / p3)
+}
+
+/// Precomputed 1D Lanczos-3 tap range and normalized weights for one output coordinate.
+struct Tap {
+    start: usize,
+    weights: Vec<f32>,
+}
+
+fn lanczos3_taps(src_len: u32, dst_len: u32) -> Vec<Tap> {
+    let ratio = src_len as f32 / dst_len as f32;
+    let sratio = ratio.max(1.0);
+    let support = 3.0 * sratio;
+    (0..dst_len)
+        .map(|out| {
+            let center = (out as f32 + 0.5) * ratio;
+            let left = ((center - support).floor() as i64).clamp(0, i64::from(src_len) - 1) as u32;
+            let right = ((center + support).ceil() as i64)
+                .clamp(i64::from(left) + 1, i64::from(src_len)) as u32;
+            let center = center - 0.5;
+            let mut weights = Vec::with_capacity((right - left) as usize);
+            let mut sum = 0.0f32;
+            for i in left..right {
+                let w = lanczos3((i as f32 - center) / sratio);
+                weights.push(w);
+                sum += w;
+            }
+            let inv = 1.0 / sum;
+            for w in &mut weights {
+                *w *= inv;
+            }
+            Tap {
+                start: left as usize,
+                weights,
+            }
+        })
+        .collect()
+}
+
+/// Fast row-major separable Lanczos-3 RGB resize directly into a binary dark-ink mask
+/// matching `imageops::resize(..., Lanczos3)` followed by `dark()`.
+fn resize_dark_lanczos3(src: &RgbImage, dst_w: u32, dst_h: u32) -> Vec<bool> {
+    let src_w = src.width() as usize;
+    let (dw, dh) = (dst_w as usize, dst_h as usize);
+    let vtaps = lanczos3_taps(src.height(), dst_h);
+    let htaps = lanczos3_taps(src.width(), dst_w);
+    let raw = src.as_raw();
+    let row_bytes = src_w * 3;
+    let mut row_f32 = vec![0.0f32; src_w * 3];
+    let mut out = vec![false; dw * dh];
+
+    for (out_y, vtap) in vtaps.iter().enumerate() {
+        row_f32.fill(0.0);
+        for (k, &w) in vtap.weights.iter().enumerate() {
+            let srow = &raw[(vtap.start + k) * row_bytes..(vtap.start + k + 1) * row_bytes];
+            for (dst, &byte) in row_f32.iter_mut().zip(srow) {
+                *dst += f32::from(byte) * w;
+            }
+        }
+        let orow = &mut out[out_y * dw..(out_y + 1) * dw];
+        for (out_x, htap) in htaps.iter().enumerate() {
+            let (mut r, mut g, mut b) = (0.0f32, 0.0f32, 0.0f32);
+            let base = htap.start * 3;
+            for (k, &w) in htap.weights.iter().enumerate() {
+                let idx = base + k * 3;
+                r += row_f32[idx] * w;
+                g += row_f32[idx + 1] * w;
+                b += row_f32[idx + 2] * w;
+            }
+            let rb = r.round().clamp(0.0, 255.0) as u8;
+            let gb = g.round().clamp(0.0, 255.0) as u8;
+            let bb = b.round().clamp(0.0, 255.0) as u8;
+            orow[out_x] = dark(&Rgb([rb, gb, bb]));
+        }
+    }
+    out
+}
+
 /// The lines of the name a name's area shows: one or two.
 fn lines_of(area: &RgbImage) -> Option<Vec<Ink>> {
     let (left, right, down) = NAME_AREA;
-    let (wide, tall) = ((left + right) * FINE, down * 2.0 * FINE);
-    let fine = imageops::resize(
-        area,
-        wide.round() as u32,
-        tall.round() as u32,
-        FilterType::Lanczos3,
+    let (wide, tall) = (
+        ((left + right) * FINE).round() as u32,
+        (down * 2.0 * FINE).round() as u32,
     );
+    let raw = resize_dark_lanczos3(area, wide, tall);
     let least = (SPECK * FINE * FINE).round() as usize;
-    let lines = Ink::parts(&fine, dark, least).lines();
+    let lines = Ink::parts_from_raw(wide, tall, &raw, least).lines();
     (1..=2).contains(&lines.len()).then_some(lines)
 }
 
@@ -242,6 +326,97 @@ pub struct Sight {
 }
 
 impl Sight {
+    /// GPU-resident version of `Sight::read`: reads only the title, turn button, and 6 name
+    /// ROIs directly from the GPU-resident frame without copying the full screen.
+    #[cfg(windows)]
+    pub fn read_gpu(
+        &mut self,
+        reader: &Reader,
+        gpu: &mut crate::gpu::GpuEngine,
+    ) -> Option<(Team, bool)> {
+        let title = gpu.crop_area(TITLE, 0.0)?;
+        let light = title
+            .pixels()
+            .filter(|pixel| pixel.0.into_iter().min().unwrap_or(0) >= 200)
+            .count();
+        if (light as f32) < LIGHT * (title.width() * title.height()) as f32
+            || likeness(&shape(&title, ink, TITLE_SIZE), &reader.standing) < LIKE
+        {
+            return None;
+        }
+        let mut team = [Place::Untold; 6];
+        // Read turn button + all 6 name plate areas in ONE GPU sync.
+        let mut reqs = Vec::with_capacity(7);
+        reqs.push((TURN, 0.0));
+        let (left, right, down) = NAME_AREA;
+        for &(x, y) in &NAMES {
+            reqs.push(((x - left, y - down, x + right, y + down), 0.0));
+        }
+        let mut rois = gpu.crop_areas(&reqs)?;
+        let turn_area = rois.remove(0);
+        if likeness(&shape(&turn_area, blue, TURN_SIZE), &reader.turned) >= LIKE {
+            return Some((team, true));
+        }
+        let mut pending: Vec<(usize, RgbImage, Inked)> = Vec::new();
+        let mut results: [Option<i64>; 6] = [None; 6];
+        for (place, crop) in rois.into_iter().enumerate() {
+            let ink = inked(&crop);
+            match &self.seen[place] {
+                Some((seen, student)) if *seen == ink => {
+                    results[place] = *student;
+                }
+                _ => {
+                    pending.push((place, crop, ink));
+                }
+            }
+        }
+        if pending.len() > 1 {
+            let names = name::names();
+            let computed: Vec<(usize, Inked, Option<i64>)> = std::thread::scope(|s| {
+                let handles: Vec<_> = pending
+                    .into_iter()
+                    .map(|(place, crop, ink)| {
+                        s.spawn(move || {
+                            let student =
+                                lines_of(&crop).and_then(|lines| names.told(&lines, squad(place)));
+                            (place, ink, student)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("standby plate worker"))
+                    .collect()
+            });
+            for (place, ink, student) in computed {
+                self.seen[place] = Some((ink, student));
+                results[place] = student;
+            }
+        } else if let Some((place, crop, ink)) = pending.into_iter().next() {
+            let student =
+                lines_of(&crop).and_then(|lines| name::names().told(&lines, squad(place)));
+            self.seen[place] = Some((ink, student));
+            results[place] = student;
+        }
+        for (place, shown) in team.iter_mut().enumerate() {
+            *shown = match results[place] {
+                Some(student) => Place::Student(student),
+                None if place < 4 && {
+                    let ((x, y), (left, right, up, down)) = (NAMES[place], VACANT);
+                    gpu.crop_area((x - left, y - up, x + right, y + down), 0.0)
+                        .is_some_and(|area| {
+                            likeness(&shape(&area, pale, VACANT_SIZE), &reader.vacant) >= LIKE
+                        })
+                } =>
+                {
+                    Place::Empty
+                }
+                None => Place::Untold,
+            };
+        }
+        Some((team, false))
+    }
+
     /// The team a frame's attack screen shows, and whether the screen is turned to the
     /// specials (`Reader::turned`); `None` for any other screen. Turned so, the screen
     /// names no striker, and the specials' names stand elsewhere: nobody is told, and no
@@ -254,9 +429,53 @@ impl Sight {
         if reader.turned(frame) {
             return Some((team, true));
         }
+        // Check ink cache for all 6 places first; only plates whose ink changed need OCR.
+        let mut pending: Vec<(usize, RgbImage, Inked)> = Vec::new();
+        let mut results: [Option<i64>; 6] = [None; 6];
+        for place in 0..6 {
+            let Some(crop) = area(frame, place) else {
+                continue;
+            };
+            let ink = inked(&crop);
+            match &self.seen[place] {
+                Some((seen, student)) if *seen == ink => {
+                    results[place] = *student;
+                }
+                _ => {
+                    pending.push((place, crop, ink));
+                }
+            }
+        }
+        if pending.len() > 1 {
+            let names = name::names();
+            let computed: Vec<(usize, Inked, Option<i64>)> = std::thread::scope(|s| {
+                let handles: Vec<_> = pending
+                    .into_iter()
+                    .map(|(place, crop, ink)| {
+                        s.spawn(move || {
+                            let student =
+                                lines_of(&crop).and_then(|lines| names.told(&lines, squad(place)));
+                            (place, ink, student)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("standby plate worker"))
+                    .collect()
+            });
+            for (place, ink, student) in computed {
+                self.seen[place] = Some((ink, student));
+                results[place] = student;
+            }
+        } else if let Some((place, crop, ink)) = pending.into_iter().next() {
+            let student =
+                lines_of(&crop).and_then(|lines| name::names().told(&lines, squad(place)));
+            self.seen[place] = Some((ink, student));
+            results[place] = student;
+        }
         for (place, shown) in team.iter_mut().enumerate() {
-            let tell = |area: &RgbImage| name::names().told(&lines_of(area)?, squad(place));
-            *shown = match self.told(place, area(frame, place), tell) {
+            *shown = match results[place] {
                 Some(student) => Place::Student(student),
                 None if reader.vacant(frame, place) => Place::Empty,
                 None => Place::Untold,
@@ -267,6 +486,7 @@ impl Sight {
 
     /// Who the `area` at `place` names: as told before for the same ink, or as `tell`
     /// has it now.
+    #[cfg(test)]
     fn told(
         &mut self,
         place: usize,

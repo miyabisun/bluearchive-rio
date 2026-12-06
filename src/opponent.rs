@@ -8,7 +8,9 @@ use image::{GrayImage, RgbImage};
 
 use crate::{
     Squad,
-    history::{Area, LIKE, Plate, Reader, Sheet, TITLE_SIZE, ink, likeness, plate, shape},
+    history::{
+        Area, FaceQuery, LIKE, Plate, Reader, Sheet, TITLE_SIZE, ink, likeness, plate, shape,
+    },
 };
 
 /// What the dialog shows of the opponent's defense: D1 and the specials, the lower id
@@ -48,6 +50,19 @@ pub fn name(frame: &RgbImage) -> Option<Plate> {
     plate(&sheet.crop(NAME, 0.0)?, sheet.scale)
 }
 
+/// The shape of the title's place on a GPU-resident frame, shared by opponent and formation dialogs.
+#[cfg(windows)]
+pub(crate) fn title_shape_gpu(gpu: &mut crate::gpu::GpuEngine) -> Option<GrayImage> {
+    Some(shape(&gpu.crop_area(TITLE, 0.0)?, ink, TITLE_SIZE))
+}
+
+/// The opponent's name read directly from the GPU-resident frame's name ROI.
+#[cfg(windows)]
+pub fn name_gpu(gpu: &mut crate::gpu::GpuEngine) -> Option<Plate> {
+    let scale = gpu.frame_scale()?;
+    plate(&gpu.crop_area(NAME, 0.0)?, scale)
+}
+
 impl Reader {
     /// The front of the defense a frame's opponent dialog shows, or `None` for any other
     /// screen and for a dialog with a card that does not read.
@@ -56,14 +71,55 @@ impl Reader {
             return None;
         }
         let sheet = Sheet::of(frame)?;
-        let card = |slot: usize, squad| {
-            let middle = (CARD.0 + slot as f32 * CARD_STEP, CARD.1);
-            self.face(&sheet, middle, CARD_SIDE, &CARD_ROWS, squad)
+        let query = |slot: usize, squad| FaceQuery {
+            middle: (CARD.0 + slot as f32 * CARD_STEP, CARD.1),
+            side: CARD_SIDE,
+            rows: CARD_ROWS,
+            squad,
         };
-        let mut specials = [card(4, Squad::Support)?, card(5, Squad::Support)?];
+        let queries = [
+            query(4, Squad::Support),
+            query(5, Squad::Support),
+            query(0, Squad::Main),
+        ];
+        let matched = self.faces_cpu(&sheet, &queries);
+        let mut specials = [matched[0]?, matched[1]?];
         specials.sort_unstable();
         Some(Front {
-            first: card(0, Squad::Main)?,
+            first: matched[2]?,
+            specials,
+        })
+    }
+
+    /// Reads the opponent's front directly from the GPU-resident frame.
+    #[cfg(windows)]
+    pub fn front_gpu(&self, gpu: &mut crate::gpu::GpuEngine) -> Option<Front> {
+        if likeness(&title_shape_gpu(gpu)?, &self.front) < LIKE {
+            return None;
+        }
+        self.front_gpu_body(gpu)
+    }
+
+    /// Reads the opponent's front from the GPU-resident frame assuming the dialog title
+    /// has already been matched.
+    #[cfg(windows)]
+    pub(crate) fn front_gpu_body(&self, gpu: &mut crate::gpu::GpuEngine) -> Option<Front> {
+        let query = |slot: usize, squad| FaceQuery {
+            middle: (CARD.0 + slot as f32 * CARD_STEP, CARD.1),
+            side: CARD_SIDE,
+            rows: CARD_ROWS,
+            squad,
+        };
+        let queries = [
+            query(4, Squad::Support),
+            query(5, Squad::Support),
+            query(0, Squad::Main),
+        ];
+        let matched = self.faces_gpu(gpu, &queries)?;
+        let mut specials = [matched[0]?, matched[1]?];
+        specials.sort_unstable();
+        Some(Front {
+            first: matched[2]?,
             specials,
         })
     }

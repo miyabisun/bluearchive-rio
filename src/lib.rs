@@ -17,6 +17,8 @@ pub mod app;
 pub mod capture;
 pub mod draft;
 pub mod formation;
+#[cfg(windows)]
+pub mod gpu;
 pub mod guide;
 pub mod history;
 pub mod list;

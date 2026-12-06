@@ -90,44 +90,60 @@ impl Ink {
         self.on[(y * self.width + x) as usize]
     }
 
-    /// The parts of `ink` in `area` (8-connected), but those touching its edges (what
-    /// lies around the text) and those of fewer than `least` pixels (specks).
-    pub fn parts(area: &RgbImage, ink: fn(&Rgb<u8>) -> bool, least: usize) -> Self {
-        let (width, height) = area.dimensions();
-        let raw: Vec<bool> = area.pixels().map(ink).collect();
+    /// The parts of a binary ink mask (8-connected), removing parts touching edges and
+    /// specks smaller than `least` pixels.
+    pub fn parts_from_raw(width: u32, height: u32, raw: &[bool], least: usize) -> Self {
+        let (w, h) = (width as usize, height as usize);
         let mut seen = vec![false; raw.len()];
         let mut on = vec![false; raw.len()];
+        let mut part = Vec::new();
+        let mut stack = Vec::new();
         for start in 0..raw.len() {
             if !raw[start] || seen[start] {
                 continue;
             }
             seen[start] = true;
-            let (mut part, mut stack) = (Vec::new(), vec![start]);
+            part.clear();
+            stack.clear();
+            stack.push(start);
+            let mut edge = false;
             while let Some(i) = stack.pop() {
                 part.push(i);
-                let (x, y) = (i64::from(i as u32 % width), i64::from(i as u32 / width));
-                for (nx, ny) in (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (x + dx, y + dy))) {
-                    if nx < 0 || ny < 0 || nx >= i64::from(width) || ny >= i64::from(height) {
-                        continue;
-                    }
-                    let j = (ny * i64::from(width) + nx) as usize;
-                    if raw[j] && !seen[j] {
-                        seen[j] = true;
-                        stack.push(j);
+                let x = i % w;
+                let y = i / w;
+                if x == 0 || y == 0 || x + 1 == w || y + 1 == h {
+                    edge = true;
+                }
+                let y0 = y.saturating_sub(1);
+                let y1 = (y + 1).min(h - 1);
+                let x0 = x.saturating_sub(1);
+                let x1 = (x + 1).min(w - 1);
+                for ny in y0..=y1 {
+                    let row = ny * w;
+                    for nx in x0..=x1 {
+                        let j = row + nx;
+                        if raw[j] && !seen[j] {
+                            seen[j] = true;
+                            stack.push(j);
+                        }
                     }
                 }
             }
-            let edge = part.iter().any(|&i| {
-                let (x, y) = (i as u32 % width, i as u32 / width);
-                x == 0 || y == 0 || x + 1 == width || y + 1 == height
-            });
             if !edge && part.len() >= least {
-                for i in part {
+                for &i in &part {
                     on[i] = true;
                 }
             }
         }
         Self { width, height, on }
+    }
+
+    /// The parts of `ink` in `area` (8-connected), but those touching its edges (what
+    /// lies around the text) and those of fewer than `least` pixels (specks).
+    pub fn parts(area: &RgbImage, ink: fn(&Rgb<u8>) -> bool, least: usize) -> Self {
+        let (width, height) = area.dimensions();
+        let raw: Vec<bool> = area.pixels().map(ink).collect();
+        Self::parts_from_raw(width, height, &raw, least)
     }
 
     /// The text's lines from the top: the runs of rows that hold ink, each as wide as the
@@ -167,8 +183,8 @@ impl Ink {
 /// columns.
 struct Line<'a> {
     ink: &'a Ink,
-    /// The part each pixel is of, counted from 1; 0 for no ink.
-    part: Vec<u16>,
+    /// Inked pixels `(x, y)` belonging to each connected part.
+    part_pixels: Vec<Vec<(u16, u16)>>,
     /// Each part's middle column (the mean of its pixels'), and the columns it spans.
     middles: Vec<f32>,
     spans: Vec<(u32, u32)>,
@@ -180,39 +196,52 @@ impl<'a> Line<'a> {
     /// `None` for a line without ink.
     fn of(ink: &'a Ink) -> Option<Self> {
         let bounds = ink.bounds()?;
-        let (width, height) = (i64::from(ink.width), i64::from(ink.height));
-        let mut part = vec![0u16; ink.on.len()];
-        let (mut middles, mut spans) = (Vec::new(), Vec::new());
+        let (w, h) = (ink.width as usize, ink.height as usize);
+        let mut seen = vec![false; ink.on.len()];
+        let (mut middles, mut spans, mut part_pixels) = (Vec::new(), Vec::new(), Vec::new());
+        let mut stack = Vec::new();
         for start in 0..ink.on.len() {
-            if !ink.on[start] || part[start] != 0 {
+            if !ink.on[start] || seen[start] {
                 continue;
             }
-            let number = u16::try_from(middles.len() + 1).ok()?;
-            part[start] = number;
-            let (mut stack, mut count, mut sum) = (vec![start], 0u32, 0u64);
+            if u16::try_from(middles.len() + 1).is_err() {
+                return None;
+            }
+            seen[start] = true;
+            stack.clear();
+            stack.push(start);
+            let (mut count, mut sum) = (0u32, 0u64);
             let (mut left, mut right) = (u32::MAX, 0);
+            let mut pixels = Vec::new();
             while let Some(i) = stack.pop() {
-                let (x, y) = (i as i64 % width, i as i64 / width);
+                let x = i % w;
+                let y = i / w;
                 count += 1;
                 sum += x as u64;
                 (left, right) = (left.min(x as u32), right.max(x as u32 + 1));
-                for (nx, ny) in (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (x + dx, y + dy))) {
-                    if nx < 0 || ny < 0 || nx >= width || ny >= height {
-                        continue;
-                    }
-                    let j = (ny * width + nx) as usize;
-                    if ink.on[j] && part[j] == 0 {
-                        part[j] = number;
-                        stack.push(j);
+                pixels.push((x as u16, y as u16));
+                let y0 = y.saturating_sub(1);
+                let y1 = (y + 1).min(h - 1);
+                let x0 = x.saturating_sub(1);
+                let x1 = (x + 1).min(w - 1);
+                for ny in y0..=y1 {
+                    let row = ny * w;
+                    for nx in x0..=x1 {
+                        let j = row + nx;
+                        if ink.on[j] && !seen[j] {
+                            seen[j] = true;
+                            stack.push(j);
+                        }
                     }
                 }
             }
             middles.push(sum as f32 / count as f32 + 0.5);
             spans.push((left, right));
+            part_pixels.push(pixels);
         }
         Some(Self {
             ink,
-            part,
+            part_pixels,
             middles,
             spans,
             bounds,
@@ -222,35 +251,90 @@ impl<'a> Line<'a> {
     /// The parts `mine` across the line's rows, narrowed to the columns they span, scaled
     /// to a tile: all clear where none is.
     fn tile(&self, mine: impl Fn(usize) -> bool) -> Tile {
-        let mut tile = [0; TILE * TILE];
-        let spans = (0..self.spans.len()).filter(|&part| mine(part));
-        let (x0, x1) = spans.fold((u32::MAX, 0), |(left, right), part| {
-            (left.min(self.spans[part].0), right.max(self.spans[part].1))
-        });
-        if x0 >= x1 {
+        let mut tile = [0u8; TILE * TILE];
+        let (mut x0_u, mut x1_u) = (u32::MAX, 0u32);
+        for (part, &(left, right)) in self.spans.iter().enumerate() {
+            if mine(part) {
+                x0_u = x0_u.min(left);
+                x1_u = x1_u.max(right);
+            }
+        }
+        if x0_u >= x1_u {
             return tile;
         }
         let (width, height) = (self.ink.width, self.ink.height);
-        let (x0, x1) = (x0 as f32, x1 as f32);
-        let (y0, y1) = (self.bounds.2 as f32, self.bounds.3 as f32);
+        let (y0_u, y1_u) = (self.bounds.2, self.bounds.3);
+        let (x0, x1) = (x0_u as f32, x1_u as f32);
+        let (y0, y1) = (y0_u as f32, y1_u as f32);
         let (sx, sy) = ((x1 - x0) / TILE as f32, (y1 - y0) / TILE as f32);
-        for (at, value) in tile.iter_mut().enumerate() {
-            let (c, r) = ((at % TILE) as f32, (at / TILE) as f32);
-            let (ax, bx) = (x0 + c * sx, x0 + (c + 1.0) * sx);
-            let (ay, by) = (y0 + r * sy, y0 + (r + 1.0) * sy);
-            let (mut seen, mut inked) = (0u32, 0u32);
-            let mut y = ay.floor().max(0.0) as u32;
-            while (y as f32) < by && y < height {
-                let mut x = ax.floor().max(0.0) as u32;
-                while (x as f32) < bx && x < width {
-                    let part = self.part[(y * width + x) as usize];
-                    seen += 1;
-                    inked += u32::from(part != 0 && mine(usize::from(part) - 1));
-                    x += 1;
-                }
-                y += 1;
+
+        let mut col_lo = [0u32; TILE];
+        let mut col_hi = [0u32; TILE];
+        let mut row_lo = [0u32; TILE];
+        let mut row_hi = [0u32; TILE];
+        let mut x_bins = vec![0u16; (x1_u - x0_u) as usize];
+        let mut y_bins = vec![0u16; (y1_u - y0_u) as usize];
+
+        for c in 0..TILE {
+            let ax = x0 + c as f32 * sx;
+            let bx = x0 + (c + 1) as f32 * sx;
+            let lo = ax.floor().max(0.0) as u32;
+            let hi = (bx.ceil().max(0.0) as u32).min(width);
+            col_lo[c] = lo;
+            col_hi[c] = hi;
+            let bit = 1u16 << c;
+            let fill_lo = lo.max(x0_u);
+            let fill_hi = hi.min(x1_u);
+            for x in fill_lo..fill_hi {
+                x_bins[(x - x0_u) as usize] |= bit;
             }
-            *value = (inked * 255).checked_div(seen).map_or(0, |v| v as u8);
+        }
+        for r in 0..TILE {
+            let ay = y0 + r as f32 * sy;
+            let by = y0 + (r + 1) as f32 * sy;
+            let lo = ay.floor().max(0.0) as u32;
+            let hi = (by.ceil().max(0.0) as u32).min(height);
+            row_lo[r] = lo;
+            row_hi[r] = hi;
+            let bit = 1u16 << r;
+            let fill_lo = lo.max(y0_u);
+            let fill_hi = hi.min(y1_u);
+            for y in fill_lo..fill_hi {
+                y_bins[(y - y0_u) as usize] |= bit;
+            }
+        }
+
+        let mut inked = [0u32; TILE * TILE];
+        for (part, pixels) in self.part_pixels.iter().enumerate() {
+            if !mine(part) {
+                continue;
+            }
+            for &(px, py) in pixels {
+                let mut ym = y_bins[(u32::from(py) - y0_u) as usize];
+                let xm0 = x_bins[(u32::from(px) - x0_u) as usize];
+                while ym != 0 {
+                    let r = ym.trailing_zeros() as usize;
+                    ym &= ym - 1;
+                    let base = r * TILE;
+                    let mut xm = xm0;
+                    while xm != 0 {
+                        let c = xm.trailing_zeros() as usize;
+                        xm &= xm - 1;
+                        inked[base + c] += 1;
+                    }
+                }
+            }
+        }
+
+        for r in 0..TILE {
+            let row_cnt = row_hi[r].saturating_sub(row_lo[r]);
+            let base = r * TILE;
+            for c in 0..TILE {
+                let seen = row_cnt * col_hi[c].saturating_sub(col_lo[c]);
+                tile[base + c] = (inked[base + c] * 255)
+                    .checked_div(seen)
+                    .map_or(0, |v| v as u8);
+            }
         }
         tile
     }
@@ -259,40 +343,117 @@ impl<'a> Line<'a> {
     /// ends included), each a tile: a part is of the letter whose columns its middle lies
     /// in.
     fn letters(&self, bounds: &[u8]) -> Vec<Tile> {
+        let mut cache = HashMap::new();
+        self.letters_cached(bounds, &mut cache)
+    }
+
+    /// Cached variant of `letters`, reusing tiles across candidate words that group the
+    /// same connected parts into a letter.
+    fn letters_cached(&self, bounds: &[u8], cache: &mut HashMap<u128, Tile>) -> Vec<Tile> {
         let (left, right, _, _) = self.bounds;
         let width = (right - left) as f32;
-        let ends: Vec<f32> = bounds[1..]
-            .iter()
-            .map(|&bound| left as f32 + f32::from(bound) / 255.0 * width)
-            .collect();
-        let last = ends.len().saturating_sub(1);
-        let letter = |middle: &f32| ends.iter().position(|end| middle < end).unwrap_or(last);
-        let of: Vec<usize> = self.middles.iter().map(letter).collect();
-        (0..ends.len())
-            .map(|letter| self.tile(|part| of[part] == letter))
-            .collect()
+        let n_letters = bounds.len().saturating_sub(1);
+        let last = n_letters.saturating_sub(1);
+        let mut of = vec![0usize; self.middles.len()];
+        for (part, &middle) in self.middles.iter().enumerate() {
+            let mut letter = last;
+            for (i, &bound) in bounds[1..].iter().enumerate() {
+                let end = left as f32 + f32::from(bound) / 255.0 * width;
+                if middle < end {
+                    letter = i;
+                    break;
+                }
+            }
+            of[part] = letter;
+        }
+        if self.middles.len() <= 128 {
+            let mut masks = vec![0u128; n_letters];
+            for (part, &letter) in of.iter().enumerate() {
+                masks[letter] |= 1u128 << part;
+            }
+            masks
+                .into_iter()
+                .map(|mask| {
+                    if mask == 0 {
+                        return [0u8; TILE * TILE];
+                    }
+                    *cache
+                        .entry(mask)
+                        .or_insert_with(|| self.tile(|part| (mask & (1u128 << part)) != 0))
+                })
+                .collect()
+        } else {
+            (0..n_letters)
+                .map(|letter| self.tile(|part| of[part] == letter))
+                .collect()
+        }
     }
 }
 
 /// How far apart two tiles are: the squared differences of their pixels (ink counted 0 to
 /// 1), the second moved up to a pixel either way to meet the first.
 pub fn distance(a: &Tile, b: &Tile) -> f32 {
-    let side = TILE as i32;
+    let mut row_sq = [0u32; TILE];
+    for (y, sq) in row_sq.iter_mut().enumerate() {
+        let row = &a[y * TILE..(y + 1) * TILE];
+        let mut s = 0u32;
+        for &v in row {
+            let v = u32::from(v);
+            s += v * v;
+        }
+        *sq = s;
+    }
+
+    // Try (0, 0) first to establish a tight early-out threshold immediately.
+    const SHIFTS: [(i32, i32); 9] = [
+        (0, 0),
+        (-1, 0),
+        (1, 0),
+        (0, -1),
+        (0, 1),
+        (-1, -1),
+        (1, -1),
+        (-1, 1),
+        (1, 1),
+    ];
+
     let mut nearest = u32::MAX;
-    for (dx, dy) in (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (dx, dy))) {
+    for (dx, dy) in SHIFTS {
         let mut sum = 0u32;
-        for y in 0..side {
-            for x in 0..side {
-                let (bx, by) = (x + dx, y + dy);
-                let moved = if (0..side).contains(&bx) && (0..side).contains(&by) {
-                    b[(by * side + bx) as usize]
-                } else {
-                    0
-                };
-                let d = i32::from(a[(y * side + x) as usize]) - i32::from(moved);
-                sum += d.unsigned_abs() * d.unsigned_abs();
+        for y in 0..TILE {
+            let by = y as i32 + dy;
+            if !(0..TILE as i32).contains(&by) {
+                sum += row_sq[y];
+            } else {
+                let a_row = &a[y * TILE..(y + 1) * TILE];
+                let b_row = &b[by as usize * TILE..(by as usize + 1) * TILE];
+                let mut row_sum = 0u32;
+                match dx {
+                    0 => {
+                        for i in 0..TILE {
+                            let d = u32::from(a_row[i].abs_diff(b_row[i]));
+                            row_sum += d * d;
+                        }
+                    }
+                    -1 => {
+                        let v0 = u32::from(a_row[0]);
+                        row_sum += v0 * v0;
+                        for i in 1..TILE {
+                            let d = u32::from(a_row[i].abs_diff(b_row[i - 1]));
+                            row_sum += d * d;
+                        }
+                    }
+                    _ => {
+                        for i in 0..(TILE - 1) {
+                            let d = u32::from(a_row[i].abs_diff(b_row[i + 1]));
+                            row_sum += d * d;
+                        }
+                        let v15 = u32::from(a_row[TILE - 1]);
+                        row_sum += v15 * v15;
+                    }
+                }
+                sum += row_sum;
             }
-            // No nearer than the nearest already: the rest need not be added.
             if sum >= nearest {
                 break;
             }
@@ -320,7 +481,19 @@ type Letters = HashMap<char, Vec<Tile>>;
 /// over its height lies from the word's (see `WIDE`), and the farthest letter. `None`
 /// where the widths differ too much for the same word, or the sum with the width's part
 /// for each letter comes past `limit`.
+#[cfg(test)]
 fn compare(line: &Line, word: &Word, letters: &Letters, limit: f32) -> Option<(f32, f32, f32)> {
+    let mut cache = HashMap::new();
+    compare_cached(line, word, letters, limit, &mut cache)
+}
+
+fn compare_cached(
+    line: &Line,
+    word: &Word,
+    letters: &Letters,
+    limit: f32,
+    cache: &mut HashMap<u128, Tile>,
+) -> Option<(f32, f32, f32)> {
     let (left, right, top, bottom) = line.bounds;
     let ratio = ((right - left) as f32 / (bottom - top) as f32) / word.aspect;
     if !(ASPECT.0..ASPECT.1).contains(&ratio) {
@@ -328,8 +501,11 @@ fn compare(line: &Line, word: &Word, letters: &Letters, limit: f32) -> Option<(f
     }
     let wide = WIDE * ratio.ln().abs();
     let count = word.tiles.len() as f32;
+    if wide * count > limit {
+        return None;
+    }
     let (mut sum, mut worst) = (0.0, 0.0f32);
-    let cut = line.letters(&word.bounds);
+    let cut = line.letters_cached(&word.bounds, cache);
     for ((tile, drawn), letter) in cut.iter().zip(&word.tiles).zip(&word.letters) {
         let own = letters.get(letter).map_or(&[][..], Vec::as_slice);
         let near = own
@@ -561,6 +737,8 @@ impl Names {
     pub fn nearest(&self, lines: &[Ink], squad: Squad, except: Option<i64>) -> Option<Near> {
         let lines: Option<Vec<Line>> = lines.iter().map(Line::of).collect();
         let lines = lines?;
+        let mut caches: Vec<HashMap<u128, Tile>> =
+            (0..lines.len()).map(|_| HashMap::new()).collect();
         let mut best: Option<Near> = None;
         let known = |name: &&Name| name.squad == squad && Some(name.student) != except;
         for name in self.names.iter().filter(known) {
@@ -574,8 +752,9 @@ impl Names {
                 // The sum over both lines may come up to the best's.
                 let mut limit = best.map_or(f32::INFINITY, |best| best.mean * count);
                 let (mut sum, mut worst) = (0.0, 0.0f32);
-                let compared = lines.iter().zip(way).all(|(line, word)| {
-                    let Some((letters, wide, far)) = compare(line, word, &self.letters, limit)
+                let compared = lines.iter().zip(way).enumerate().all(|(i, (line, word))| {
+                    let Some((letters, wide, far)) =
+                        compare_cached(line, word, &self.letters, limit, &mut caches[i])
                     else {
                         return false;
                     };

@@ -170,8 +170,12 @@ impl<'a> Sheet<'a> {
         spot(self.frame.dimensions(), self.scale, point)
     }
 
-    /// The frame's pixels of `area`, moved `shift` to the right.
-    pub(crate) fn crop(&self, (left, top, right, bottom): Area, shift: f32) -> Option<RgbImage> {
+    /// The frame's pixel bounds `(x0, y0, width, height)` of `area`, moved `shift` to the right.
+    pub(crate) fn rect(
+        &self,
+        (left, top, right, bottom): Area,
+        shift: f32,
+    ) -> Option<(u32, u32, u32, u32)> {
         let ((x0, y0), (x1, y1)) = (
             self.spot((left + shift, top)),
             self.spot((right + shift, bottom)),
@@ -183,16 +187,13 @@ impl<'a> Sheet<'a> {
             && y1 <= self.frame.height() as f32
             && x1 > x0
             && y1 > y0;
-        inside.then(|| {
-            imageops::crop_imm(
-                self.frame,
-                x0 as u32,
-                y0 as u32,
-                (x1 - x0) as u32,
-                (y1 - y0) as u32,
-            )
-            .to_image()
-        })
+        inside.then_some((x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32))
+    }
+
+    /// The frame's pixels of `area`, moved `shift` to the right.
+    pub(crate) fn crop(&self, area: Area, shift: f32) -> Option<RgbImage> {
+        let (x0, y0, w, h) = self.rect(area, shift)?;
+        Some(imageops::crop_imm(self.frame, x0, y0, w, h).to_image())
     }
 }
 
@@ -367,29 +368,123 @@ pub fn digit_cells(frame: &RgbImage, right: bool, slot: usize) -> Option<Vec<Gra
     )
 }
 
-/// The cuts of each digit of the damage label over a side's `slot`: the one at its place
-/// first, then those `ABOUT` it that lie in the label. The label is the one dark thing in
-/// its column: the bars are red and blue.
-fn digit_cuts(frame: &RgbImage, right: bool, slot: usize) -> Option<Vec<Vec<GrayImage>>> {
-    let sheet = Sheet::of(frame)?;
-    let middle = FACE.0 + slot as f32 * FACE_STEP;
-    let column = sheet.crop(
-        (middle - LABEL_HALF, LABELS.0, middle + LABEL_HALF, LABELS.1),
-        shift(right),
-    )?;
+/// Precomputed 1D Triangle filter tap range and normalized weights.
+struct TriTap {
+    start: u32,
+    weights: Vec<f32>,
+}
+
+/// Computes exact Triangle filter taps matching `image::imageops::resize(..., FilterType::Triangle)`
+/// for output indices in `out_range`.
+fn triangle_taps(src_len: u32, dst_len: u32, out_range: Range<u32>) -> Vec<TriTap> {
+    let ratio = src_len as f32 / dst_len as f32;
+    let sratio = ratio.max(1.0);
+    let support = sratio;
+    out_range
+        .map(|out| {
+            let center = (out as f32 + 0.5) * ratio;
+            let left = ((center - support).floor() as i64).clamp(0, i64::from(src_len) - 1) as u32;
+            let right = ((center + support).ceil() as i64)
+                .clamp(i64::from(left) + 1, i64::from(src_len)) as u32;
+            let center = center - 0.5;
+            let mut weights = Vec::with_capacity((right - left) as usize);
+            let mut sum = 0.0f32;
+            for i in left..right {
+                let d = ((i as f32 - center) / sratio).abs();
+                let w = (1.0 - d).max(0.0);
+                weights.push(w);
+                sum += w;
+            }
+            let inv = 1.0 / sum;
+            for w in &mut weights {
+                *w *= inv;
+            }
+            TriTap {
+                start: left,
+                weights,
+            }
+        })
+        .collect()
+}
+
+/// Fast row-major separable Triangle resize of a grayscale sub-rectangle `(sx, sy, sw, sh)`
+/// reusing precomputed taps and a row scratch buffer.
+fn resize_gray_with_taps(
+    src: &GrayImage,
+    (sx, sy, sw): (u32, u32, u32),
+    (dst_w, dst_h): (u32, u32),
+    vtaps: &[TriTap],
+    htaps: &[TriTap],
+    row_f32: &mut Vec<f32>,
+) -> GrayImage {
+    let stride = src.width() as usize;
+    let raw = src.as_raw();
+    row_f32.resize(sw as usize, 0.0);
+    let mut out = vec![0u8; (dst_w * dst_h) as usize];
+    for (oy, vtap) in vtaps.iter().enumerate() {
+        row_f32[..sw as usize].fill(0.0);
+        for (k, &w) in vtap.weights.iter().enumerate() {
+            let y = (sy + vtap.start + k as u32) as usize;
+            let srow = &raw[y * stride + sx as usize..y * stride + (sx + sw) as usize];
+            for (d, &b) in row_f32[..sw as usize].iter_mut().zip(srow) {
+                *d += f32::from(b) * w;
+            }
+        }
+        let orow = &mut out[oy * dst_w as usize..(oy + 1) * dst_w as usize];
+        for (ox, htap) in htaps.iter().enumerate() {
+            let mut acc = 0.0f32;
+            let base = htap.start as usize;
+            for (k, &w) in htap.weights.iter().enumerate() {
+                acc += row_f32[base + k] * w;
+            }
+            orow[ox] = acc.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    GrayImage::from_raw(dst_w, dst_h, out).expect("exact output dimensions")
+}
+
+fn resize_gray_rect(
+    src: &GrayImage,
+    (sx, sy, sw, sh): (u32, u32, u32, u32),
+    (dst_w, dst_h): (u32, u32),
+) -> GrayImage {
+    let vtaps = triangle_taps(sh, dst_h, 0..dst_h);
+    let htaps = triangle_taps(sw, dst_w, 0..dst_w);
+    let mut row_f32 = Vec::new();
+    resize_gray_with_taps(
+        src,
+        (sx, sy, sw),
+        (dst_w, dst_h),
+        &vtaps,
+        &htaps,
+        &mut row_f32,
+    )
+}
+
+/// Extracts digit cuts from an already-cropped damage column `(cw x ch)` at `scale`.
+fn digit_cuts_from_column(
+    raw: &[u8],
+    stride: usize,
+    (cx0, cy0, cw, ch): (u32, u32, u32, u32),
+    scale: f32,
+) -> Option<Vec<Vec<GrayImage>>> {
     let (mut left, mut top, mut end, mut bottom) = (u32::MAX, u32::MAX, 0, 0);
-    for (x, y, pixel) in column.enumerate_pixels() {
-        if dark(pixel) {
-            left = left.min(x);
-            top = top.min(y);
-            end = end.max(x + 1);
-            bottom = bottom.max(y + 1);
+    for y in 0..ch {
+        let row = &raw[(cy0 + y) as usize * stride + cx0 as usize * 3
+            ..(cy0 + y) as usize * stride + (cx0 + cw) as usize * 3];
+        for (x, px) in row.as_chunks::<3>().0.iter().enumerate() {
+            if dark(&Rgb(*px)) {
+                let x = x as u32;
+                left = left.min(x);
+                top = top.min(y);
+                end = end.max(x + 1);
+                bottom = bottom.max(y + 1);
+            }
         }
     }
     if end == 0 {
         return None;
     }
-    let scale = sheet.scale;
     let tall = (bottom - top) as f32 / scale;
     let digits = ((end - left) as f32 / scale - LABEL_PAD * 2.0) / DIGIT_STEP;
     let count = digits.round();
@@ -399,14 +494,21 @@ fn digit_cuts(frame: &RgbImage, right: bool, slot: usize) -> Option<Vec<Vec<Gray
     {
         return None;
     }
-    let body = ((LABEL_BODY * scale).round() as u32).min(column.height() - top);
-    let label = imageops::grayscale(&*imageops::crop_imm(&column, left, top, end - left, body));
-    let fine = imageops::resize(
-        &label,
-        label.width() * FINE,
-        label.height() * FINE,
-        FilterType::Triangle,
-    );
+    let label_w = end - left;
+    let body = ((LABEL_BODY * scale).round() as u32).min(ch - top);
+    let mut label_buf = Vec::with_capacity((label_w * body) as usize);
+    for y in 0..body {
+        let fy = (cy0 + top + y) as usize;
+        let fx = (cx0 + left) as usize;
+        let row = &raw[fy * stride + fx * 3..fy * stride + (fx + label_w as usize) * 3];
+        for &[r, g, b] in row.as_chunks::<3>().0 {
+            let luma =
+                (2126u32 * u32::from(r) + 7152u32 * u32::from(g) + 722u32 * u32::from(b)) / 10000;
+            label_buf.push(luma as u8);
+        }
+    }
+    let label = GrayImage::from_raw(label_w, body, label_buf)?;
+    let fine = resize_gray_rect(&label, (0, 0, label_w, body), (label_w * FINE, body * FINE));
     let (step, tall) = (
         DIGIT_STEP * scale * FINE as f32,
         DIGIT_TALL * scale * FINE as f32,
@@ -414,12 +516,26 @@ fn digit_cuts(frame: &RgbImage, right: bool, slot: usize) -> Option<Vec<Vec<Gray
     // Every digit is as tall as the others: the rows from the first to the last white one,
     // looked for between the label's rounded corners.
     let pad = (LABEL_PAD * scale * FINE as f32 / 2.0) as u32;
-    let white = |y: &u32| (pad..fine.width() - pad).any(|x| fine.get_pixel(x, *y).0[0] >= WHITE);
+    let fine_raw = fine.as_raw();
+    let fine_w = fine.width() as usize;
+    let white = |y: &u32| {
+        let row = &fine_raw[*y as usize * fine_w..(*y as usize + 1) * fine_w];
+        row[pad as usize..fine_w - pad as usize]
+            .iter()
+            .any(|&v| v >= WHITE)
+    };
     let (first, last) = (
         (0..fine.height()).find(white)?,
         (0..fine.height()).rfind(white)?,
     );
     let y = (first + last + 1) as f32 / 2.0 - tall / 2.0;
+    let (cut_w, cut_h) = (step.round() as u32, tall.round() as u32);
+    if cut_w == 0 || cut_h == 0 {
+        return None;
+    }
+    let cut_vtaps = triangle_taps(cut_h, DIGIT_SIZE.1, 0..DIGIT_SIZE.1);
+    let cut_htaps = triangle_taps(cut_w, DIGIT_SIZE.0, 0..DIGIT_SIZE.0);
+    let mut cut_row = Vec::with_capacity(cut_w as usize);
     (0..count as usize)
         .map(|digit| {
             // The digit's place by the label's edges, then the middle of the white in it.
@@ -430,33 +546,62 @@ fn digit_cuts(frame: &RgbImage, right: bool, slot: usize) -> Option<Vec<Vec<Gray
             );
             let (mut white, mut across) = (0.0f32, 0.0f32);
             for y in first..=last {
+                let row = &fine_raw[y as usize * fine_w..];
                 for x in x0..x1 {
-                    let lit = f32::from(fine.get_pixel(x, y).0[0].saturating_sub(128));
+                    let lit = f32::from(row[x as usize].saturating_sub(128));
                     white += lit;
                     across += lit * x as f32;
                 }
             }
             let x = across / white - step / 2.0;
-            let (width, height) = (step.round() as u32, tall.round() as u32);
             let found = white > 0.0 && x >= 0.0 && y >= 0.0;
             let (x, y) = (x.round() as i64, y.round() as i64);
-            let cut = |(across, down): (i64, i64)| {
+            let mut cut = |(across, down): (i64, i64)| {
                 let (x, y) = (x + across, y + down);
                 let inside = found
                     && x >= 0
                     && y >= 0
-                    && x as u32 + width <= fine.width()
-                    && y as u32 + height <= fine.height();
+                    && x as u32 + cut_w <= fine.width()
+                    && y as u32 + cut_h <= fine.height();
                 inside.then(|| {
-                    let cell = imageops::crop_imm(&fine, x as u32, y as u32, width, height);
-                    imageops::resize(&*cell, DIGIT_SIZE.0, DIGIT_SIZE.1, FilterType::Triangle)
+                    resize_gray_with_taps(
+                        &fine,
+                        (x as u32, y as u32, cut_w),
+                        DIGIT_SIZE,
+                        &cut_vtaps,
+                        &cut_htaps,
+                        &mut cut_row,
+                    )
                 })
             };
-            let mut cuts = vec![cut((0, 0))?];
-            cuts.extend(ABOUT.into_iter().filter_map(cut));
+            let mut cuts = Vec::with_capacity(1 + ABOUT.len());
+            cuts.push(cut((0, 0))?);
+            for off in ABOUT {
+                if let Some(c) = cut(off) {
+                    cuts.push(c);
+                }
+            }
             Some(cuts)
         })
         .collect()
+}
+
+/// The cuts of each digit of the damage label over a side's `slot`: the one at its place
+/// first, then those `ABOUT` it that lie in the label. The label is the one dark thing in
+/// its column: the bars are red and blue.
+fn digit_cuts(frame: &RgbImage, right: bool, slot: usize) -> Option<Vec<Vec<GrayImage>>> {
+    let sheet = Sheet::of(frame)?;
+    let middle = FACE.0 + slot as f32 * FACE_STEP;
+    let rect = sheet.rect(
+        (middle - LABEL_HALF, LABELS.0, middle + LABEL_HALF, LABELS.1),
+        shift(right),
+    )?;
+    digit_cuts_from_column(
+        frame.as_raw(),
+        frame.width() as usize * 3,
+        rect,
+        sheet.scale,
+    )
 }
 
 /// A gap this wide (on the measured screen) parts the level from the name: within
@@ -585,58 +730,198 @@ fn in_order(mut team: Team) -> Team {
     team
 }
 
-/// A student's face: SchaleDB's icon at `FACE_SIZE`, its opaque middle (the game draws a
-/// pattern behind the icon and cuts its corners).
-struct Face {
-    student: i64,
-    squad: Squad,
-    /// Where in the picture, and the colour.
-    pixels: Vec<(usize, [u8; 3])>,
+/// Active ROI of a `FACE_SIZE x FACE_SIZE` student icon (rows `3..21`, cols `4..19`).
+pub(crate) const FACE_Y0: u32 = FACE_SIZE / 8;
+pub(crate) const FACE_Y1: u32 = FACE_SIZE * 7 / 8;
+pub(crate) const FACE_X0: u32 = FACE_SIZE / 5;
+pub(crate) const FACE_X1: u32 = FACE_SIZE * 4 / 5;
+pub(crate) const FACE_ROI_H: usize = (FACE_Y1 - FACE_Y0) as usize;
+pub(crate) const FACE_ROI_W: usize = (FACE_X1 - FACE_X0) as usize;
+pub(crate) const FACE_ROI_PIXELS: usize = FACE_ROI_H * FACE_ROI_W;
+const FACE_ROI_ROW_BYTES: usize = FACE_ROI_W * 3;
+const FACE_ROI_BYTES: usize = FACE_ROI_PIXELS * 3;
+/// Padded to a 32-byte multiple for SIMD auto-vectorization.
+const FACE_ROI_STRIDE: usize = FACE_ROI_BYTES.next_multiple_of(32);
+
+/// Contiguous, precomputed face templates for one squad, laid out for both SIMD CPU
+/// matching and direct GPU buffer upload.
+pub(crate) struct SquadBank {
+    pub(crate) students: Vec<i64>,
+    /// Contiguous RGB bytes per student (`FACE_ROI_H x FACE_ROI_W x 3`, zero-padded).
+    rgb: Vec<[u8; FACE_ROI_STRIDE]>,
+    /// Per-byte opaque mask (`0xFF` where alpha >= 250, else `0x00`).
+    mask: Vec<[u8; FACE_ROI_STRIDE]>,
+    /// Prefix sums of opaque channel counts across ROI rows `0..=FACE_ROI_H`.
+    pub(crate) row_counts: Vec<[u16; FACE_ROI_H + 1]>,
+    /// Packed `0xMMBBGGRR` pixels (`FACE_ROI_PIXELS` u32 per student) for GPU upload.
+    pub(crate) packed_gpu: Vec<u32>,
 }
 
-impl Face {
-    fn of(student: &crate::Student) -> Self {
-        let icon = crate::icon(student.id).expect("tools/schaledb/update.ps1 fetches every icon");
-        let icon = image::load_from_memory(icon)
-            .expect("an icon is a picture")
-            .to_rgba8();
-        let icon = imageops::resize(&icon, FACE_SIZE, FACE_SIZE, FilterType::Triangle);
-        let mut pixels = Vec::new();
-        for y in FACE_SIZE / 8..FACE_SIZE * 7 / 8 {
-            for x in FACE_SIZE / 5..FACE_SIZE * 4 / 5 {
-                let [r, g, b, alpha] = icon.get_pixel(x, y).0;
-                if alpha >= 250 {
-                    pixels.push(((y * FACE_SIZE + x) as usize, [r, g, b]));
+impl SquadBank {
+    fn from_students(students: &[crate::Student], squad: Squad) -> Self {
+        let mut ids = Vec::new();
+        let mut rgb = Vec::new();
+        let mut mask = Vec::new();
+        let mut row_counts = Vec::new();
+        let mut packed_gpu = Vec::new();
+
+        for student in students.iter().filter(|s| s.squad == squad) {
+            let bytes =
+                crate::icon(student.id).expect("tools/schaledb/update.ps1 fetches every icon");
+            let icon = image::load_from_memory(bytes)
+                .expect("an icon is a picture")
+                .to_rgba8();
+            let icon = imageops::resize(&icon, FACE_SIZE, FACE_SIZE, FilterType::Triangle);
+
+            let mut s_rgb = [0u8; FACE_ROI_STRIDE];
+            let mut s_mask = [0u8; FACE_ROI_STRIDE];
+            let mut prefix = [0u16; FACE_ROI_H + 1];
+            let mut total = 0u16;
+
+            for ry in 0..FACE_ROI_H {
+                let y = FACE_Y0 + ry as u32;
+                for rx in 0..FACE_ROI_W {
+                    let x = FACE_X0 + rx as u32;
+                    let [r, g, b, alpha] = icon.get_pixel(x, y).0;
+                    let off = (ry * FACE_ROI_W + rx) * 3;
+                    if alpha >= 250 {
+                        s_rgb[off] = r;
+                        s_rgb[off + 1] = g;
+                        s_rgb[off + 2] = b;
+                        s_mask[off] = 0xFF;
+                        s_mask[off + 1] = 0xFF;
+                        s_mask[off + 2] = 0xFF;
+                        total += 3;
+                        packed_gpu.push(
+                            u32::from(r)
+                                | (u32::from(g) << 8)
+                                | (u32::from(b) << 16)
+                                | (0xFFu32 << 24),
+                        );
+                    } else {
+                        packed_gpu.push(0);
+                    }
                 }
+                prefix[ry + 1] = total;
             }
+            ids.push(student.id);
+            rgb.push(s_rgb);
+            mask.push(s_mask);
+            row_counts.push(prefix);
         }
+
         Self {
-            student: student.id,
-            squad: student.squad,
-            pixels,
+            students: ids,
+            rgb,
+            mask,
+            row_counts,
+            packed_gpu,
         }
     }
 
-    /// The mean difference from a square of the screen brought to `FACE_SIZE`, over the
-    /// `rows` of the icon the screen shows.
-    fn distance(&self, patch: &[[u8; 3]], rows: &Range<u32>) -> f32 {
-        let (mut sum, mut count) = (0u32, 0u32);
-        for (at, colour) in &self.pixels {
-            if rows.contains(&(*at as u32 / FACE_SIZE)) {
-                sum += (0..3)
-                    .map(|c| u32::from(colour[c].abs_diff(patch[*at][c])))
-                    .sum::<u32>();
-                count += 3;
+    /// Number of opaque RGB channels for student `index` in icon rows `rows`.
+    #[inline]
+    pub(crate) fn channel_count(&self, index: usize, rows: &Range<u32>) -> u32 {
+        let r0 = rows.start.saturating_sub(FACE_Y0).min(FACE_ROI_H as u32) as usize;
+        let r1 = rows.end.saturating_sub(FACE_Y0).min(FACE_ROI_H as u32) as usize;
+        let prefix = &self.row_counts[index];
+        u32::from(prefix[r1] - prefix[r0]).max(1)
+    }
+}
+
+/// Branchless L1 distance over a masked RGB byte slice (auto-vectorizes to SIMD).
+#[inline]
+fn roi_abs_diff(patch: &[u8], tmpl: &[u8], mask: &[u8]) -> u32 {
+    let mut sum = 0u32;
+    for ((&p, &t), &m) in patch.iter().zip(tmpl).zip(mask) {
+        sum += u32::from(p.abs_diff(t) & m);
+    }
+    sum
+}
+
+/// Reusable scratch buffer for zero-allocation Triangle ROI patch extraction.
+struct FaceScratch {
+    cached_dims: (u32, u32, u32, u32),
+    vtaps: Vec<TriTap>,
+    htaps: Vec<TriTap>,
+    x_span: (u32, u32),
+    row_f32: Vec<f32>,
+}
+
+impl FaceScratch {
+    fn new() -> Self {
+        Self {
+            cached_dims: (0, 0, 0, 0),
+            vtaps: Vec::new(),
+            htaps: Vec::new(),
+            x_span: (0, 0),
+            row_f32: Vec::new(),
+        }
+    }
+
+    /// Extracts rows `r0..r1` (in `FACE_Y0..FACE_Y1`) and cols `FACE_X0..FACE_X1` of a
+    /// `FACE_SIZE x FACE_SIZE` Triangle resize of `frame[x0..x0+sw, y0..y0+sh]` directly
+    /// into `dst` (indexed from row `0`, matching `SquadBank::rgb` layout).
+    fn extract_roi(
+        &mut self,
+        frame: &RgbImage,
+        (x0, y0, sw, sh): (u32, u32, u32, u32),
+        r0: u32,
+        r1: u32,
+        dst: &mut [u8; FACE_ROI_STRIDE],
+    ) {
+        let dims = (sw, sh, r0, r1);
+        if self.cached_dims != dims {
+            self.vtaps = triangle_taps(sh, FACE_SIZE, r0..r1);
+            self.htaps = triangle_taps(sw, FACE_SIZE, FACE_X0..FACE_X1);
+            let min_x = self.htaps.first().map_or(0, |t| t.start);
+            let max_x = self
+                .htaps
+                .last()
+                .map_or(0, |t| t.start + t.weights.len() as u32);
+            self.x_span = (min_x, max_x);
+            self.row_f32.resize((max_x - min_x) as usize * 3, 0.0);
+            self.cached_dims = dims;
+        }
+        let stride = frame.width() as usize * 3;
+        let raw = frame.as_raw();
+        let (min_x, max_x) = self.x_span;
+        let span_bytes = (max_x - min_x) as usize * 3;
+        let x_off = (x0 + min_x) as usize * 3;
+
+        for (i, vtap) in self.vtaps.iter().enumerate() {
+            let ry = (r0 - FACE_Y0) as usize + i;
+            self.row_f32[..span_bytes].fill(0.0);
+            for (k, &w) in vtap.weights.iter().enumerate() {
+                let fy = (y0 + vtap.start + k as u32) as usize;
+                let srow = &raw[fy * stride + x_off..fy * stride + x_off + span_bytes];
+                for (d, &b) in self.row_f32[..span_bytes].iter_mut().zip(srow) {
+                    *d += f32::from(b) * w;
+                }
+            }
+            let out_row = &mut dst[ry * FACE_ROI_ROW_BYTES..(ry + 1) * FACE_ROI_ROW_BYTES];
+            for (rx, htap) in self.htaps.iter().enumerate() {
+                let base = (htap.start - min_x) as usize * 3;
+                let (mut r, mut g, mut b) = (0.0f32, 0.0f32, 0.0f32);
+                for (k, &w) in htap.weights.iter().enumerate() {
+                    let idx = base + k * 3;
+                    r += self.row_f32[idx] * w;
+                    g += self.row_f32[idx + 1] * w;
+                    b += self.row_f32[idx + 2] * w;
+                }
+                let o = rx * 3;
+                out_row[o] = r.round().clamp(0.0, 255.0) as u8;
+                out_row[o + 1] = g.round().clamp(0.0, 255.0) as u8;
+                out_row[o + 2] = b.round().clamp(0.0, 255.0) as u8;
             }
         }
-        sum as f32 / count.max(1) as f32
     }
 }
 
 /// Measured on 2026-11-17 over the fixture drawn 1500 to 2370 wide, every 3 pixels (291
 /// widths, none read wrong, 2 not read for a digit short of its lead):
 /// a face lay 7.9 at most from its student's icon and 15.9 at least from any other;
-const FACE_NEAR: f32 = 10.0;
+pub(crate) const FACE_NEAR: f32 = 10.0;
 /// a digit 18.8 at most from its reference;
 const DIGIT_NEAR: f32 = 25.0;
 /// the title was 0.989 like its reference at least, a role's picture 0.99 like its own
@@ -649,28 +934,37 @@ pub(crate) const UNLIKE: f32 = 0.5;
 
 /// Where a face is looked for about its place: the sizes of the square against the usual
 /// one, and the pixels off it across and down.
-struct Places {
-    sizes: &'static [f32],
-    off: &'static [f32],
+pub(crate) struct Places {
+    pub(crate) sizes: &'static [f32],
+    pub(crate) off: &'static [f32],
 }
 
 /// An icon's face fills its square more or less (マリナ's fitted 86 wide where the others
 /// fitted 80 to 83).
-const NEAR_BY: Places = Places {
+pub(crate) const NEAR_BY: Places = Places {
     sizes: &[0.94, 1.0, 1.06],
     off: &[-1.5, 0.0, 1.5],
 };
 /// Looked at when the places near by do not tell the student: ツクヨ's icon fitted 79 wide,
 /// 3 right of its place and 1 up. Measured on 2026-11-17: near by it lay 10.3 from her icon
 /// (22.7 from the next student's), here 4.3.
-const FARTHER: Places = Places {
+pub(crate) const FARTHER: Places = Places {
     sizes: &[0.91, 0.94, 0.97, 1.0, 1.03, 1.06, 1.09],
     off: &[-4.5, -3.0, -1.5, 0.0, 1.5, 3.0, 4.5],
 };
 
 /// Only the students whose icons lie within this near by are looked for farther off: so a
 /// square that shows no student costs no more, and one that shows a student a little.
-const FACE_FAR: f32 = 25.0;
+pub(crate) const FACE_FAR: f32 = 25.0;
+
+/// One face slot to classify in a batched query.
+#[derive(Clone)]
+pub(crate) struct FaceQuery {
+    pub(crate) middle: (f32, f32),
+    pub(crate) side: f32,
+    pub(crate) rows: Range<u32>,
+    pub(crate) squad: Squad,
+}
 
 /// What a side of the record shows.
 struct Side {
@@ -688,7 +982,9 @@ pub struct Reader {
     pub(crate) anonymous: GrayImage,
     /// The digits 0 to 9.
     digits: Vec<GrayImage>,
-    faces: Vec<Face>,
+    /// Contiguous face template banks per squad.
+    main_faces: SquadBank,
+    support_faces: SquadBank,
     /// The digits 0 to 9 of the time a row of the list tells, and its kanji (see `list`).
     pub(crate) ago_digits: Vec<GrayImage>,
     pub(crate) ago_kanji: Vec<GrayImage>,
@@ -725,6 +1021,7 @@ impl Reader {
                 .map(|at| imageops::crop_imm(&strip, at * wide, 0, wide, strip.height()).to_image())
                 .collect()
         };
+        let students = crate::students();
         Self {
             ago_digits: strip(
                 include_bytes!("../data/ago-digits.png"),
@@ -751,7 +1048,15 @@ impl Reader {
                         .to_image()
                 })
                 .collect(),
-            faces: crate::students().iter().map(Face::of).collect(),
+            main_faces: SquadBank::from_students(&students, Squad::Main),
+            support_faces: SquadBank::from_students(&students, Squad::Support),
+        }
+    }
+
+    pub(crate) fn face_bank(&self, squad: Squad) -> &SquadBank {
+        match squad {
+            Squad::Main => &self.main_faces,
+            Squad::Support => &self.support_faces,
         }
     }
 
@@ -792,18 +1097,26 @@ impl Reader {
         if attack.max(defense) < LIKE || attack.min(defense) >= LIKE {
             return None;
         }
+        let queries: Vec<FaceQuery> = (0..6)
+            .map(|slot| FaceQuery {
+                middle: (FACE.0 + slot as f32 * FACE_STEP + shift(right), FACE.1),
+                side: FACE_SIDE,
+                rows: 0..FACE_SIZE,
+                squad: if slot < 4 {
+                    Squad::Main
+                } else {
+                    Squad::Support
+                },
+            })
+            .collect();
+        let students = self.faces_cpu(&sheet, &queries);
         let mut team = [Fighter {
             student: 0,
             damage: 0,
         }; 6];
         for (slot, fighter) in team.iter_mut().enumerate() {
-            let squad = if slot < 4 {
-                Squad::Main
-            } else {
-                Squad::Support
-            };
             *fighter = Fighter {
-                student: self.student(&sheet, right, slot, squad)?,
+                student: students[slot]?,
                 damage: self.damage(frame, right, slot)?,
             };
         }
@@ -826,69 +1139,310 @@ impl Reader {
         })
     }
 
-    /// The student of `squad` whose face a side's `slot` shows. The square is tried a
-    /// little larger, smaller and off its place: an icon's face fills its square more or
-    /// less (マリナ's fitted 86 wide where the others fitted 80 to 83).
-    fn student(&self, sheet: &Sheet, right: bool, slot: usize, squad: Squad) -> Option<i64> {
-        let middle = (FACE.0 + slot as f32 * FACE_STEP + shift(right), FACE.1);
-        self.face(sheet, middle, FACE_SIDE, &(0..FACE_SIZE), squad)
-    }
+    /// Resolves a batch of face slots on CPU using contiguous SIMD templates and early
+    /// empty-slot rejection.
+    pub(crate) fn faces_cpu(&self, sheet: &Sheet, queries: &[FaceQuery]) -> Vec<Option<i64>> {
+        let mut scratch = FaceScratch::new();
+        let mut patches = Vec::with_capacity(27);
+        let mut min_sums = Vec::new();
+        let mut near_dists = Vec::new();
+        let mut may_be = Vec::new();
 
-    /// The student of `squad` whose icon a screen draws about `middle` in a square of
-    /// `side`, showing the `rows` of it (of `FACE_SIZE`).
-    pub(crate) fn face(
-        &self,
-        sheet: &Sheet,
-        middle: (f32, f32),
-        side: f32,
-        rows: &Range<u32>,
-        squad: Squad,
-    ) -> Option<i64> {
-        let known: Vec<&Face> = self
-            .faces
+        queries
             .iter()
-            .filter(|face| face.squad == squad)
-            .collect();
-        // How far each of the students' icons is from the square, at the best of the places.
-        let distances = |places: &Places, known: &[&Face]| {
-            let mut patches = Vec::new();
-            for size in places.sizes {
-                for down in places.off {
-                    for across in places.off {
-                        let half = side * size / 2.0;
-                        let (x, y) = (middle.0 + across, middle.1 + down);
-                        let square = sheet.crop((x - half, y - half, x + half, y + half), 0.0)?;
-                        let patch =
-                            imageops::resize(&square, FACE_SIZE, FACE_SIZE, FilterType::Triangle);
-                        patches.push(patch.pixels().map(|pixel| pixel.0).collect::<Vec<_>>());
+            .map(|q| {
+                let bank = self.face_bank(q.squad);
+                let r0 = q.rows.start.max(FACE_Y0);
+                let r1 = q.rows.end.min(FACE_Y1);
+                if r0 >= r1 || bank.students.is_empty() {
+                    return None;
+                }
+                let byte_lo = (r0 - FACE_Y0) as usize * FACE_ROI_ROW_BYTES;
+                let byte_hi = (r1 - FACE_Y0) as usize * FACE_ROI_ROW_BYTES;
+                let n_students = bank.students.len();
+
+                // Stage 1: NEAR_BY (27 patches) against all students in squad.
+                patches.clear();
+                for &size in NEAR_BY.sizes {
+                    let half = q.side * size / 2.0;
+                    for &down in NEAR_BY.off {
+                        for &across in NEAR_BY.off {
+                            let (x, y) = (q.middle.0 + across, q.middle.1 + down);
+                            let rect = sheet.rect((x - half, y - half, x + half, y + half), 0.0)?;
+                            let mut buf = [0u8; FACE_ROI_STRIDE];
+                            scratch.extract_roi(sheet.frame, rect, r0, r1, &mut buf);
+                            patches.push(buf);
+                        }
                     }
                 }
-            }
-            let nearest = |face: &&Face| {
-                patches
-                    .iter()
-                    .map(|patch| face.distance(patch, rows))
-                    .fold(f32::MAX, f32::min)
-            };
-            Some(known.iter().map(nearest).collect::<Vec<f32>>())
-        };
-        let near_by = distances(&NEAR_BY, &known)?;
-        if let Some(at) = clear(near_by.iter().copied(), FACE_NEAR) {
-            return Some(known[at].student);
+                min_sums.clear();
+                min_sums.resize(n_students, u32::MAX);
+                for patch in &patches {
+                    let p_slice = &patch[byte_lo..byte_hi];
+                    for s in 0..n_students {
+                        let d = roi_abs_diff(
+                            p_slice,
+                            &bank.rgb[s][byte_lo..byte_hi],
+                            &bank.mask[s][byte_lo..byte_hi],
+                        );
+                        if d < min_sums[s] {
+                            min_sums[s] = d;
+                        }
+                    }
+                }
+                near_dists.clear();
+                near_dists.extend(
+                    min_sums
+                        .iter()
+                        .enumerate()
+                        .map(|(s, &sum)| sum as f32 / bank.channel_count(s, &q.rows) as f32),
+                );
+                if let Some(at) = clear(near_dists.iter().copied(), FACE_NEAR) {
+                    return Some(bank.students[at]);
+                }
+
+                // Early empty-slot rejection: skip FARTHER completely when no student is
+                // within `FACE_FAR`.
+                may_be.clear();
+                may_be.extend(
+                    near_dists
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, d)| **d <= FACE_FAR)
+                        .map(|(s, _)| s),
+                );
+                if may_be.is_empty() {
+                    return None;
+                }
+
+                // Stage 2: FARTHER (343 patches) against candidate subset `may_be` only.
+                min_sums.clear();
+                min_sums.resize(may_be.len(), u32::MAX);
+                let mut patch_buf = [0u8; FACE_ROI_STRIDE];
+                for &size in FARTHER.sizes {
+                    let half = q.side * size / 2.0;
+                    for &down in FARTHER.off {
+                        for &across in FARTHER.off {
+                            let (x, y) = (q.middle.0 + across, q.middle.1 + down);
+                            let rect = sheet.rect((x - half, y - half, x + half, y + half), 0.0)?;
+                            scratch.extract_roi(sheet.frame, rect, r0, r1, &mut patch_buf);
+                            let p_slice = &patch_buf[byte_lo..byte_hi];
+                            for (ci, &s) in may_be.iter().enumerate() {
+                                let d = roi_abs_diff(
+                                    p_slice,
+                                    &bank.rgb[s][byte_lo..byte_hi],
+                                    &bank.mask[s][byte_lo..byte_hi],
+                                );
+                                if d < min_sums[ci] {
+                                    min_sums[ci] = d;
+                                }
+                            }
+                        }
+                    }
+                }
+                clear(
+                    min_sums.iter().enumerate().map(|(ci, &sum)| {
+                        sum as f32 / bank.channel_count(may_be[ci], &q.rows) as f32
+                    }),
+                    FACE_NEAR,
+                )
+                .map(|ci| bank.students[may_be[ci]])
+            })
+            .collect()
+    }
+
+    /// Creates a standalone GPU compute engine loaded with this reader's face templates.
+    #[cfg(windows)]
+    pub fn gpu(&self) -> Result<crate::gpu::GpuEngine, String> {
+        crate::gpu::GpuEngine::new_standalone(&self.main_faces, &self.support_faces)
+    }
+
+    /// Attaches a GPU compute engine to an existing D3D11 device (e.g. from `windows-capture`).
+    #[cfg(windows)]
+    pub(crate) fn gpu_on_device(
+        &self,
+        device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
+        context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    ) -> Result<crate::gpu::GpuEngine, String> {
+        crate::gpu::GpuEngine::new_on_device(device, context, &self.main_faces, &self.support_faces)
+    }
+
+    /// Resolves a batch of face queries directly on the GPU-resident frame.
+    #[cfg(windows)]
+    pub(crate) fn faces_gpu(
+        &self,
+        gpu: &mut crate::gpu::GpuEngine,
+        queries: &[FaceQuery],
+    ) -> Option<Vec<Option<i64>>> {
+        let sc = gpu.frame_scale()?;
+        gpu.match_faces(&self.main_faces, &self.support_faces, sc, queries)
+            .ok()
+    }
+
+    /// Checks whether the GPU-resident frame shows a battle record title and reads the
+    /// full battle if so, returning `(titled, battle)` with a single title ROI readback
+    /// and a single batched 12-slot GPU face dispatch.
+    #[cfg(windows)]
+    pub fn read_gpu(&self, gpu: &mut crate::gpu::GpuEngine) -> (bool, Option<Battle>) {
+        let titled = gpu
+            .crop_area(TITLE, 0.0)
+            .is_some_and(|area| likeness(&shape(&area, ink, TITLE_SIZE), &self.title) >= LIKE);
+        if !titled {
+            return (false, None);
         }
-        // An icon drawn off its place: the students it may be are looked for farther off.
-        let may_be: Vec<&Face> = known
-            .iter()
-            .zip(&near_by)
-            .filter(|(_, distance)| **distance <= FACE_FAR)
-            .map(|(face, _)| *face)
-            .collect();
-        clear(distances(&FARTHER, &may_be)?.into_iter(), FACE_NEAR).map(|at| may_be[at].student)
+        let battle = self.read_gpu_body(gpu);
+        (true, battle)
+    }
+
+    #[cfg(windows)]
+    fn read_gpu_body(&self, gpu: &mut crate::gpu::GpuEngine) -> Option<Battle> {
+        let scale = gpu.frame_scale()?;
+        // Read both roles, both results, both icons, and both names in ONE GPU sync.
+        let meta = gpu.crop_areas(&[
+            (ROLE, 0.0),
+            (ROLE, SIDE - ROLE_SHORT),
+            (RESULT, shift(false)),
+            (RESULT, shift(true)),
+            (ICON, shift(false)),
+            (ICON, shift(true)),
+            (NAME, shift(false)),
+            (NAME, shift(true)),
+        ])?;
+        let mut attacks = [false; 2];
+        for (idx, role_img) in meta[0..2].iter().enumerate() {
+            let role = shape(role_img, blue, ROLE_SIZE);
+            let [atk, def] = self.roles.each_ref().map(|known| likeness(&role, known));
+            if atk.max(def) < LIKE || atk.min(def) >= LIKE {
+                return None;
+            }
+            attacks[idx] = atk > def;
+        }
+        if attacks[0] == attacks[1] {
+            return None;
+        }
+        let left_won = won(&meta[2])?;
+        let right_won = won(&meta[3])?;
+        if left_won == right_won {
+            return None;
+        }
+        let mut plates: [Option<Plate>; 2] = [None, None];
+        for side_idx in 0..2 {
+            let icon = shape(&meta[4 + side_idx], blue, ICON_SIZE);
+            let hidden = likeness(&icon, &self.anonymous);
+            plates[side_idx] = if hidden >= LIKE {
+                None
+            } else if hidden <= UNLIKE {
+                Some(plate(&meta[6 + side_idx], scale)?)
+            } else {
+                return None;
+            };
+        }
+
+        // Batch all 12 face slots (left 0..6, right 0..6) in ONE GPU compute dispatch.
+        let mut queries = Vec::with_capacity(12);
+        for right in [false, true] {
+            for slot in 0..6 {
+                queries.push(FaceQuery {
+                    middle: (FACE.0 + slot as f32 * FACE_STEP + shift(right), FACE.1),
+                    side: FACE_SIDE,
+                    rows: 0..FACE_SIZE,
+                    squad: if slot < 4 {
+                        Squad::Main
+                    } else {
+                        Squad::Support
+                    },
+                });
+            }
+        }
+        let students = self.faces_gpu(gpu, &queries)?;
+        if students.iter().any(Option::is_none) {
+            return None;
+        }
+
+        // Read all 12 damage label columns in ONE GPU sync and decode both sides in parallel.
+        let mut col_areas = Vec::with_capacity(12);
+        for right in [false, true] {
+            for slot in 0..6 {
+                let middle = FACE.0 + slot as f32 * FACE_STEP;
+                col_areas.push((
+                    (middle - LABEL_HALF, LABELS.0, middle + LABEL_HALF, LABELS.1),
+                    shift(right),
+                ));
+            }
+        }
+        let cols = gpu.crop_areas(&col_areas)?;
+        let damages: Vec<Option<u32>> = std::thread::scope(|s| {
+            let handles: Vec<_> = cols
+                .chunks(3)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|col| {
+                                let cuts = digit_cuts_from_column(
+                                    col.as_raw(),
+                                    col.width() as usize * 3,
+                                    (0, 0, col.width(), col.height()),
+                                    scale,
+                                )?;
+                                self.damage_from_cuts(&cuts)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().expect("damage worker"))
+                .collect()
+        });
+
+        let [left_plate, right_plate] = plates;
+        let plate_arr = [left_plate, right_plate];
+        let mut sides = Vec::with_capacity(2);
+        for (side_idx, side_plate) in plate_arr.into_iter().enumerate() {
+            let mut team = [Fighter {
+                student: 0,
+                damage: 0,
+            }; 6];
+            for (slot, fighter) in team.iter_mut().enumerate() {
+                let idx = side_idx * 6 + slot;
+                *fighter = Fighter {
+                    student: students[idx]?,
+                    damage: damages[idx]?,
+                };
+            }
+            sides.push(Side {
+                attacks: attacks[side_idx],
+                won: if side_idx == 0 { left_won } else { right_won },
+                party: Party {
+                    plate: side_plate,
+                    team: in_order(team),
+                },
+            });
+        }
+        let [left, right]: [Side; 2] = sides.try_into().ok()?;
+        let user_attacked = left.attacks;
+        let (attacker, defender) = if left.attacks {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        Some(Battle {
+            user_attacked,
+            attacker_won: attacker.won,
+            attacker: attacker.party,
+            defender: defender.party,
+        })
     }
 
     /// The damage on the label over a side's `slot`.
     fn damage(&self, frame: &RgbImage, right: bool, slot: usize) -> Option<u32> {
         let cells = digit_cuts(frame, right, slot)?;
+        self.damage_from_cuts(&cells)
+    }
+
+    fn damage_from_cuts(&self, cells: &[Vec<GrayImage>]) -> Option<u32> {
         let mut damage = 0u32;
         for (at, cuts) in cells.iter().enumerate() {
             // Each reference at the nearest of the digit's cuts.

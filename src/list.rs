@@ -427,6 +427,162 @@ fn title_shape(sheet: &Sheet) -> Option<GrayImage> {
     Some(shape(&sheet.crop(TITLE, 0.0)?, ink, TITLE_SIZE))
 }
 
+/// GPU-resident version of `pressed`: reads only each candidate button's face ROI.
+#[cfg(windows)]
+pub fn pressed_gpu(gpu: &mut crate::gpu::GpuEngine, tops: &[f32]) -> Option<usize> {
+    let scale = gpu.frame_scale()?;
+    let whole = (FACE.2 - FACE.0) * (FACE.3 - FACE.1) * scale * scale;
+    let ring = |pixel: &&Rgb<u8>| pixel.0.into_iter().min().unwrap_or(0) >= RING_WHITE;
+    let mut found = None;
+    for (idx, &top) in tops.iter().enumerate() {
+        let (left, up, right, down) = part(FACE, top);
+        let white = gpu
+            .crop_area((left, up.max(SIGHT.0), right, down.min(SIGHT.1)), 0.0)
+            .map_or(0, |face| face.pixels().filter(ring).count());
+        if white as f32 >= RING * whole {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(idx);
+        }
+    }
+    found
+}
+
+/// GPU-resident version of `picture`: reads only the list scroll region ROI.
+#[cfg(windows)]
+pub fn picture_gpu(gpu: &mut crate::gpu::GpuEngine) -> Option<Vec<Band>> {
+    let size = gpu.frame_dimensions()?;
+    let scale = gpu.frame_scale()?;
+    let (left, top) = crate::history::spot(size, scale, (ROW_ACROSS.0, SIGHT.0));
+    let (right, bottom) = crate::history::spot(size, scale, (BUTTON.0, SIGHT.1));
+    if left < 0.0 || top < 0.0 || right > size.0 as f32 || bottom > size.1 as f32 {
+        return None;
+    }
+    let (x0, y0) = (left.floor() as u32, top.floor() as u32);
+    let (x1, y1) = (right.ceil() as u32, bottom.ceil() as u32);
+    let roi = gpu.read_roi_rgb((x0, y0, x1 - x0, y1 - y0)).ok()?;
+    let wide = (right - left) / 12.0;
+    let lx = left - x0 as f32;
+    let ly = top - y0 as f32;
+    let part_fn = |y: u32, part: usize| {
+        let (from, to) = (lx + part as f32 * wide, lx + (part + 1) as f32 * wide);
+        let pixels = (from as u32..to as u32).step_by(2);
+        let (count, sum) = pixels.fold((0, 0), |(count, sum), x| {
+            (count + 1, sum + u32::from(roi.get_pixel(x, y).0[1]))
+        });
+        sum / count.max(1)
+    };
+    let lines = (SIGHT.1 - SIGHT.0) as usize;
+    let sharp: Vec<[u32; 12]> = (0..lines)
+        .map(|line| {
+            let y = (ly + (line as f32 + 0.5) * scale) as u32;
+            std::array::from_fn(|at| part_fn(y.min(roi.height() - 1), at))
+        })
+        .collect();
+    let even = |line: usize| {
+        let near = &sharp[line.saturating_sub(EVEN / 2)..(line + EVEN / 2 + 1).min(lines)];
+        std::array::from_fn(|at| {
+            (near.iter().map(|line| line[at]).sum::<u32>() / near.len() as u32) as u8
+        })
+    };
+    Some((0..lines).map(even).collect())
+}
+
+/// The rows in full sight of a frame's list of battle records, read directly from the
+/// GPU-resident frame via small ROI readbacks.
+impl Reader {
+    #[cfg(windows)]
+    pub fn list_gpu(&self, gpu: &mut crate::gpu::GpuEngine) -> Option<Vec<Shown>> {
+        let title = gpu.crop_area(TITLE, 0.0)?;
+        if likeness(&shape(&title, ink, TITLE_SIZE), &self.title) < LIKE {
+            return None;
+        }
+        let size = gpu.frame_dimensions()?;
+        let scale = gpu.frame_scale()?;
+        let (x, top) = crate::history::spot(size, scale, (ROW_X, SIGHT.0));
+        let (_, bottom) = crate::history::spot(size, scale, (ROW_X, SIGHT.1));
+        let (x, top, bottom) = (x.round() as u32, top.round() as u32, bottom.round() as u32);
+        if x >= size.0 || bottom > size.1 || bottom <= top {
+            return None;
+        }
+        let col_img = gpu.read_roi_rgb((x, top, 1, bottom - top)).ok()?;
+        let column: Vec<bool> = (0..col_img.height())
+            .map(|y| white(col_img.get_pixel(0, y)))
+            .collect();
+        let rows = tops(&column, ROW_TALL * scale, ROW_SLACK);
+        Some(
+            rows.into_iter()
+                .map(|row| {
+                    let row_top = SIGHT.0 + row / scale;
+                    Shown {
+                        top: row_top,
+                        row: self.row_gpu(gpu, scale, row_top),
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    #[cfg(windows)]
+    fn row_gpu(&self, gpu: &mut crate::gpu::GpuEngine, scale: f32, top: f32) -> Option<Row> {
+        let role = shape(&gpu.crop_area(part(ROLE, top), 0.0)?, blue, ROLE_SIZE);
+        let [attack, defense] = self.roles.each_ref().map(|known| likeness(&role, known));
+        if attack.max(defense) < LIKE || attack.min(defense) >= LIKE {
+            return None;
+        }
+        let icon = shape(&gpu.crop_area(part(ICON, top), 0.0)?, blue, ICON_SIZE);
+        let hidden = likeness(&icon, &self.anonymous);
+        let opponent = if hidden >= LIKE {
+            None
+        } else if hidden <= UNLIKE {
+            Some(plate(&gpu.crop_area(part(NAME, top), 0.0)?, scale)?)
+        } else {
+            return None;
+        };
+        let ago_area = gpu.crop_area(part(AGO, top), 0.0)?;
+        Some(Row {
+            attacked: attack > defense,
+            won: won(&gpu.crop_area(part(RESULT, top), 0.0)?)?,
+            opponent,
+            ago: self.ago_from_area(&ago_area, scale)?,
+        })
+    }
+
+    #[cfg(windows)]
+    fn ago_from_area(&self, area: &RgbImage, scale: f32) -> Option<Ago> {
+        let line = Line::from_area(area, scale)?;
+        self.ago_from_line(&line)
+    }
+}
+
+impl Line {
+    #[cfg(windows)]
+    fn from_area(area: &RgbImage, scale: f32) -> Option<Self> {
+        let ink = GrayImage::from_fn(area.width(), area.height(), |x, y| {
+            image::Luma([ink(area.get_pixel(x, y))])
+        });
+        let inked = |x: u32, y: u32| ink.get_pixel(x, y).0[0] >= INKED;
+        let column = |x: &u32| (0..ink.height()).any(|y| inked(*x, y));
+        let row = |y: &u32| (0..ink.width()).any(|x| inked(x, *y));
+        let across = (
+            (0..ink.width()).find(column)?,
+            (0..ink.width()).rfind(column)? + 1,
+        );
+        let down = (
+            (0..ink.height()).find(row)?,
+            (0..ink.height()).rfind(row)? + 1,
+        );
+        let tall = (down.1 - down.0) as f32 / scale;
+        (AGO_TALL.0..=AGO_TALL.1).contains(&tall).then_some(Self {
+            ink,
+            across,
+            down,
+            scale,
+        })
+    }
+}
+
 impl Reader {
     /// The rows in full sight of a frame's list of battle records, from the top, or `None`
     /// for any other screen.
@@ -486,6 +642,10 @@ impl Reader {
     /// unit never shows is not read.
     fn ago(&self, sheet: &Sheet, top: f32) -> Option<Ago> {
         let line = Line::of(sheet, top)?;
+        self.ago_from_line(&line)
+    }
+
+    fn ago_from_line(&self, line: &Line) -> Option<Ago> {
         let kanji = |letter: &GrayImage| {
             let known = self.ago_kanji.iter().map(|known| distance(letter, known));
             clear(known, LETTER_NEAR).map(|at| KANJI[at])

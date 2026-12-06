@@ -344,6 +344,16 @@ impl Standing {
         self.sight.read(reader, frame)
     }
 
+    /// GPU-resident version of `read`, reading only the attack screen's title and name ROIs.
+    #[cfg(windows)]
+    pub fn read_gpu(
+        &mut self,
+        reader: &Reader,
+        gpu: &mut crate::gpu::GpuEngine,
+    ) -> Option<(Team, bool)> {
+        self.sight.read_gpu(reader, gpu)
+    }
+
     /// The marks for a `team` the attack screen shows and the `attack` the user chose
     /// against the opponent (none where no attack is chosen: Rio picks none), and a line
     /// for the trail when the team, the attack or how the one stands to the other is not
@@ -389,6 +399,19 @@ pub fn clock() -> i64 {
     now.map_or(0, |now| now.as_secs() as i64)
 }
 
+/// Handle to the active watch session's latest GPU-resident game frame, for on-demand
+/// CPU screenshot readback (e.g. MCP tools). Returns `None` before `watch::start` runs.
+#[cfg(windows)]
+pub fn latest_frame() -> Option<crate::capture::LatestFrame> {
+    LATEST_FRAME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+#[cfg(windows)]
+static LATEST_FRAME: Mutex<Option<crate::capture::LatestFrame>> = Mutex::new(None);
+
 /// Starts reading the game, the records kept in the database at `database`. `paused` stops
 /// the reading while it is set; `chosen` is what the user chose in the window, marked over
 /// the game; what is found goes to `report` with the status then.
@@ -430,20 +453,127 @@ fn run(
 
     use crate::{
         aoi,
-        capture::{self, Seen, Shot},
+        capture::{self, FrameEvent, LatestFrame, Seen},
+        formation::Formation,
+        gpu::GpuEngine,
         guide::{self, Visit, Words},
-        history::{self, Battle, Steady},
+        history::{self, Battle, LIKE, Steady, likeness},
         listing::{Shows, Up},
         opponent,
         overlay::Overlay,
         trail::Trail,
     };
 
+    /// Result of classifying and reading a single changed frame with title short-circuiting.
+    enum ReadScreen {
+        Record {
+            battle: Option<Battle>,
+        },
+        List {
+            rows: Vec<Shown>,
+            picture: Vec<Band>,
+            pressed: Option<usize>,
+        },
+        Opponent {
+            front: Front,
+            name: Option<Plate>,
+        },
+        Formation(Formation),
+        Standby {
+            team: Team,
+            turned: bool,
+        },
+        Other,
+    }
+
+    /// Classifies and reads a GPU-resident frame using short-circuiting title checks
+    /// (shared dialog title between opponent and formation) and batched GPU face compute.
+    fn inspect_gpu(
+        reader: &Reader,
+        standing: &mut Standing,
+        gpu: &mut GpuEngine,
+        listing_tops: &[f32],
+    ) -> ReadScreen {
+        let (titled, battle) = reader.read_gpu(gpu);
+        if titled {
+            return ReadScreen::Record { battle };
+        }
+        if let Some(rows) = reader.list_gpu(gpu) {
+            let picture = list::picture_gpu(gpu).unwrap_or_default();
+            let pressed = list::pressed_gpu(gpu, listing_tops);
+            return ReadScreen::List {
+                rows,
+                picture,
+                pressed,
+            };
+        }
+        // Opponent and formation share the exact same title ROI; read it once.
+        if let Some(title) = opponent::title_shape_gpu(gpu) {
+            if likeness(&title, &reader.front) >= LIKE {
+                if let Some(front) = reader.front_gpu_body(gpu) {
+                    return ReadScreen::Opponent {
+                        front,
+                        name: opponent::name_gpu(gpu),
+                    };
+                }
+            } else if likeness(&title, &reader.forming) >= LIKE
+                && let Some(shown) = reader.formation_gpu_body(gpu)
+            {
+                return ReadScreen::Formation(shown);
+            }
+        }
+        if let Some((team, turned)) = standing.read_gpu(reader, gpu) {
+            return ReadScreen::Standby { team, turned };
+        }
+        ReadScreen::Other
+    }
+
+    /// CPU fallback screen classifier with the same short-circuiting title order.
+    fn inspect_cpu(
+        reader: &Reader,
+        standing: &mut Standing,
+        frame: &RgbImage,
+        listing_tops: &[f32],
+    ) -> ReadScreen {
+        if reader.titled(frame) {
+            return ReadScreen::Record {
+                battle: reader.read(frame),
+            };
+        }
+        if let Some(rows) = reader.list(frame) {
+            let picture = list::picture(frame).unwrap_or_default();
+            let pressed = list::pressed(frame, listing_tops);
+            return ReadScreen::List {
+                rows,
+                picture,
+                pressed,
+            };
+        }
+        if let Some(title) = opponent::title_shape(frame) {
+            if likeness(&title, &reader.front) >= LIKE {
+                if let Some(front) = reader.front(frame) {
+                    return ReadScreen::Opponent {
+                        front,
+                        name: opponent::name(frame),
+                    };
+                }
+            } else if likeness(&title, &reader.forming) >= LIKE
+                && let Some(shown) = reader.formation(frame)
+            {
+                return ReadScreen::Formation(shown);
+            }
+        }
+        if let Some((team, turned)) = standing.read(reader, frame) {
+            return ReadScreen::Standby { team, turned };
+        }
+        ReadScreen::Other
+    }
+
     /// Where the pointer is on the measured screen, if it is over the game's screen. The
     /// pointer is only asked for: nothing is sent to the game.
-    fn pointer(shot: &Shot) -> Option<(f32, f32)> {
+    fn pointer(origin: Option<(i32, i32)>, size: (u32, u32)) -> Option<(f32, f32)> {
         use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
-        let (origin, size) = (shot.origin?, shot.image.dimensions());
+        let origin = origin?;
         let scale = history::scale(size.0, size.1)?;
         let mut at = POINT { x: 0, y: 0 };
         // SAFETY: the point outlives the call.
@@ -459,7 +589,10 @@ fn run(
     if let Some(dir) = database.parent() {
         std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     }
-    let (reader, store) = (Reader::new(), Store::open(database).map_err(records)?);
+    let (reader, store) = (
+        Arc::new(Reader::new()),
+        Store::open(database).map_err(records)?,
+    );
     let mut trail = Trail::open(database.parent().unwrap_or(std::path::Path::new(".")));
     report(
         Status::NoGame,
@@ -489,8 +622,15 @@ fn run(
     // The attack screen, from frame to frame.
     let mut standing = Standing::default();
 
+    // Cached screen state reused across static (GPU diff == 0) frames.
+    let mut last_read = ReadScreen::Other;
+    let mut last_list_marks: Option<Vec<Mark>> = None;
+
+    let latest = LatestFrame::new();
+    *LATEST_FRAME.lock().unwrap_or_else(PoisonError::into_inner) = Some(latest.clone());
+
     let (seen, window) = channel();
-    let frames = capture::frames(move |what| {
+    let frames = capture::frames(reader.clone(), latest.clone(), move |what| {
         let _ = seen.send(what);
     });
     let (mut status, mut trouble) = (Status::NoGame, None);
@@ -512,8 +652,8 @@ fn run(
                 Seen::Found | Seen::Gone => None,
             };
         }
-        let shot = match frames.recv_timeout(Duration::from_secs(1)) {
-            Ok(shot) if !paused.load(Ordering::Relaxed) => shot,
+        let event = match frames.recv_timeout(Duration::from_secs(1)) {
+            Ok(event) if !paused.load(Ordering::Relaxed) => event,
             // Paused, or no frame for a while (no window, or one hidden): nothing to lie over.
             Ok(_) | Err(RecvTimeoutError::Timeout) => {
                 if let Some(overlay) = &mut overlay {
@@ -529,18 +669,50 @@ fn run(
             }
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         };
-        let (frame, now) = (&shot.image, Instant::now());
-        let record = reader.read(frame);
-        let recorded = record.is_some() || reader.titled(frame);
-        let listed = if recorded { None } else { reader.list(frame) };
-        let shows = match (recorded, &listed) {
+        let now = Instant::now();
+        let (origin, in_front, size, frame_changed) = match event {
+            FrameEvent::Changed {
+                origin,
+                in_front,
+                size,
+            } => {
+                let tops = listing.tops().to_vec();
+                let read = latest
+                    .with_engine(|gpu| inspect_gpu(&reader, &mut standing, gpu, &tops))
+                    .unwrap_or(ReadScreen::Other);
+                last_read = read;
+                last_list_marks = None;
+                (origin, in_front, size, true)
+            }
+            FrameEvent::Unchanged {
+                origin,
+                in_front,
+                size,
+            } => (origin, in_front, size, false),
+            FrameEvent::Cpu(shot) => {
+                let size = shot.image.dimensions();
+                let tops = listing.tops().to_vec();
+                last_read = inspect_cpu(&reader, &mut standing, &shot.image, &tops);
+                last_list_marks = None;
+                (shot.origin, shot.in_front, size, true)
+            }
+        };
+
+        let recorded = matches!(last_read, ReadScreen::Record { .. });
+        let is_list = matches!(last_read, ReadScreen::List { .. });
+        let shows = match (recorded, is_list) {
             (true, _) => Shows::Record,
-            (false, Some(_)) => Shows::List,
-            (false, None) => Shows::Other,
+            (false, true) => Shows::List,
+            (false, false) => Shows::Other,
         };
         let since = up.see(shows, now, clock());
         record_since = recorded.then(|| record_since.unwrap_or(now));
-        if let Some(battle) = steady.see(record, now) {
+
+        let record_opt = match &last_read {
+            ReadScreen::Record { battle } => battle.clone(),
+            _ => None,
+        };
+        if let Some(battle) = steady.see(record_opt, now) {
             let saved = store.keep(battle).map_err(records)?;
             fresh = saved.new;
             // The row the record was opened from, where the list showed just before it: the
@@ -586,7 +758,6 @@ fn run(
             }
         }
 
-        // Told, the record is in the database: kept just now, or found there from before.
         let mut screen = recorded.then_some(Screen::Record {
             kept: steady.told(),
         });
@@ -598,46 +769,58 @@ fn run(
                 (true, false) => Words::Known,
             });
         }
-        if let Some(rows) = &listed {
+        if let ReadScreen::List {
+            rows,
+            picture,
+            pressed,
+        } = &last_read
+        {
             screen = Some(Screen::List);
-            let picture = list::picture(frame).unwrap_or_default();
-            let told = listing.see(&store, rows, &picture, since, clock(), now);
-            if let Some(read) = told.map_err(records)? {
-                marks = guide::for_list(&read, since.is_some());
-                let list = listing.trail(false);
-                trail.note(clock(), format!("list: up since {since:?}; {list}"));
+            // On unchanged frames where the list already settled, reuse cached badges without
+            // re-querying SQLite; if still settling (first frame), advance `listing.see`.
+            if frame_changed || last_list_marks.is_none() {
+                let told = listing.see(&store, rows, picture, since, clock(), now);
+                if let Some(read) = told.map_err(records)? {
+                    let list_marks = guide::for_list(&read, since.is_some());
+                    let list = listing.trail(false);
+                    trail.note(clock(), format!("list: up since {since:?}; {list}"));
+                    last_list_marks = Some(list_marks);
+                }
+            }
+            if let Some(cached) = &last_list_marks {
+                marks = cached.clone();
+            }
+            if frame_changed {
+                listing.press(*pressed, now);
             }
         } else {
             listing.miss(recorded);
         }
-        // The ring the game draws where a press lands, while the list shows (dimmed under a
-        // record coming up as well).
-        if listed.is_some() {
-            listing.press(list::pressed(frame, listing.tops()), now);
+        if is_list || record_since == Some(now) {
+            listing.point(overlay.as_ref().and_then(|_| pointer(origin, size)));
         }
-        // The row the pointer is over: asked while the list shows (dimmed under a record
-        // coming up as well) and as a record first shows, when the pointer still lies where
-        // the button was pressed. Its place is in the screen's pixels only on the overlay's
-        // thread.
-        if listed.is_some() || record_since == Some(now) {
-            listing.point(overlay.as_ref().and_then(|_| pointer(&shot)));
-        }
-        let (dialog, forming) = (reader.front(frame), reader.formation(frame));
-        if forming.is_none() {
+
+        let (dialog, forming_ref) = match &last_read {
+            ReadScreen::Opponent { front, name } => {
+                if frame_changed {
+                    met = Some((*front, name.clone()));
+                }
+                (Some(*front), None)
+            }
+            ReadScreen::Formation(shown) => (None, Some(shown)),
+            _ => (None, None),
+        };
+        if forming_ref.is_none() {
             visit.away(now);
         }
-        if let Some(front) = dialog {
-            met = Some((front, opponent::name(frame)));
+        if dialog.is_some() {
             screen = Some(Screen::Opponent);
-        } else if forming.is_some() {
+        } else if forming_ref.is_some() {
             screen = Some(Screen::Formation);
         }
-        if let Some(front) = dialog.or(forming.as_ref().map(|shown| shown.front)) {
-            // The name is the opponent's while the front is the one its dialog showed.
+        if let Some(front) = dialog.or(forming_ref.map(|shown| shown.front)) {
             let name = met.as_ref().filter(|(met, _)| *met == front);
             let name = name.and_then(|(_, name)| name.clone());
-            // Told anew for another opponent, and once what was told no longer holds (a
-            // hidden opponent taken for the one just fought, half an hour on).
             let same = |known: &Opponent| {
                 known.front == front
                     && named_alike(known.name.as_ref(), name.as_ref())
@@ -659,12 +842,11 @@ fn run(
                 report(status.clone(), Some(Update::Opponent(opponent.clone())));
                 counselled = Some(opponent);
             }
-            // Marked is what the user chose for this opponent, and nothing before that.
             if let Some(opponent) = &counselled {
                 let chosen = chosen.lock().unwrap_or_else(PoisonError::into_inner);
                 let choice = chosen.as_ref().filter(|choice| choice.of(opponent));
                 let behind = choice.map(|choice| choice.rest);
-                marks = match &forming {
+                marks = match forming_ref {
                     Some(shown) => guide::for_formation(
                         shown,
                         behind,
@@ -676,14 +858,8 @@ fn run(
                 };
             }
         }
-        // The attack screen, with no dialog over it: marked for the attack the user chose
-        // against the opponent whose dialog was open last.
-        let team = match screen {
-            None => standing.read(&reader, frame),
-            Some(_) => None,
-        };
-        match &team {
-            Some((team, turned)) => {
+        match &last_read {
+            ReadScreen::Standby { team, turned } => {
                 screen = Some(Screen::Standby);
                 let chosen = chosen.lock().unwrap_or_else(PoisonError::into_inner);
                 let choice = counselled
@@ -696,11 +872,11 @@ fn run(
                     trail.note(clock(), line);
                 }
             }
-            None => standing.away(),
+            _ => standing.away(),
         }
         if let Some(overlay) = &mut overlay {
-            match shot.origin {
-                Some(origin) if shot.in_front => overlay.show(&marks, origin, frame.dimensions()),
+            match origin {
+                Some(origin) if in_front => overlay.show(&marks, origin, size),
                 _ => overlay.hide(),
             }
         }

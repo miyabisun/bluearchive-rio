@@ -4,6 +4,11 @@
 //! plates with role-colored accent bars, and glowing tactical arrows. Shown in a click-
 //! through layered window over the game (`Overlay`, on Windows).
 
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex, PoisonError},
+};
+
 use image::{
     GrayImage, Rgba, RgbaImage,
     imageops::{self, FilterType},
@@ -77,25 +82,388 @@ const DIGITS: [&[u8]; 10] = [
 const ROWS_UNIT: &[u8] = include_bytes!("../data/words/rows.png");
 const ROWS_TALL: f32 = 30.0;
 
-/// Straight-alpha Porter-Duff "source over" pixel compositing.
+/// Precomputed lookup table for `(1.0 - t).powf(2.1)` across `t in [0, 1]`.
+static GLOW_LUT: LazyLock<[f32; 257]> = LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let t = i as f32 / 256.0;
+        (1.0 - t).max(0.0).powf(2.1)
+    })
+});
+
 #[inline]
-fn blend_pixel(dst: &mut Rgba<u8>, src: Rgba<u8>) {
-    let sa = f32::from(src.0[3]) / 255.0;
-    if sa <= 0.0 {
+fn glow_falloff(t: f32) -> f32 {
+    let scaled = (t * 256.0).clamp(0.0, 256.0);
+    let idx = scaled as usize;
+    if idx >= 256 {
+        return 0.0;
+    }
+    let frac = scaled - idx as f32;
+    let a = GLOW_LUT[idx];
+    let b = GLOW_LUT[idx + 1];
+    a + (b - a) * frac
+}
+
+/// Decoded static PNG masks (9 words, 10 digits, 1 rows unit) loaded once.
+struct DecodedAssets {
+    words: [Option<GrayImage>; 9],
+    digits: [Option<GrayImage>; 10],
+    rows_unit: Option<GrayImage>,
+}
+
+static DECODED_ASSETS: LazyLock<DecodedAssets> = LazyLock::new(|| {
+    let load = |bytes: &[u8]| image::load_from_memory(bytes).ok().map(|i| i.to_luma8());
+    DecodedAssets {
+        words: WORDS.map(load),
+        digits: DIGITS.map(load),
+        rows_unit: load(ROWS_UNIT),
+    }
+});
+
+/// Cached portrait already composited over `ICON_GROUND`, in both straight RGBA8 and
+/// premultiplied BGRA8, so `clipped_icon` interior spans are direct pixel copies.
+struct CachedIcon {
+    side: u32,
+    rgba: Vec<[u8; 4]>,
+    bgra: Vec<[u8; 4]>,
+}
+
+/// Cache for decoded/resized student portraits and resized HUD word/digit masks.
+#[derive(Default)]
+struct AssetCache {
+    icons: HashMap<(i64, u32), Arc<CachedIcon>>,
+    words: HashMap<(usize, u32, u32), Arc<GrayImage>>,
+    digits: HashMap<(usize, u32, u32), Arc<GrayImage>>,
+}
+
+static ASSET_CACHE: LazyLock<Mutex<AssetCache>> = LazyLock::new(Mutex::default);
+
+fn cached_icon(student: i64, side: u32) -> Option<Arc<CachedIcon>> {
+    {
+        let cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(img) = cache.icons.get(&(student, side)) {
+            return Some(Arc::clone(img));
+        }
+    }
+    let bytes = crate::icon(student)?;
+    let icon = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let resized = imageops::resize(&icon, side, side, FilterType::Lanczos3);
+    let n = (side as usize) * (side as usize);
+    let mut rgba = Vec::with_capacity(n);
+    let mut bgra = Vec::with_capacity(n);
+    for px in resized.as_raw().as_chunks::<4>().0 {
+        let mut composed = ICON_GROUND.0;
+        blend_straight(&mut composed, Rgba(*px));
+        rgba.push(composed);
+        bgra.push(to_premul_bgra(Rgba(composed)));
+    }
+    let entry = Arc::new(CachedIcon { side, rgba, bgra });
+    let mut cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if cache.icons.len() > 512 {
+        cache.icons.clear();
+    }
+    cache.icons.insert((student, side), Arc::clone(&entry));
+    Some(entry)
+}
+
+fn cached_word(index: usize, wide: u32, high: u32) -> Option<Arc<GrayImage>> {
+    {
+        let cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(img) = cache.words.get(&(index, wide, high)) {
+            return Some(Arc::clone(img));
+        }
+    }
+    let base = DECODED_ASSETS.words[index].as_ref()?;
+    let resized = Arc::new(imageops::resize(base, wide, high, FilterType::Triangle));
+    let mut cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if cache.words.len() > 256 {
+        cache.words.clear();
+    }
+    cache
+        .words
+        .insert((index, wide, high), Arc::clone(&resized));
+    Some(resized)
+}
+
+/// `index` 0..10 for digits '0'..='9', `10` for `ROWS_UNIT`.
+fn cached_digit(index: usize, wide: u32, high: u32) -> Option<Arc<GrayImage>> {
+    {
+        let cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(img) = cache.digits.get(&(index, wide, high)) {
+            return Some(Arc::clone(img));
+        }
+    }
+    let base = if index < 10 {
+        DECODED_ASSETS.digits[index].as_ref()?
+    } else {
+        DECODED_ASSETS.rows_unit.as_ref()?
+    };
+    let resized = Arc::new(imageops::resize(base, wide, high, FilterType::Triangle));
+    let mut cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if cache.digits.len() > 256 {
+        cache.digits.clear();
+    }
+    cache
+        .digits
+        .insert((index, wide, high), Arc::clone(&resized));
+    Some(resized)
+}
+
+/// Inclusive-start, exclusive-end pixel bounding box touched by rendered marks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirtyRect {
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+}
+
+impl DirtyRect {
+    fn union(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (Some(a), Some(b)) => Some(Self {
+                x0: a.x0.min(b.x0),
+                y0: a.y0.min(b.y0),
+                x1: a.x1.max(b.x1),
+                y1: a.y1.max(b.y1),
+            }),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+/// Exact division by 255 with rounding for `v in 0..=65025`.
+#[inline]
+fn div255(v: u32) -> u8 {
+    ((v + 128 + ((v + 128) >> 8)) >> 8) as u8
+}
+
+/// Straight-alpha Porter-Duff "source over" pixel compositing with fast paths for
+/// transparent destinations and opaque sources.
+#[inline]
+fn blend_straight(dst: &mut [u8; 4], src: Rgba<u8>) {
+    let sa = src.0[3];
+    if sa == 0 {
         return;
     }
-    let da = f32::from(dst.0[3]) / 255.0;
-    let out_a = sa + da * (1.0 - sa);
-    if out_a <= 0.0 {
-        *dst = Rgba([0, 0, 0, 0]);
+    let da = dst[3];
+    if da == 0 || sa == 255 {
+        *dst = src.0;
         return;
     }
-    let inv_sa = 1.0 - sa;
-    for i in 0..3 {
-        let c = (f32::from(src.0[i]) * sa + f32::from(dst.0[i]) * da * inv_sa) / out_a;
-        dst.0[i] = c.round().clamp(0.0, 255.0) as u8;
+    let sa_f = f32::from(sa);
+    let da_inv = f32::from(da) * (255.0 - sa_f) / 255.0;
+    let out_a = sa_f + da_inv;
+    let inv_out = 1.0 / out_a;
+    dst[0] = ((f32::from(src.0[0]) * sa_f + f32::from(dst[0]) * da_inv) * inv_out + 0.5) as u8;
+    dst[1] = ((f32::from(src.0[1]) * sa_f + f32::from(dst[1]) * da_inv) * inv_out + 0.5) as u8;
+    dst[2] = ((f32::from(src.0[2]) * sa_f + f32::from(dst[2]) * da_inv) * inv_out + 0.5) as u8;
+    dst[3] = (out_a + 0.5).min(255.0) as u8;
+}
+
+/// Premultiplies straight RGBA8 into `[b, g, r, a]`.
+#[inline]
+fn to_premul_bgra(c: Rgba<u8>) -> [u8; 4] {
+    let a = u32::from(c.0[3]);
+    if a == 255 {
+        return [c.0[2], c.0[1], c.0[0], 255];
     }
-    dst.0[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+    if a == 0 {
+        return [0, 0, 0, 0];
+    }
+    [
+        div255(u32::from(c.0[2]) * a),
+        div255(u32::from(c.0[1]) * a),
+        div255(u32::from(c.0[0]) * a),
+        a as u8,
+    ]
+}
+
+/// Premultiplied BGRA8 source-over on two already-premultiplied `[b, g, r, a]` pixels.
+#[inline]
+fn over_premul_bgra(dst: &mut [u8; 4], src: [u8; 4]) {
+    let sa = u32::from(src[3]);
+    if sa == 0 {
+        return;
+    }
+    if dst[3] == 0 || sa == 255 {
+        *dst = src;
+        return;
+    }
+    let inv_sa = 255 - sa;
+    dst[0] = (u32::from(src[0]) + u32::from(div255(u32::from(dst[0]) * inv_sa))).min(255) as u8;
+    dst[1] = (u32::from(src[1]) + u32::from(div255(u32::from(dst[1]) * inv_sa))).min(255) as u8;
+    dst[2] = (u32::from(src[2]) + u32::from(div255(u32::from(dst[2]) * inv_sa))).min(255) as u8;
+    dst[3] = (sa + u32::from(div255(u32::from(dst[3]) * inv_sa))).min(255) as u8;
+}
+
+/// Premultiplied BGRA8 Porter-Duff "source over" from straight RGBA8 source.
+#[inline]
+fn blend_premul_bgra(dst: &mut [u8; 4], src: Rgba<u8>) {
+    over_premul_bgra(dst, to_premul_bgra(src));
+}
+
+/// Abstract pixel target allowing the Tactical HUD rasterizer to draw directly into
+/// either an `RgbaImage` (`overlay::draw`) or a persistent Windows BGRA8 DIBSection
+/// (`Overlay::show`) with zero intermediate copies.
+trait PixelTarget {
+    fn dimensions(&self) -> (u32, u32);
+    fn mark_dirty(&mut self, rect: DirtyRect);
+    fn finish_mark(&mut self);
+    fn row_mut(&mut self, y: u32) -> &mut [[u8; 4]];
+    fn blend_px(dst: &mut [u8; 4], src: Rgba<u8>);
+    fn blend_premul_px(dst: &mut [u8; 4], src_bgra: [u8; 4], src_straight: Rgba<u8>);
+}
+
+struct RgbaTarget<'a> {
+    width: u32,
+    height: u32,
+    raw: &'a mut [u8],
+}
+
+impl PixelTarget for RgbaTarget<'_> {
+    #[inline]
+    fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    #[inline]
+    fn mark_dirty(&mut self, _rect: DirtyRect) {}
+
+    #[inline]
+    fn finish_mark(&mut self) {}
+
+    #[inline]
+    fn row_mut(&mut self, y: u32) -> &mut [[u8; 4]] {
+        let w = self.width as usize;
+        let off = y as usize * w * 4;
+        self.raw[off..off + w * 4].as_chunks_mut::<4>().0
+    }
+
+    #[inline]
+    fn blend_px(dst: &mut [u8; 4], src: Rgba<u8>) {
+        blend_straight(dst, src);
+    }
+
+    #[inline]
+    fn blend_premul_px(dst: &mut [u8; 4], _src_bgra: [u8; 4], src_straight: Rgba<u8>) {
+        blend_straight(dst, src_straight);
+    }
+}
+
+struct PremulBgraTarget<'a> {
+    width: u32,
+    height: u32,
+    raw: &'a mut [u8],
+    current_mark: Option<DirtyRect>,
+    dirty: Vec<DirtyRect>,
+}
+
+impl PremulBgraTarget<'_> {
+    fn dirty_union(&self) -> Option<DirtyRect> {
+        self.dirty
+            .iter()
+            .copied()
+            .fold(None, |acc, r| DirtyRect::union(acc, Some(r)))
+    }
+}
+
+impl PixelTarget for PremulBgraTarget<'_> {
+    #[inline]
+    fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    #[inline]
+    fn mark_dirty(&mut self, rect: DirtyRect) {
+        if rect.x0 < rect.x1 && rect.y0 < rect.y1 {
+            self.current_mark = DirtyRect::union(self.current_mark, Some(rect));
+        }
+    }
+
+    #[inline]
+    fn finish_mark(&mut self) {
+        if let Some(rect) = self.current_mark.take() {
+            self.dirty.push(rect);
+        }
+    }
+
+    #[inline]
+    fn row_mut(&mut self, y: u32) -> &mut [[u8; 4]] {
+        let w = self.width as usize;
+        let off = y as usize * w * 4;
+        self.raw[off..off + w * 4].as_chunks_mut::<4>().0
+    }
+
+    #[inline]
+    fn blend_px(dst: &mut [u8; 4], src: Rgba<u8>) {
+        blend_premul_bgra(dst, src);
+    }
+
+    #[inline]
+    fn blend_premul_px(dst: &mut [u8; 4], src_bgra: [u8; 4], _src_straight: Rgba<u8>) {
+        over_premul_bgra(dst, src_bgra);
+    }
+}
+
+/// Clears only `rects` inside a `width`-wide 32-bit pixel buffer.
+fn clear_rects_bgra(raw: &mut [u8], width: u32, height: u32, rects: &[DirtyRect]) {
+    let stride = width as usize * 4;
+    for &rect in rects {
+        let x0 = rect.x0.min(width) as usize;
+        let x1 = rect.x1.min(width) as usize;
+        let y0 = rect.y0.min(height) as usize;
+        let y1 = rect.y1.min(height) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            continue;
+        }
+        let row_len = (x1 - x0) * 4;
+        for y in y0..y1 {
+            let off = y * stride + x0 * 4;
+            raw[off..off + row_len].fill(0);
+        }
+    }
+}
+
+/// Reusable premultiplied BGRA8 overlay surface with per-mark dirty-rectangle clearing,
+/// matching the exact persistent DIBSection rendering path used by `Overlay` on Windows.
+pub struct Surface {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    prev_dirty: Vec<DirtyRect>,
+}
+
+impl Surface {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            pixels: vec![0u8; width as usize * height as usize * 4],
+            prev_dirty: Vec::new(),
+        }
+    }
+
+    /// Clears only the previous frame's per-mark dirty regions and renders `marks`
+    /// directly in premultiplied BGRA8, returning the union dirty rectangle to upload.
+    pub fn render(&mut self, marks: &[Mark]) -> Option<DirtyRect> {
+        let prev_union = self
+            .prev_dirty
+            .iter()
+            .copied()
+            .fold(None, |acc, r| DirtyRect::union(acc, Some(r)));
+        clear_rects_bgra(&mut self.pixels, self.width, self.height, &self.prev_dirty);
+        let mut target = PremulBgraTarget {
+            width: self.width,
+            height: self.height,
+            raw: &mut self.pixels,
+            current_mark: None,
+            dirty: Vec::with_capacity(marks.len()),
+        };
+        draw_into(marks, &mut target);
+        let new_union = target.dirty_union();
+        self.prev_dirty = target.dirty;
+        DirtyRect::union(prev_union, new_union)
+    }
 }
 
 #[inline]
@@ -106,6 +474,13 @@ fn with_alpha(colour: Rgba<u8>, factor: f32) -> Rgba<u8> {
         colour.0[2],
         (f32::from(colour.0[3]) * factor.clamp(0.0, 1.0)).round() as u8,
     ])
+}
+
+#[inline]
+fn stroke_cov(d: f32, inner_d: f32, outer_d: f32) -> f32 {
+    let outer = (0.5 - (d - outer_d)).clamp(0.0, 1.0);
+    let inner = (0.5 - (d - inner_d)).clamp(0.0, 1.0);
+    (outer - inner).clamp(0.0, 1.0)
 }
 
 /// Signed distance to a line segment `a`..`b`.
@@ -167,35 +542,63 @@ impl BoxSpec {
     }
 
     /// Signed distance from `(px, py)` to this rounded parallelogram (0 slant = upright rect).
+    /// Avoids `sqrt()` for all straight-edge and interior pixels (only the 4 rounded corner
+    /// quadrants evaluate `sqrt`).
     #[inline]
-    fn sd(&self, px: f32, py: f32) -> f32 {
+    fn sd_fast(&self, px: f32, py: f32, r: f32, inv_hypot: f32) -> f32 {
         let dx = px - self.cx;
         let dy = py - self.cy;
         let ux = dx + self.slant * dy;
-        let r = self.r.min(self.hw).min(self.hy).max(0.0);
         let qx = ux.abs() - (self.hw - r);
         let qy = dy.abs() - (self.hy - r);
-        let ox = qx.max(0.0);
-        let oy = qy.max(0.0);
-        let d = (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r;
+        let d = if qx > 0.0 && qy > 0.0 {
+            (qx * qx + qy * qy).sqrt() - r
+        } else {
+            qx.max(qy) - r
+        };
         // Compensate horizontal shear on slanted side edges so stroke thickness stays uniform.
         if qx > qy && self.slant != 0.0 {
-            d / (1.0 + self.slant * self.slant).sqrt()
+            d * inv_hypot
         } else {
             d
         }
     }
+
+    #[inline]
+    fn precompute(&self) -> (f32, f32, f32) {
+        let r = self.r.min(self.hw).min(self.hy).max(0.0);
+        let hypot = (1.0 + self.slant * self.slant).sqrt();
+        (r, hypot, 1.0 / hypot)
+    }
+
+    /// Horizontal range `[skip_x0, skip_x1)` on scanline `y` guaranteed to satisfy
+    /// `sd(x + 0.5, y + 0.5) < -margin`, allowing ring/stroke passes to skip empty interiors.
+    #[inline]
+    fn inner_skip(&self, y: u32, margin: f32, r: f32, hypot: f32, x0: u32, x1: u32) -> (u32, u32) {
+        let dy = (y as f32 + 0.5) - self.cy;
+        if dy.abs() >= self.hy - r - margin {
+            return (x1, x1);
+        }
+        let inner_hx = self.hw - r - margin * hypot;
+        if inner_hx <= 1.0 {
+            return (x1, x1);
+        }
+        let mid_x = self.cx - self.slant * dy;
+        let sx0 = ((mid_x - inner_hx).ceil() as i32).clamp(x0 as i32, x1 as i32) as u32;
+        let sx1 = ((mid_x + inner_hx - 1.0).floor() as i32).clamp(sx0 as i32, x1 as i32) as u32;
+        (sx0, sx1)
+    }
 }
 
-struct Canvas {
-    picture: RgbaImage,
+struct Canvas<'a, T: PixelTarget> {
+    target: &'a mut T,
     scale: f32,
 }
 
-impl Canvas {
+impl<T: PixelTarget> Canvas<'_, T> {
     #[inline]
     fn pt(&self, point: (f32, f32)) -> (f32, f32) {
-        spot(self.picture.dimensions(), self.scale, point)
+        spot(self.target.dimensions(), self.scale, point)
     }
 
     /// Converts a measured `Area` and `Shape` into a pixel-space `BoxSpec`.
@@ -224,13 +627,28 @@ impl Canvas {
     }
 
     fn fill_box(&mut self, spec: BoxSpec, colour: Rgba<u8>) {
-        let (w, h) = self.picture.dimensions();
+        let (w, h) = self.target.dimensions();
         let (x0, y0, x1, y1) = spec.bounds(1.5, w, h);
+        self.target.mark_dirty(DirtyRect { x0, y0, x1, y1 });
+        let (r, hypot, inv_hypot) = spec.precompute();
+        let premul = to_premul_bgra(colour);
         for y in y0..y1 {
-            for x in x0..x1 {
-                let cov = (0.5 - spec.sd(x as f32 + 0.5, y as f32 + 0.5)).clamp(0.0, 1.0);
+            let py = y as f32 + 0.5;
+            let (sx0, sx1) = spec.inner_skip(y, 1.5, r, hypot, x0, x1);
+            let row = self.target.row_mut(y);
+            for x in x0..sx0 {
+                let cov = (0.5 - spec.sd_fast(x as f32 + 0.5, py, r, inv_hypot)).clamp(0.0, 1.0);
                 if cov > 0.0 {
-                    blend_pixel(self.picture.get_pixel_mut(x, y), with_alpha(colour, cov));
+                    T::blend_px(&mut row[x as usize], with_alpha(colour, cov));
+                }
+            }
+            for px in &mut row[sx0 as usize..sx1 as usize] {
+                T::blend_premul_px(px, premul, colour);
+            }
+            for x in sx1..x1 {
+                let cov = (0.5 - spec.sd_fast(x as f32 + 0.5, py, r, inv_hypot)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    T::blend_px(&mut row[x as usize], with_alpha(colour, cov));
                 }
             }
         }
@@ -238,113 +656,370 @@ impl Canvas {
 
     /// Draws an anti-aliased stroke spanning `[inner_d, outer_d]` relative to the box contour.
     fn stroke_box(&mut self, spec: BoxSpec, inner_d: f32, outer_d: f32, colour: Rgba<u8>) {
-        let (w, h) = self.picture.dimensions();
+        let (w, h) = self.target.dimensions();
         let (x0, y0, x1, y1) = spec.bounds(outer_d.max(0.0) + 2.0, w, h);
+        self.target.mark_dirty(DirtyRect { x0, y0, x1, y1 });
+        let (r, hypot, inv_hypot) = spec.precompute();
+        let skip_margin = (-inner_d).max(0.0) + 1.5;
+        let d_min = inner_d - 0.5;
+        let d_max = outer_d + 0.5;
         for y in y0..y1 {
-            for x in x0..x1 {
-                let d = spec.sd(x as f32 + 0.5, y as f32 + 0.5);
-                let outer = (0.5 - (d - outer_d)).clamp(0.0, 1.0);
-                let inner = (0.5 - (d - inner_d)).clamp(0.0, 1.0);
-                let cov = (outer - inner).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    blend_pixel(self.picture.get_pixel_mut(x, y), with_alpha(colour, cov));
+            let py = y as f32 + 0.5;
+            let (sx0, sx1) = spec.inner_skip(y, skip_margin, r, hypot, x0, x1);
+            let row = self.target.row_mut(y);
+            for x in x0..sx0 {
+                let d = spec.sd_fast(x as f32 + 0.5, py, r, inv_hypot);
+                if d > d_min && d < d_max {
+                    let cov = stroke_cov(d, inner_d, outer_d);
+                    if cov > 0.0 {
+                        T::blend_px(&mut row[x as usize], with_alpha(colour, cov));
+                    }
                 }
             }
-        }
-    }
-
-    /// Draws a soft outer glow around the box contour while leaving the interior clear.
-    fn glow_ring(
-        &mut self,
-        spec: BoxSpec,
-        radius: f32,
-        colour: Rgba<u8>,
-        strength: f32,
-        inside_clip: f32,
-    ) {
-        let (w, h) = self.picture.dimensions();
-        let (x0, y0, x1, y1) = spec.bounds(radius + 2.0, w, h);
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let d = spec.sd(x as f32 + 0.5, y as f32 + 0.5);
-                if d < inside_clip {
-                    continue;
-                }
-                let ad = d.abs();
-                if ad < radius {
-                    let t = (1.0 - ad / radius).powf(2.1) * strength;
-                    if t > 0.002 {
-                        blend_pixel(self.picture.get_pixel_mut(x, y), with_alpha(colour, t));
+            for x in sx1..x1 {
+                let d = spec.sd_fast(x as f32 + 0.5, py, r, inv_hypot);
+                if d > d_min && d < d_max {
+                    let cov = stroke_cov(d, inner_d, outer_d);
+                    if cov > 0.0 {
+                        T::blend_px(&mut row[x as usize], with_alpha(colour, cov));
                     }
                 }
             }
         }
     }
 
-    /// Tactical HUD frame: soft outer glow, dark contrast backing, vivid role stroke, and
-    /// bright white inner core highlight. Interior stays completely transparent.
-    fn frame_box(&mut self, spec: BoxSpec, colour: Rgba<u8>, thick: f32) {
+    /// Tactical HUD frame in a single fused SDF pass backed by a precomputed 1D distance
+    /// LUT (soft outer glow, dark contrast backing, vivid role stroke, and white core).
+    /// When `interior_fill` is `Some(fill)`, fills the box interior (`d <= inner_clip`) in
+    /// the same pass with zero extra SDF evaluations.
+    fn frame_box_with_fill(
+        &mut self,
+        spec: BoxSpec,
+        colour: Rgba<u8>,
+        thick: f32,
+        interior_fill: Option<Rgba<u8>>,
+    ) {
+        const LUT_N: usize = 256;
         let t = (thick * self.scale).max(2.0);
         let glow = (GLOW_RADIUS * self.scale).max(4.0);
         let rim = (1.5 * self.scale).max(1.0);
-        self.glow_ring(spec, glow, colour, 0.50, -t - rim);
-        self.stroke_box(spec, -t - rim, rim, BACKING);
-        self.stroke_box(spec, -t, 0.5 * self.scale, colour);
-        self.stroke_box(spec, -t * 0.45, -t * 0.15, WHITE_CORE);
+        let inner_clip = -t - rim;
+        let outer_colour = 0.5 * self.scale;
+        let core_in = -t * 0.45;
+        let core_out = -t * 0.15;
+
+        let d_min = inner_clip - 0.75;
+        let d_max = glow + 0.25;
+        let span = d_max - d_min;
+        let inv_span = (LUT_N - 1) as f32 / span;
+        let mut lut_straight = [Rgba([0u8, 0, 0, 0]); LUT_N];
+        let mut lut_bgra = [[0u8; 4]; LUT_N];
+        for i in 0..LUT_N {
+            let d = d_min + (i as f32) * (span / (LUT_N - 1) as f32);
+            let mut acc = [0u8; 4];
+            if let Some(fill) = interior_fill {
+                let fcov = (0.5 - d).clamp(0.0, 1.0);
+                if fcov > 0.0 {
+                    blend_straight(&mut acc, with_alpha(fill, fcov));
+                }
+            }
+            if d >= inner_clip {
+                let ad = d.abs();
+                if ad < glow {
+                    let g = glow_falloff(ad / glow) * 0.50;
+                    if g > 0.002 {
+                        blend_straight(&mut acc, with_alpha(colour, g));
+                    }
+                }
+            }
+            let back_cov = stroke_cov(d, inner_clip, rim);
+            if back_cov > 0.0 {
+                blend_straight(&mut acc, with_alpha(BACKING, back_cov));
+            }
+            let col_cov = stroke_cov(d, -t, outer_colour);
+            if col_cov > 0.0 {
+                blend_straight(&mut acc, with_alpha(colour, col_cov));
+            }
+            let core_cov = stroke_cov(d, core_in, core_out);
+            if core_cov > 0.0 {
+                blend_straight(&mut acc, with_alpha(WHITE_CORE, core_cov));
+            }
+            lut_straight[i] = Rgba(acc);
+            lut_bgra[i] = to_premul_bgra(Rgba(acc));
+        }
+
+        let (w, h) = self.target.dimensions();
+        let (x0, y0, x1, y1) = spec.bounds(glow + 2.0, w, h);
+        self.target.mark_dirty(DirtyRect { x0, y0, x1, y1 });
+        let (r, hypot, inv_hypot) = spec.precompute();
+        let skip_margin = (-d_min) + 0.5;
+        let fill_bgra = interior_fill.map(to_premul_bgra);
+
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            let (sx0, sx1) = spec.inner_skip(y, skip_margin, r, hypot, x0, x1);
+            let row = self.target.row_mut(y);
+            for x in x0..sx0 {
+                let d = spec.sd_fast(x as f32 + 0.5, py, r, inv_hypot);
+                if d <= d_min {
+                    if let (Some(fill), Some(bgra)) = (interior_fill, fill_bgra) {
+                        T::blend_premul_px(&mut row[x as usize], bgra, fill);
+                    }
+                } else if d < d_max {
+                    let idx = ((d - d_min) * inv_span + 0.5) as usize;
+                    T::blend_premul_px(&mut row[x as usize], lut_bgra[idx], lut_straight[idx]);
+                }
+            }
+            if let (Some(fill), Some(bgra)) = (interior_fill, fill_bgra) {
+                for px in &mut row[sx0 as usize..sx1 as usize] {
+                    T::blend_premul_px(px, bgra, fill);
+                }
+            }
+            for x in sx1..x1 {
+                let d = spec.sd_fast(x as f32 + 0.5, py, r, inv_hypot);
+                if d <= d_min {
+                    if let (Some(fill), Some(bgra)) = (interior_fill, fill_bgra) {
+                        T::blend_premul_px(&mut row[x as usize], bgra, fill);
+                    }
+                } else if d < d_max {
+                    let idx = ((d - d_min) * inv_span + 0.5) as usize;
+                    T::blend_premul_px(&mut row[x as usize], lut_bgra[idx], lut_straight[idx]);
+                }
+            }
+        }
     }
 
-    /// Student portrait clipped cleanly inside a slanted rounded box.
+    fn frame_box(&mut self, spec: BoxSpec, colour: Rgba<u8>, thick: f32) {
+        self.frame_box_with_fill(spec, colour, thick, None);
+    }
+
+    /// Fused single-pass dark-glass plate with outer glow and crisp border stroke,
+    /// using a 1D distance LUT for the border/glow and direct span fill for the interior.
+    fn plate_box(&mut self, spec: BoxSpec, glow_radius: f32, fill: Rgba<u8>, stroke: Rgba<u8>) {
+        const LUT_N: usize = 256;
+        let inner_clip = -2.0 * self.scale;
+        let stroke_in = -2.2 * self.scale;
+        let stroke_out = 0.3 * self.scale;
+        let d_min = stroke_in.min(inner_clip) - 0.75;
+        let d_max = glow_radius + 0.25;
+        let span = d_max - d_min;
+        let inv_span = (LUT_N - 1) as f32 / span;
+        let mut lut_straight = [Rgba([0u8, 0, 0, 0]); LUT_N];
+        let mut lut_bgra = [[0u8; 4]; LUT_N];
+        for i in 0..LUT_N {
+            let d = d_min + (i as f32) * (span / (LUT_N - 1) as f32);
+            let mut acc = [0u8; 4];
+            if d >= inner_clip {
+                let ad = d.abs();
+                if ad < glow_radius {
+                    let g = glow_falloff(ad / glow_radius) * 0.38;
+                    if g > 0.002 {
+                        blend_straight(&mut acc, with_alpha(stroke, g));
+                    }
+                }
+            }
+            let fill_cov = (0.5 - d).clamp(0.0, 1.0);
+            if fill_cov > 0.0 {
+                blend_straight(&mut acc, with_alpha(fill, fill_cov));
+            }
+            let scov = stroke_cov(d, stroke_in, stroke_out);
+            if scov > 0.0 {
+                blend_straight(&mut acc, with_alpha(stroke, scov));
+            }
+            lut_straight[i] = Rgba(acc);
+            lut_bgra[i] = to_premul_bgra(Rgba(acc));
+        }
+
+        let (w, h) = self.target.dimensions();
+        let (x0, y0, x1, y1) = spec.bounds(glow_radius + 2.0, w, h);
+        self.target.mark_dirty(DirtyRect { x0, y0, x1, y1 });
+        let (r, hypot, inv_hypot) = spec.precompute();
+        let skip_margin = (-d_min) + 0.5;
+        let fill_bgra = to_premul_bgra(fill);
+
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            let (sx0, sx1) = spec.inner_skip(y, skip_margin, r, hypot, x0, x1);
+            let row = self.target.row_mut(y);
+            for x in x0..sx0 {
+                let d = spec.sd_fast(x as f32 + 0.5, py, r, inv_hypot);
+                if d <= d_min {
+                    T::blend_premul_px(&mut row[x as usize], fill_bgra, fill);
+                } else if d < d_max {
+                    let idx = ((d - d_min) * inv_span + 0.5) as usize;
+                    T::blend_premul_px(&mut row[x as usize], lut_bgra[idx], lut_straight[idx]);
+                }
+            }
+            for px in &mut row[sx0 as usize..sx1 as usize] {
+                T::blend_premul_px(px, fill_bgra, fill);
+            }
+            for x in sx1..x1 {
+                let d = spec.sd_fast(x as f32 + 0.5, py, r, inv_hypot);
+                if d <= d_min {
+                    T::blend_premul_px(&mut row[x as usize], fill_bgra, fill);
+                } else if d < d_max {
+                    let idx = ((d - d_min) * inv_span + 0.5) as usize;
+                    T::blend_premul_px(&mut row[x as usize], lut_bgra[idx], lut_straight[idx]);
+                }
+            }
+        }
+    }
+
+    /// Student portrait clipped cleanly inside a slanted rounded box using pre-composited
+    /// cached portrait textures.
     fn clipped_icon(&mut self, student: i64, spec: BoxSpec) {
-        self.fill_box(spec, ICON_GROUND);
-        let Some(bytes) = crate::icon(student) else {
-            return;
-        };
-        let Ok(icon) = image::load_from_memory(bytes) else {
-            return;
-        };
         let side = ((spec.hw + spec.slant.abs() * spec.hy) * 2.0)
             .max(spec.hy * 2.0)
             .ceil()
             .max(1.0) as u32;
-        let resized = imageops::resize(&icon.to_rgba8(), side, side, FilterType::Lanczos3);
+        let Some(icon) = cached_icon(student, side) else {
+            self.fill_box(spec, ICON_GROUND);
+            return;
+        };
         let ox = (spec.cx - side as f32 / 2.0).round() as i32;
         let oy = (spec.cy - side as f32 / 2.0).round() as i32;
-        let (w, h) = self.picture.dimensions();
-        for sy in 0..side {
-            let py = oy + sy as i32;
-            if py < 0 || py >= h as i32 {
-                continue;
-            }
-            for sx in 0..side {
-                let px = ox + sx as i32;
-                if px < 0 || px >= w as i32 {
-                    continue;
-                }
-                let mask = (0.5 - spec.sd(px as f32 + 0.5, py as f32 + 0.5)).clamp(0.0, 1.0);
+        let (w, h) = self.target.dimensions();
+        let (bx0, by0, bx1, by1) = spec.bounds(1.5, w, h);
+        self.target.mark_dirty(DirtyRect {
+            x0: bx0,
+            y0: by0,
+            x1: bx1,
+            y1: by1,
+        });
+        let (r, hypot, inv_hypot) = spec.precompute();
+        let stride = icon.side as usize;
+        let ground_bgra = to_premul_bgra(ICON_GROUND);
+
+        for py in by0..by1 {
+            let sy = py as i32 - oy;
+            let row_off = if sy >= 0 && (sy as u32) < side {
+                Some(sy as usize * stride)
+            } else {
+                None
+            };
+            let py_f = py as f32 + 0.5;
+            let (sx0, sx1) = spec.inner_skip(py, 1.5, r, hypot, bx0, bx1);
+            let row = self.target.row_mut(py);
+            for px in bx0..sx0 {
+                let mask =
+                    (0.5 - spec.sd_fast(px as f32 + 0.5, py_f, r, inv_hypot)).clamp(0.0, 1.0);
                 if mask > 0.0 {
-                    let pixel = *resized.get_pixel(sx, sy);
-                    blend_pixel(
-                        self.picture.get_pixel_mut(px as u32, py as u32),
-                        with_alpha(pixel, mask),
-                    );
+                    let c = match row_off {
+                        Some(ro) => {
+                            let sx = px as i32 - ox;
+                            if sx >= 0 && (sx as u32) < side {
+                                Rgba(icon.rgba[ro + sx as usize])
+                            } else {
+                                ICON_GROUND
+                            }
+                        }
+                        None => ICON_GROUND,
+                    };
+                    T::blend_px(&mut row[px as usize], with_alpha(c, mask));
+                }
+            }
+            if let Some(ro) = row_off {
+                let copy_x0 = (ox.max(sx0 as i32)).min(sx1 as i32) as u32;
+                let copy_x1 = ((ox + side as i32).max(copy_x0 as i32)).min(sx1 as i32) as u32;
+                for px in sx0..copy_x0 {
+                    T::blend_premul_px(&mut row[px as usize], ground_bgra, ICON_GROUND);
+                }
+                let src_start = ro + (copy_x0 as i32 - ox) as usize;
+                for (dst_px, (&bgra, &rgba)) in row[copy_x0 as usize..copy_x1 as usize]
+                    .iter_mut()
+                    .zip(icon.bgra[src_start..].iter().zip(&icon.rgba[src_start..]))
+                {
+                    T::blend_premul_px(dst_px, bgra, Rgba(rgba));
+                }
+                for px in copy_x1..sx1 {
+                    T::blend_premul_px(&mut row[px as usize], ground_bgra, ICON_GROUND);
+                }
+            } else {
+                for px in &mut row[sx0 as usize..sx1 as usize] {
+                    T::blend_premul_px(px, ground_bgra, ICON_GROUND);
+                }
+            }
+            for px in sx1..bx1 {
+                let mask =
+                    (0.5 - spec.sd_fast(px as f32 + 0.5, py_f, r, inv_hypot)).clamp(0.0, 1.0);
+                if mask > 0.0 {
+                    let c = match row_off {
+                        Some(ro) => {
+                            let sx = px as i32 - ox;
+                            if sx >= 0 && (sx as u32) < side {
+                                Rgba(icon.rgba[ro + sx as usize])
+                            } else {
+                                ICON_GROUND
+                            }
+                        }
+                        None => ICON_GROUND,
+                    };
+                    T::blend_px(&mut row[px as usize], with_alpha(c, mask));
                 }
             }
         }
     }
 
     fn segment(&mut self, a: (f32, f32), b: (f32, f32), radius: f32, colour: Rgba<u8>) {
-        let (w, h) = self.picture.dimensions();
+        let (w, h) = self.target.dimensions();
         let pad = radius + 2.0;
         let x0 = (a.0.min(b.0) - pad).floor().max(0.0) as u32;
         let y0 = (a.1.min(b.1) - pad).floor().max(0.0) as u32;
         let x1 = (a.0.max(b.0) + pad).ceil().min(w as f32) as u32;
         let y1 = (a.1.max(b.1) + pad).ceil().min(h as f32) as u32;
+        self.target.mark_dirty(DirtyRect { x0, y0, x1, y1 });
+        // Fast path for axis-aligned horizontal segments (swap shaft & corner arms):
+        // interior columns have constant `|py - a.1|` with zero `sqrt()`.
+        if (a.1 - b.1).abs() < 1e-4 {
+            let (lx, rx) = (a.0.min(b.0), a.0.max(b.0));
+            let mid_x0 = (lx.ceil() as i32).clamp(x0 as i32, x1 as i32) as u32;
+            let mid_x1 = (rx.floor() as i32).clamp(mid_x0 as i32, x1 as i32) as u32;
+            for y in y0..y1 {
+                let py = y as f32 + 0.5;
+                let dy = (py - a.1).abs();
+                let cov_mid = (0.5 - (dy - radius)).clamp(0.0, 1.0);
+                let row = self.target.row_mut(y);
+                for x in x0..mid_x0 {
+                    let d = sd_segment(x as f32 + 0.5, py, a.0, a.1, b.0, b.1) - radius;
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        T::blend_px(&mut row[x as usize], with_alpha(colour, cov));
+                    }
+                }
+                if cov_mid > 0.0 {
+                    let c = with_alpha(colour, cov_mid);
+                    let p = to_premul_bgra(c);
+                    for px in &mut row[mid_x0 as usize..mid_x1 as usize] {
+                        T::blend_premul_px(px, p, c);
+                    }
+                }
+                for x in mid_x1..x1 {
+                    let d = sd_segment(x as f32 + 0.5, py, a.0, a.1, b.0, b.1) - radius;
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        T::blend_px(&mut row[x as usize], with_alpha(colour, cov));
+                    }
+                }
+            }
+            return;
+        }
+        let max_d_sq = (radius + 0.75) * (radius + 0.75);
+        let (bax, bay) = (b.0 - a.0, b.1 - a.1);
+        let inv_denom = 1.0 / (bax * bax + bay * bay).max(1e-6);
         for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            let pay = py - a.1;
+            let row = self.target.row_mut(y);
             for x in x0..x1 {
-                let d = sd_segment(x as f32 + 0.5, y as f32 + 0.5, a.0, a.1, b.0, b.1) - radius;
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    blend_pixel(self.picture.get_pixel_mut(x, y), with_alpha(colour, cov));
+                let pax = (x as f32 + 0.5) - a.0;
+                let h = ((pax * bax + pay * bay) * inv_denom).clamp(0.0, 1.0);
+                let (dx, dy) = (pax - bax * h, pay - bay * h);
+                let d_sq = dx * dx + dy * dy;
+                if d_sq < max_d_sq {
+                    let cov = (0.5 - (d_sq.sqrt() - radius)).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        T::blend_px(&mut row[x as usize], with_alpha(colour, cov));
+                    }
                 }
             }
         }
@@ -359,24 +1034,27 @@ impl Canvas {
         outline: Option<(f32, Rgba<u8>)>,
         fill: Rgba<u8>,
     ) {
-        let (w, h) = self.picture.dimensions();
+        let (w, h) = self.target.dimensions();
         let pad = round + outline.map_or(0.0, |(o, _)| o) + 3.0;
         let x0 = (p0.0.min(p1.0).min(p2.0) - pad).floor().max(0.0) as u32;
         let y0 = (p0.1.min(p1.1).min(p2.1) - pad).floor().max(0.0) as u32;
         let x1 = (p0.0.max(p1.0).max(p2.0) + pad).ceil().min(w as f32) as u32;
         let y1 = (p0.1.max(p1.1).max(p2.1) + pad).ceil().min(h as f32) as u32;
+        self.target.mark_dirty(DirtyRect { x0, y0, x1, y1 });
         for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            let row = self.target.row_mut(y);
             for x in x0..x1 {
-                let d = sd_triangle(x as f32 + 0.5, y as f32 + 0.5, p0, p1, p2) - round;
+                let d = sd_triangle(x as f32 + 0.5, py, p0, p1, p2) - round;
                 if let Some((ow, oc)) = outline {
                     let ocov = (0.5 - (d - ow)).clamp(0.0, 1.0);
                     if ocov > 0.0 {
-                        blend_pixel(self.picture.get_pixel_mut(x, y), with_alpha(oc, ocov));
+                        T::blend_px(&mut row[x as usize], with_alpha(oc, ocov));
                     }
                 }
                 let fcov = (0.5 - d).clamp(0.0, 1.0);
                 if fcov > 0.0 {
-                    blend_pixel(self.picture.get_pixel_mut(x, y), with_alpha(fill, fcov));
+                    T::blend_px(&mut row[x as usize], with_alpha(fill, fcov));
                 }
             }
         }
@@ -413,43 +1091,74 @@ impl Canvas {
     /// tactical `X` at its centre, and a glowing red Tactical HUD frame.
     fn drop_area(&mut self, area: Area, shape: Shape) {
         let spec = self.box_of(area, shape);
-        let inset = 2.0 * self.scale;
-        let veil_box = BoxSpec {
-            hw: (spec.hw - inset).max(1.0),
-            hy: (spec.hy - inset).max(1.0),
-            r: (spec.r - 1.5 * self.scale).max(2.0),
-            ..spec
-        };
-        self.fill_box(veil_box, VEIL);
+        self.frame_box_with_fill(spec, DROP, FRAME, Some(VEIL));
         let cross = (spec.hw.min(spec.hy) * 0.36).min(32.0 * self.scale);
         let glow_r = (6.5 * self.scale).max(2.5);
         let core_r = (2.8 * self.scale).max(1.5);
         let (cx, cy) = (spec.cx, spec.cy);
-        self.segment(
-            (cx - cross, cy - cross),
-            (cx + cross, cy + cross),
-            glow_r,
-            with_alpha(DROP, 0.38),
-        );
-        self.segment(
-            (cx + cross, cy - cross),
-            (cx - cross, cy + cross),
-            glow_r,
-            with_alpha(DROP, 0.38),
-        );
-        self.segment(
-            (cx - cross, cy - cross),
-            (cx + cross, cy + cross),
-            core_r,
-            DROP_CROSS,
-        );
-        self.segment(
-            (cx + cross, cy - cross),
-            (cx - cross, cy + cross),
-            core_r,
-            DROP_CROSS,
-        );
-        self.frame_box(spec, DROP, FRAME);
+        let glow_col = with_alpha(DROP, 0.38);
+        // Single fused pass for both diagonals (glow + core) using squared-distance culling.
+        let (w, h) = self.target.dimensions();
+        let pad = glow_r + 2.0;
+        let x0 = (cx - cross - pad).floor().max(0.0) as u32;
+        let y0 = (cy - cross - pad).floor().max(0.0) as u32;
+        let x1 = (cx + cross + pad).ceil().min(w as f32) as u32;
+        let y1 = (cy + cross + pad).ceil().min(h as f32) as u32;
+        self.target.mark_dirty(DirtyRect { x0, y0, x1, y1 });
+        let max_sq = (glow_r + 0.75) * (glow_r + 0.75);
+        let half_len = cross * 2.0;
+        let inv_denom = 1.0 / (2.0 * half_len * half_len).max(1e-6);
+        let (ax0, ay0) = (cx - cross, cy - cross);
+        let (ax1, ay1) = (cx + cross, cy - cross);
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            let pay0 = py - ay0;
+            let pay1 = py - ay1;
+            let row = self.target.row_mut(y);
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let pax0 = px - ax0;
+                let h0 = ((pax0 * half_len + pay0 * half_len) * inv_denom).clamp(0.0, 1.0);
+                let (dx0, dy0) = (pax0 - half_len * h0, pay0 - half_len * h0);
+                let sq0 = dx0 * dx0 + dy0 * dy0;
+
+                let pax1 = px - ax1;
+                let h1 = ((-pax1 * half_len + pay1 * half_len) * inv_denom).clamp(0.0, 1.0);
+                let (dx1, dy1) = (pax1 + half_len * h1, pay1 - half_len * h1);
+                let sq1 = dx1 * dx1 + dy1 * dy1;
+
+                if sq0 >= max_sq && sq1 >= max_sq {
+                    continue;
+                }
+                let dst = &mut row[x as usize];
+                let d0 = if sq0 < max_sq { sq0.sqrt() } else { f32::MAX };
+                let d1 = if sq1 < max_sq { sq1.sqrt() } else { f32::MAX };
+                if d0 < glow_r + 0.5 {
+                    let cov = (0.5 - (d0 - glow_r)).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        T::blend_px(dst, with_alpha(glow_col, cov));
+                    }
+                }
+                if d1 < glow_r + 0.5 {
+                    let cov = (0.5 - (d1 - glow_r)).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        T::blend_px(dst, with_alpha(glow_col, cov));
+                    }
+                }
+                if d0 < core_r + 0.5 {
+                    let cov = (0.5 - (d0 - core_r)).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        T::blend_px(dst, with_alpha(DROP_CROSS, cov));
+                    }
+                }
+                if d1 < core_r + 0.5 {
+                    let cov = (0.5 - (d1 - core_r)).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        T::blend_px(dst, with_alpha(DROP_CROSS, cov));
+                    }
+                }
+            }
+        }
     }
 
     /// Off-screen student scroll guide: slanted dark HUD card, clipped portrait, and
@@ -468,8 +1177,7 @@ impl Canvas {
             r: 12.0 * self.scale,
             slant: SLANT * 0.65,
         };
-        self.fill_box(panel, GLASS);
-        self.frame_box(panel, PICK, 4.5);
+        self.frame_box_with_fill(panel, PICK, 4.5, Some(GLASS));
 
         let (_, icon_cy) = self.pt((middle.0, icon_y));
         let portrait = BoxSpec {
@@ -527,22 +1235,29 @@ impl Canvas {
     /// rimmed in pink with white letters.
     fn rows(&mut self, rows: u8, middle: (f32, f32)) {
         let digits = rows.to_string();
-        let mut letters = Vec::new();
-        for bytes in digits
+        let mut letters: Vec<Arc<GrayImage>> = Vec::with_capacity(digits.len() + 1);
+        for index in digits
             .bytes()
-            .map(|digit| DIGITS[usize::from(digit - b'0')])
-            .chain([ROWS_UNIT])
+            .map(|digit| usize::from(digit - b'0'))
+            .chain([10])
         {
-            let Ok(picture) = image::load_from_memory(bytes) else {
+            let base = if index < 10 {
+                DECODED_ASSETS.digits[index].as_ref()
+            } else {
+                DECODED_ASSETS.rows_unit.as_ref()
+            };
+            let Some(picture) = base else {
                 return;
             };
-            let picture = picture.to_luma8();
             let drawn = ROWS_TALL * self.scale / picture.height() as f32;
             let wide = (picture.width() as f32 * drawn).round().max(1.0) as u32;
             let high = (picture.height() as f32 * drawn).round().max(1.0) as u32;
-            letters.push(imageops::resize(&picture, wide, high, FilterType::Triangle));
+            let Some(resized) = cached_digit(index, wide, high) else {
+                return;
+            };
+            letters.push(resized);
         }
-        let total_w: u32 = letters.iter().map(GrayImage::width).sum();
+        let total_w: u32 = letters.iter().map(|g| g.width()).sum();
         let (cx, cy) = self.pt((middle.0, middle.1 + 38.0));
         let hw = (total_w as f32 / 2.0 + 13.0 * self.scale).max(38.0 * self.scale);
         let hy = (ROWS_TALL / 2.0 + 3.0) * self.scale;
@@ -565,29 +1280,26 @@ impl Canvas {
     }
 
     /// Words as a scaled grayscale alpha mask paired with their Tactical HUD role accent.
-    fn written(&self, words: Words, tall: f32) -> Option<(GrayImage, Rgba<u8>)> {
-        let (letters, accent) = match words {
-            Words::Reading => (WORDS[0], NEUTRAL),
-            Words::Kept => (WORDS[1], DONE),
-            Words::Known => (WORDS[2], BEFORE),
-            Words::Read => (WORDS[3], DONE),
-            Words::Unread => (WORDS[4], PICK),
-            Words::Reopen => (WORDS[5], NEUTRAL),
-            Words::Swap => (WORDS[6], PICK),
-            Words::Change => (WORDS[7], PICK),
-            Words::Fits => (WORDS[8], DONE),
+    fn written(&self, words: Words, tall: f32) -> Option<(Arc<GrayImage>, Rgba<u8>)> {
+        let (index, accent) = match words {
+            Words::Reading => (0, NEUTRAL),
+            Words::Kept => (1, DONE),
+            Words::Known => (2, BEFORE),
+            Words::Read => (3, DONE),
+            Words::Unread => (4, PICK),
+            Words::Reopen => (5, NEUTRAL),
+            Words::Swap => (6, PICK),
+            Words::Change => (7, PICK),
+            Words::Fits => (8, DONE),
         };
-        let letters = image::load_from_memory(letters).ok()?.to_luma8();
+        let base = DECODED_ASSETS.words[index].as_ref()?;
         let text_h = tall * 0.78 * self.scale;
-        let drawn = text_h / letters.height() as f32;
+        let drawn = text_h / base.height() as f32;
         let (wide, high) = (
-            (letters.width() as f32 * drawn).round().max(1.0) as u32,
-            (letters.height() as f32 * drawn).round().max(1.0) as u32,
+            (base.width() as f32 * drawn).round().max(1.0) as u32,
+            (base.height() as f32 * drawn).round().max(1.0) as u32,
         );
-        Some((
-            imageops::resize(&letters, wide, high, FilterType::Triangle),
-            accent,
-        ))
+        Some((cached_word(index, wide, high)?, accent))
     }
 
     /// Dark-glass slanted Tactical HUD plate with a glowing role-coloured border, a left
@@ -618,15 +1330,12 @@ impl Canvas {
             r: (8.0 * self.scale).max(4.0),
             slant: SLANT,
         };
-        self.glow_ring(
+        self.plate_box(
             plate,
             (PLATE_GLOW_RADIUS * self.scale).max(3.0),
+            GLASS,
             accent,
-            0.38,
-            -2.0 * self.scale,
         );
-        self.fill_box(plate, GLASS);
-        self.stroke_box(plate, -2.2 * self.scale, 0.3 * self.scale, accent);
 
         let bar = BoxSpec {
             cx: cx - hw + PLATE_BAR_INSET * self.scale,
@@ -724,34 +1433,40 @@ impl Canvas {
 
     /// Blends white anti-aliased text glyphs onto the canvas at pixel (`left`, `top`).
     fn ink(&mut self, letters: &GrayImage, left: u32, top: u32) {
-        let (w, h) = self.picture.dimensions();
-        for (x, y, cover) in letters.enumerate_pixels() {
-            let alpha = cover.0[0];
-            if alpha == 0 {
-                continue;
-            }
-            let (px, py) = (left + x, top + y);
-            if px < w && py < h {
-                blend_pixel(
-                    self.picture.get_pixel_mut(px, py),
-                    Rgba([255, 255, 255, alpha]),
-                );
+        let (w, h) = self.target.dimensions();
+        let (lw, lh) = letters.dimensions();
+        let x1 = (left + lw).min(w);
+        let y1 = (top + lh).min(h);
+        if left >= x1 || top >= y1 {
+            return;
+        }
+        self.target.mark_dirty(DirtyRect {
+            x0: left,
+            y0: top,
+            x1,
+            y1,
+        });
+        let raw = letters.as_raw();
+        let stride = lw as usize;
+        for y in 0..(y1 - top) {
+            let srow = &raw[y as usize * stride..];
+            let drow = self.target.row_mut(top + y);
+            for x in 0..(x1 - left) {
+                let alpha = srow[x as usize];
+                if alpha != 0 {
+                    T::blend_px(&mut drow[(left + x) as usize], Rgba([255, 255, 255, alpha]));
+                }
             }
         }
     }
 }
 
-/// The marks as a picture of a screen `width` by `height`: clear wherever nothing is
-/// marked, and all clear for a screen too small to read.
-pub fn draw(marks: &[Mark], width: u32, height: u32) -> RgbaImage {
-    let mut canvas = Canvas {
-        picture: RgbaImage::new(width, height),
-        scale: 0.0,
-    };
+fn draw_into<T: PixelTarget>(marks: &[Mark], target: &mut T) {
+    let (width, height) = target.dimensions();
     let Some(scale) = scale(width, height) else {
-        return canvas.picture;
+        return;
     };
-    canvas.scale = scale;
+    let mut canvas = Canvas { target, scale };
     for mark in marks {
         match *mark {
             Mark::Guess {
@@ -783,8 +1498,21 @@ pub fn draw(marks: &[Mark], width: u32, height: u32) -> RgbaImage {
             } => canvas.say(words, middle, tall, true),
             Mark::Swap(left, right) => canvas.swap(left, right),
         }
+        canvas.target.finish_mark();
     }
-    canvas.picture
+}
+
+/// The marks as a picture of a screen `width` by `height`: clear wherever nothing is
+/// marked, and all clear for a screen too small to read.
+pub fn draw(marks: &[Mark], width: u32, height: u32) -> RgbaImage {
+    let mut picture = RgbaImage::new(width, height);
+    let mut target = RgbaTarget {
+        width,
+        height,
+        raw: picture.as_mut(),
+    };
+    draw_into(marks, &mut target);
+    picture
 }
 
 #[cfg(windows)]
@@ -794,30 +1522,128 @@ pub use window::Overlay;
 mod window {
     use std::ptr::{null, null_mut};
 
-    use image::RgbaImage;
     use windows_sys::{
         Win32::{
-            Foundation::{HWND, POINT, SIZE},
+            Foundation::{HWND, POINT, RECT, SIZE},
             Graphics::Gdi::{
                 AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
                 CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-                GetDC, RGBQUAD, ReleaseDC, SelectObject,
+                GetDC, HBITMAP, HDC, HGDIOBJ, RGBQUAD, ReleaseDC, SelectObject,
             },
             UI::{
                 HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
                 WindowsAndMessaging::{
                     CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
-                    SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow, ULW_ALPHA, UpdateLayeredWindow,
-                    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-                    WS_EX_TRANSPARENT, WS_POPUP,
+                    SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow, ULW_ALPHA, UPDATELAYEREDWINDOWINFO,
+                    UpdateLayeredWindowIndirect, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
                 },
             },
         },
         w,
     };
 
-    use super::draw;
+    use super::{DirtyRect, PremulBgraTarget, clear_rects_bgra, draw_into};
     use crate::guide::Mark;
+
+    /// Persistent 32-bit premultiplied BGRA DIBSection reused across overlay updates,
+    /// eliminating per-frame 12.6 MB allocations and full-screen pixel copies.
+    struct DibSurface {
+        screen: HDC,
+        memory: HDC,
+        bitmap: HBITMAP,
+        prev_obj: HGDIOBJ,
+        bits: *mut u8,
+        width: u32,
+        height: u32,
+        prev_dirty: Vec<DirtyRect>,
+    }
+
+    impl DibSurface {
+        fn new(width: u32, height: u32) -> Option<Self> {
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    // Rows from the top.
+                    biHeight: -(height as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [RGBQUAD {
+                    rgbBlue: 0,
+                    rgbGreen: 0,
+                    rgbRed: 0,
+                    rgbReserved: 0,
+                }],
+            };
+            // SAFETY: all GDI handles are checked and released on failure or in `Drop`.
+            unsafe {
+                let screen = GetDC(null_mut());
+                if screen.is_null() {
+                    return None;
+                }
+                let memory = CreateCompatibleDC(screen);
+                if memory.is_null() {
+                    ReleaseDC(null_mut(), screen);
+                    return None;
+                }
+                let mut bits = null_mut();
+                let bitmap = CreateDIBSection(
+                    memory,
+                    &raw const info,
+                    DIB_RGB_COLORS,
+                    &raw mut bits,
+                    null_mut(),
+                    0,
+                );
+                if bitmap.is_null() || bits.is_null() {
+                    if !bitmap.is_null() {
+                        DeleteObject(bitmap);
+                    }
+                    DeleteDC(memory);
+                    ReleaseDC(null_mut(), screen);
+                    return None;
+                }
+                let prev_obj = SelectObject(memory, bitmap);
+                Some(Self {
+                    screen,
+                    memory,
+                    bitmap,
+                    prev_obj,
+                    bits: bits.cast::<u8>(),
+                    width,
+                    height,
+                    prev_dirty: Vec::new(),
+                })
+            }
+        }
+
+        fn pixels_mut(&mut self) -> &mut [u8] {
+            let len = self.width as usize * self.height as usize * 4;
+            // SAFETY: `self.bits` points to `width * height * 4` bytes owned by `self.bitmap`
+            // for the entire lifetime of `self`.
+            unsafe { std::slice::from_raw_parts_mut(self.bits, len) }
+        }
+    }
+
+    impl Drop for DibSurface {
+        fn drop(&mut self) {
+            // SAFETY: handles were created in `DibSurface::new` and are released once here.
+            unsafe {
+                SelectObject(self.memory, self.prev_obj);
+                DeleteObject(self.bitmap);
+                DeleteDC(self.memory);
+                ReleaseDC(null_mut(), self.screen);
+            }
+        }
+    }
 
     /// A window over the game's screen that shows the marks and takes no click: every click
     /// goes to the window under it. It belongs to the thread that made it, which must call
@@ -825,6 +1651,7 @@ mod window {
     pub struct Overlay {
         window: HWND,
         shown: Option<Shown>,
+        surface: Option<DibSurface>,
     }
 
     /// What is shown: the marks, and where and how large the game's screen is.
@@ -864,6 +1691,7 @@ mod window {
             (!window.is_null()).then_some(Self {
                 window,
                 shown: None,
+                surface: None,
             })
         }
 
@@ -881,7 +1709,15 @@ mod window {
             if self.shown.as_ref() == Some(&next) {
                 return;
             }
-            if self.put(&draw(marks, size.0, size.1), origin) {
+            let same_geometry = self
+                .shown
+                .as_ref()
+                .is_some_and(|prev| prev.origin == origin && prev.size == size);
+            let same_marks = self
+                .shown
+                .as_ref()
+                .is_some_and(|prev| prev.size == size && prev.marks == next.marks);
+            if self.update_surface(marks, origin, size, same_geometry, same_marks) {
                 // SAFETY: the window is this overlay's.
                 unsafe { ShowWindow(self.window, SW_SHOWNOACTIVATE) };
                 self.shown = Some(next);
@@ -906,99 +1742,99 @@ mod window {
             }
         }
 
-        /// Makes the window the picture, at `origin`.
-        fn put(&self, picture: &RgbaImage, origin: (i32, i32)) -> bool {
-            let (width, height) = picture.dimensions();
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: width as i32,
-                    // Rows from the top.
-                    biHeight: -(height as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    biSizeImage: 0,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                },
-                bmiColors: [RGBQUAD {
-                    rgbBlue: 0,
-                    rgbGreen: 0,
-                    rgbRed: 0,
-                    rgbReserved: 0,
-                }],
+        /// Rasterizes `marks` directly into the persistent DIBSection (clearing only the
+        /// previous dirty rectangle) and commits via `UpdateLayeredWindowIndirect`.
+        fn update_surface(
+            &mut self,
+            marks: &[Mark],
+            origin: (i32, i32),
+            size: (u32, u32),
+            same_geometry: bool,
+            same_marks: bool,
+        ) -> bool {
+            let need_new = self
+                .surface
+                .as_ref()
+                .is_none_or(|s| s.width != size.0 || s.height != size.1);
+            if need_new {
+                self.surface = DibSurface::new(size.0, size.1);
+            }
+            let Some(surface) = self.surface.as_mut() else {
+                return false;
             };
-            let (position, size, source) = (
-                POINT {
-                    x: origin.0,
-                    y: origin.1,
-                },
-                SIZE {
-                    cx: width as i32,
-                    cy: height as i32,
-                },
-                POINT { x: 0, y: 0 },
-            );
+
+            let dirty_union = if same_marks && !need_new {
+                surface
+                    .prev_dirty
+                    .iter()
+                    .copied()
+                    .fold(None, |acc, r| DirtyRect::union(acc, Some(r)))
+            } else {
+                let prev = std::mem::take(&mut surface.prev_dirty);
+                let prev_union = prev
+                    .iter()
+                    .copied()
+                    .fold(None, |acc, r| DirtyRect::union(acc, Some(r)));
+                let (w, h) = (surface.width, surface.height);
+                clear_rects_bgra(surface.pixels_mut(), w, h, &prev);
+                let mut target = PremulBgraTarget {
+                    width: w,
+                    height: h,
+                    raw: surface.pixels_mut(),
+                    current_mark: None,
+                    dirty: Vec::with_capacity(marks.len()),
+                };
+                draw_into(marks, &mut target);
+                let new_union = target.dirty_union();
+                surface.prev_dirty = target.dirty;
+                DirtyRect::union(prev_union, new_union)
+            };
+
+            let position = POINT {
+                x: origin.0,
+                y: origin.1,
+            };
+            let win_size = SIZE {
+                cx: size.0 as i32,
+                cy: size.1 as i32,
+            };
+            let source = POINT { x: 0, y: 0 };
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
                 SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            // SAFETY: every handle is checked or released here; `bits` is the bitmap's
-            // memory, `width * height` pixels of four bytes, while the bitmap lives.
-            unsafe {
-                let screen = GetDC(null_mut());
-                let memory = CreateCompatibleDC(screen);
-                let mut bits = null_mut();
-                let bitmap = CreateDIBSection(
-                    memory,
-                    &raw const info,
-                    DIB_RGB_COLORS,
-                    &raw mut bits,
-                    null_mut(),
-                    0,
-                );
-                let mut put = false;
-                if !bitmap.is_null() && !bits.is_null() {
-                    let pixels = std::slice::from_raw_parts_mut(
-                        bits.cast::<u8>(),
-                        width as usize * height as usize * 4,
-                    );
-                    // Windows takes blue first, and each colour times its alpha.
-                    let quads = pixels.as_chunks_mut::<4>().0.iter_mut();
-                    for (to, from) in quads.zip(picture.pixels()) {
-                        let [r, g, b, alpha] = from.0.map(u32::from);
-                        let lit = |colour: u32| (colour * alpha / 255) as u8;
-                        *to = [lit(b), lit(g), lit(r), alpha as u8];
-                    }
-                    let before = SelectObject(memory, bitmap);
-                    put = UpdateLayeredWindow(
-                        self.window,
-                        screen,
-                        &raw const position,
-                        &raw const size,
-                        memory,
-                        &raw const source,
-                        0,
-                        &raw const blend,
-                        ULW_ALPHA,
-                    ) != 0;
-                    SelectObject(memory, before);
-                    DeleteObject(bitmap);
-                }
-                DeleteDC(memory);
-                ReleaseDC(null_mut(), screen);
-                put
-            }
+            let dirty_rc = dirty_union.map(|r| RECT {
+                left: r.x0 as i32,
+                top: r.y0 as i32,
+                right: r.x1 as i32,
+                bottom: r.y1 as i32,
+            });
+            let partial = same_geometry && !need_new && dirty_rc.is_some();
+            let info = UPDATELAYEREDWINDOWINFO {
+                cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                hdcDst: surface.screen,
+                pptDst: if partial { null() } else { &raw const position },
+                psize: if partial { null() } else { &raw const win_size },
+                hdcSrc: surface.memory,
+                pptSrc: &raw const source,
+                crKey: 0,
+                pblend: &raw const blend,
+                dwFlags: ULW_ALPHA,
+                prcDirty: match &dirty_rc {
+                    Some(rc) if partial => rc as *const RECT,
+                    _ => null(),
+                },
+            };
+            // SAFETY: all pointers in `info` point to live stack locals or owned GDI handles.
+            unsafe { UpdateLayeredWindowIndirect(self.window, &raw const info) != 0 }
         }
     }
 
     impl Drop for Overlay {
         fn drop(&mut self) {
+            self.surface = None;
             // SAFETY: the window is this overlay's, and is not used again.
             unsafe { DestroyWindow(self.window) };
         }
@@ -1300,6 +2136,36 @@ mod tests {
             pink_rows(580) + pink_rows(1420),
             0,
             "nothing past the middles"
+        );
+    }
+
+    #[test]
+    fn surface_clears_previous_dirty_regions_without_ghosting() {
+        let mut surface = super::Surface::new(2370, 1333);
+        let mark_a = Mark::Pick((400.0, 300.0, 600.0, 500.0), Shape::Rounded);
+        let mark_b = Mark::Pick((1400.0, 700.0, 1600.0, 900.0), Shape::Rounded);
+
+        let dirty_a = surface.render(&[mark_a]).expect("first render dirty");
+        assert!(dirty_a.x0 <= 400 && dirty_a.x1 >= 600);
+        let px = |s: &super::Surface, x: u32, y: u32| -> [u8; 4] {
+            let off = ((y as usize) * (s.width as usize) + (x as usize)) * 4;
+            s.pixels[off..off + 4].try_into().unwrap()
+        };
+        assert!(
+            (398..408).any(|x| px(&surface, x, 400)[3] >= 200),
+            "mark_a drawn"
+        );
+
+        // Move to mark_b: mark_a's previous pixels must be completely cleared.
+        let _ = surface.render(&[mark_b]).expect("second render dirty");
+        for y in 280..520 {
+            for x in 380..620 {
+                assert_eq!(px(&surface, x, y), [0, 0, 0, 0], "ghost at ({x}, {y})");
+            }
+        }
+        assert!(
+            (1398..1408).any(|x| px(&surface, x, 800)[3] >= 200),
+            "mark_b drawn"
         );
     }
 }

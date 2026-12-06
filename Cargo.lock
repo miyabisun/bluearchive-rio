@@ -593,6 +593,7 @@ dependencies = [
  "sha2",
  "unicode-segmentation",
  "ureq",
+ "windows 0.61.3",
  "windows-capture",
  "windows-sys 0.61.2",
 ]

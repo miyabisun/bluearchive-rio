@@ -4,7 +4,10 @@
 //! to it. A frame comes with where the client area lies on the desktop, for `overlay`.
 
 use std::{
-    sync::mpsc::{Receiver, SyncSender, sync_channel},
+    sync::{
+        Arc, Mutex, PoisonError,
+        mpsc::{Receiver, SyncSender, sync_channel},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -21,12 +24,13 @@ use windows_capture::{
     window::Window,
 };
 
+use crate::{gpu::GpuEngine, history::Reader};
+
 const GAME: &str = "BlueArchive.exe";
 /// How often the game's window is looked for.
 const LOOK_INTERVAL: Duration = Duration::from_secs(1);
-/// How often a frame is taken: the marks over the formation dialog follow its list as it
-/// scrolls, and reading that dialog took 68 ms a frame (2026-11-17).
-const INTERVAL: Duration = Duration::from_millis(100);
+/// Target capture cadence (~60fps); static frames are skipped on the GPU in < 0.2 ms.
+const INTERVAL: Duration = Duration::from_millis(16);
 
 type CaptureError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -41,7 +45,8 @@ pub enum Seen {
     Failed(String),
 }
 
-/// A frame of the game's screen (its window's client area).
+/// A frame of the game's screen (its window's client area) on CPU, used as fallback when
+/// GPU compute is unavailable.
 pub struct Shot {
     pub image: RgbImage,
     /// The screen's top left corner on the desktop, in physical pixels; `None` when
@@ -49,6 +54,82 @@ pub struct Shot {
     pub origin: Option<(i32, i32)>,
     /// Whether the game's window is the one in front.
     pub in_front: bool,
+}
+
+/// Notification delivered from the 60fps capture thread to the watch loop without copying
+/// the full frame to CPU memory.
+pub enum FrameEvent {
+    /// The GPU-resident texture updated with different pixels; inspect via `LatestFrame`.
+    Changed {
+        origin: Option<(i32, i32)>,
+        in_front: bool,
+        size: (u32, u32),
+    },
+    /// GPU diff confirmed the client pixels are identical to the previous frame; skip
+    /// recognition and only update timers, pointer tracking, or overlay position.
+    Unchanged {
+        origin: Option<(i32, i32)>,
+        in_front: bool,
+        size: (u32, u32),
+    },
+    /// CPU fallback frame when hardware D3D11 compute initialization fails.
+    Cpu(Shot),
+}
+
+/// Thread-safe handle to the latest GPU-resident game frame.
+///
+/// The capture loop keeps frames in VRAM with zero per-frame full-screen CPU readback.
+/// Callers such as MCP screenshot tools can call `snapshot_rgb` or `snapshot_rgba` to read
+/// back the latest frame on demand without degrading the 60fps watch loop.
+#[derive(Clone, Default)]
+pub struct LatestFrame {
+    engine: Arc<Mutex<Option<GpuEngine>>>,
+}
+
+impl LatestFrame {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reads back the latest GPU-resident client frame as an `RgbImage` on demand.
+    /// Returns `Ok(None)` when no game frame is currently captured.
+    pub fn snapshot_rgb(&self) -> Result<Option<RgbImage>, String> {
+        let mut guard = self.engine.lock().unwrap_or_else(PoisonError::into_inner);
+        match guard.as_mut() {
+            Some(engine) => engine.readback_full_rgb(),
+            None => Ok(None),
+        }
+    }
+
+    /// Reads back the latest GPU-resident client frame as tightly packed RGBA8 bytes and
+    /// `(width, height)` on demand (for PNG/JPEG encoding).
+    pub fn snapshot_rgba(&self) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+        let mut guard = self.engine.lock().unwrap_or_else(PoisonError::into_inner);
+        match guard.as_mut() {
+            Some(engine) => engine.readback_full_rgba(),
+            None => Ok(None),
+        }
+    }
+
+    /// Current client frame dimensions in VRAM, or `None` if no frame is resident.
+    pub fn dimensions(&self) -> Option<(u32, u32)> {
+        let guard = self.engine.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.as_ref().and_then(GpuEngine::frame_dimensions)
+    }
+
+    /// Runs `f` with exclusive access to the resident `GpuEngine`, if initialized.
+    pub(crate) fn with_engine<R>(&self, f: impl FnOnce(&mut GpuEngine) -> R) -> Option<R> {
+        let mut guard = self.engine.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.as_mut().map(f)
+    }
+
+    /// Clears the resident frame when the game window closes.
+    pub(crate) fn clear(&self) {
+        let mut guard = self.engine.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(engine) = guard.as_mut() {
+            engine.clear_frame();
+        }
+    }
 }
 
 /// Left, top, width and height in a frame.
@@ -131,21 +212,27 @@ fn client_rgb(
 }
 
 struct Capture {
-    frames: SyncSender<Shot>,
+    frames: SyncSender<FrameEvent>,
     /// The game's window handle.
     window: isize,
+    reader: Arc<Reader>,
+    latest: LatestFrame,
+    gpu_disabled: bool,
     taken: Option<Instant>,
 }
 
 impl GraphicsCaptureApiHandler for Capture {
-    type Flags = (SyncSender<Shot>, isize);
+    type Flags = (SyncSender<FrameEvent>, isize, Arc<Reader>, LatestFrame);
     type Error = CaptureError;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        let (frames, window) = ctx.flags;
+        let (frames, window, reader, latest) = ctx.flags;
         Ok(Self {
             frames,
             window,
+            reader,
+            latest,
+            gpu_disabled: false,
             taken: None,
         })
     }
@@ -155,27 +242,75 @@ impl GraphicsCaptureApiHandler for Capture {
         frame: &mut Frame,
         _control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
-        // Frames come faster than asked (Windows before 24H2 ignores the minimum update
-        // interval): one not due is left before its copy is made.
+        // Frames may come faster than asked: one not due is skipped before any copy.
         if self.taken.is_some_and(|taken| taken.elapsed() < INTERVAL) {
             return Ok(());
         }
         self.taken = Some(Instant::now());
-        // The frame holds the title bar and a border around the client area.
-        let mut buffer = frame.buffer()?;
-        let (width, height) = (buffer.width(), buffer.height());
+
+        let (width, height) = (frame.width(), frame.height());
         let client =
             client_area(self.window).filter(|&((l, t, w, h), _)| l + w <= width && t + h <= height);
         let (left, top, w, h) = client.map_or((0, 0, width, height), |(area, _)| area);
+        let origin = client.map(|(_, origin)| origin);
+        let front = in_front(self.window);
+
+        if !self.gpu_disabled {
+            // Try locking the GPU engine without blocking WGC if the watch thread is busy.
+            let Ok(mut guard) = self.latest.engine.try_lock() else {
+                return Ok(());
+            };
+            // SAFETY: `frame` is live for the duration of `on_frame_arrived` and holds a
+            // valid `ID3D11Texture2D` backed by `windows-capture`'s D3D11 device.
+            let gpu_outcome: Result<bool, String> = (|| {
+                let tex = unsafe { frame.as_raw_texture() };
+                let device = unsafe { tex.GetDevice() }
+                    .map_err(|e| format!("ID3D11Texture2D::GetDevice failed: {e}"))?;
+                let needs_init = guard.as_ref().is_none_or(|e| !e.same_device(&device));
+                if needs_init {
+                    let context = unsafe { device.GetImmediateContext() }
+                        .map_err(|e| format!("GetImmediateContext failed: {e}"))?;
+                    *guard = Some(self.reader.gpu_on_device(device, context)?);
+                }
+                let engine = guard.as_mut().expect("initialized above");
+                engine.ingest_texture(tex, (left, top, w, h))
+            })();
+            match gpu_outcome {
+                Ok(changed) => {
+                    drop(guard);
+                    let event = if changed {
+                        FrameEvent::Changed {
+                            origin,
+                            in_front: front,
+                            size: (w, h),
+                        }
+                    } else {
+                        FrameEvent::Unchanged {
+                            origin,
+                            in_front: front,
+                            size: (w, h),
+                        }
+                    };
+                    let _ = self.frames.try_send(event);
+                    return Ok(());
+                }
+                Err(_) => {
+                    *guard = None;
+                    self.gpu_disabled = true;
+                }
+            }
+        }
+
+        // CPU fallback path when D3D11 compute initialization fails.
+        let mut buffer = frame.buffer()?;
         let pixels = buffer.as_nopadding_buffer()?;
         if let Some(image) = RgbImage::from_raw(w, h, client_rgb(pixels, width, (left, top, w, h)))
         {
-            // A frame come while the last is still being read is left out.
-            let _ = self.frames.try_send(Shot {
+            let _ = self.frames.try_send(FrameEvent::Cpu(Shot {
                 image,
-                origin: client.map(|(_, origin)| origin),
-                in_front: in_front(self.window),
-            });
+                origin,
+                in_front: front,
+            }));
         }
         Ok(())
     }
@@ -232,7 +367,9 @@ fn game_window() -> Option<Window> {
 
 fn capture(
     window: Window,
-    frames: SyncSender<Shot>,
+    frames: SyncSender<FrameEvent>,
+    reader: Arc<Reader>,
+    latest: LatestFrame,
 ) -> Result<CaptureControl<Capture, CaptureError>, String> {
     let settings = Settings::new(
         window,
@@ -242,7 +379,7 @@ fn capture(
         MinimumUpdateIntervalSettings::Custom(INTERVAL),
         DirtyRegionSettings::Default,
         ColorFormat::Rgba8,
-        (frames, window.as_raw_hwnd() as isize),
+        (frames, window.as_raw_hwnd() as isize, reader, latest),
     );
     Capture::start_free_threaded(settings).map_err(|err| err.to_string())
 }
@@ -274,9 +411,15 @@ fn run_at_full_speed() {
     }
 }
 
-/// The frames of the game's window, several a second while it is open; the window is looked
-/// for again whenever it is gone. What happens to the window is told through `tell`.
-pub fn frames(tell: impl Fn(Seen) + Send + 'static) -> Receiver<Shot> {
+/// Streams GPU-resident capture events of the game's window at up to 60fps while it is
+/// open; the window is looked for again whenever it is gone. What happens to the window is
+/// told through `tell`, and `latest` holds the GPU-resident frame for both `watch` and
+/// on-demand MCP screenshot readback.
+pub fn frames(
+    reader: Arc<Reader>,
+    latest: LatestFrame,
+    tell: impl Fn(Seen) + Send + 'static,
+) -> Receiver<FrameEvent> {
     let (sender, receiver) = sync_channel(1);
     thread::spawn(move || {
         run_at_full_speed();
@@ -290,12 +433,13 @@ pub fn frames(tell: impl Fn(Seen) + Send + 'static) -> Receiver<Shot> {
                 if let Some((_, control)) = session.take() {
                     let _ = control.stop();
                 }
+                latest.clear();
                 tell(Seen::Gone);
             }
             if session.is_none()
                 && let Some(window) = game_window()
             {
-                match capture(window, sender.clone()) {
+                match capture(window, sender.clone(), reader.clone(), latest.clone()) {
                     Ok(control) => {
                         session = Some((window, control));
                         failed = false;
@@ -336,5 +480,13 @@ mod tests {
             [1, 1, 1, 2, 2, 2, 4, 4, 4, 5, 5, 5],
             "the two right columns, without the alpha"
         );
+    }
+
+    #[test]
+    fn latest_frame_starts_empty_and_reads_back_on_demand() {
+        let latest = super::LatestFrame::new();
+        assert_eq!(latest.dimensions(), None);
+        assert_eq!(latest.snapshot_rgb().unwrap(), None);
+        assert_eq!(latest.snapshot_rgba().unwrap(), None);
     }
 }
