@@ -32,6 +32,7 @@ pub mod opponent;
 pub mod overlay;
 pub mod search;
 pub mod settings;
+pub mod sheet;
 pub mod source;
 pub mod standby;
 pub mod store;

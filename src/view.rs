@@ -4,7 +4,7 @@
 
 use crate::{
     source::Reported,
-    store::{Fought, Ground, Likely, SHOWN, Tried},
+    store::{Fought, Ground, Likely, SHOWN, SheetSyncReport, Tried},
     tier::Sorted,
     watch::{Screen, Status},
 };
@@ -116,6 +116,9 @@ pub fn basis(likely: &Likely) -> Vec<String> {
     if likely.registered {
         said.push("登録".to_owned());
     }
+    if likely.sheet_count > 0 {
+        said.push(format!("シート {}件", likely.sheet_count));
+    }
     said
 }
 
@@ -127,6 +130,7 @@ pub fn ground(ground: Ground) -> &'static str {
         Ground::Registered => "登録した編成",
         Ground::Trend => "流行（過去2週間）",
         Ground::Before => "それより前の記録",
+        Ground::Sheet => "スプレッドシートの参考編成",
     }
 }
 
@@ -137,20 +141,52 @@ pub fn fared(tried: &Tried) -> String {
 }
 
 /// How an attack fared against the defense, a part for each thing told: the user's own
-/// battles ("3戦2勝"), and of one the user registered the record it was introduced with
-/// ("紹介 20戦18勝"), or "登録" before the rest where it has none.
+/// battles ("3戦2勝"), of one the user registered the record it was introduced with
+/// ("紹介 20戦18勝") or "登録" before the rest where it has none, and external spreadsheet
+/// statistics ("シート 4戦3勝", with any win-only biased rows clearly marked).
 pub fn fared_parts(tried: &Tried) -> Vec<String> {
     let mut said = Vec::new();
     if tried.registered && tried.reported.is_none() {
         said.push("登録".to_owned());
     }
-    if tried.battles > 0 || !tried.registered {
+    if tried.battles > 0 || (!tried.registered && tried.sheet.is_none()) {
         said.push(format!("{}戦{}勝", tried.battles, tried.wins));
     }
     if let Some(told) = tried.reported {
         said.push(reported(told));
     }
+    if let Some(sheet) = &tried.sheet {
+        if sheet.stats_battles > 0 {
+            said.push(format!(
+                "シート {}戦{}勝",
+                sheet.stats_battles, sheet.stats_wins
+            ));
+        }
+        if sheet.biased_battles > 0 {
+            let prefix = if sheet.stats_battles > 0 {
+                "参考"
+            } else {
+                "シート参考"
+            };
+            said.push(format!(
+                "{prefix} {}戦{}勝（偏りあり）",
+                sheet.biased_battles, sheet.biased_wins
+            ));
+        }
+    }
     said
+}
+
+/// One-line summary of the most recent spreadsheet import for the settings page.
+pub fn sheet_summary(report: &SheetSyncReport) -> String {
+    format!(
+        "最終更新 {} ・ 保存 {}件（新規 {}件 / 重複 {}件 / スキップ {}件）",
+        kept_at(&report.synced_at),
+        report.total,
+        report.imported,
+        report.duplicates,
+        report.skipped,
+    )
 }
 
 /// A record a formation was introduced with, as the window writes it: "紹介 20戦18勝".
@@ -358,6 +394,7 @@ mod tests {
             mine: false,
             mine_before: false,
             registered: false,
+            sheet_count: 0,
             attacks: Vec::new(),
         };
         assert_eq!(basis(&likely), ["本人 11-17"]);
@@ -415,6 +452,7 @@ mod tests {
             battles: 1,
             registered: false,
             reported: None,
+            sheet: None,
         };
         // The best first, as the records order them: the first and the third need a student
         // the user does not hold or has barred.
@@ -501,6 +539,7 @@ mod tests {
             battles: 3,
             registered: false,
             reported: None,
+            sheet: None,
         };
         assert_eq!(fared(&tried), "3戦2勝");
         assert_eq!(fared_parts(&tried), ["3戦2勝"]);
@@ -558,5 +597,91 @@ mod tests {
     fn the_time_kept_is_shortened() {
         assert_eq!(kept_at("2026-11-17 13:14:04"), "11-17 13:14");
         assert_eq!(kept_at("soon"), "soon", "another shape is shown whole");
+    }
+
+    #[test]
+    fn sheet_reference_data_is_distinguished_from_own_and_registered() {
+        use crate::store::{SheetRecord, SheetSyncReport};
+
+        let mut likely = Likely {
+            rest: [1, 2, 3],
+            ground: Ground::Sheet,
+            again: None,
+            their_last: None,
+            others: 0,
+            others_before: 0,
+            mine: false,
+            mine_before: false,
+            registered: false,
+            sheet_count: 4,
+            attacks: Vec::new(),
+        };
+        assert_eq!(super::ground(Ground::Sheet), "スプレッドシートの参考編成");
+        assert_eq!(basis(&likely), ["シート 4件"]);
+        likely.registered = true;
+        assert_eq!(basis(&likely), ["登録", "シート 4件"]);
+
+        // Sheet unbiased stats only: no "0戦0勝"
+        let sheet_only = Tried {
+            attack: [1, 2, 3, 4, 5, 6],
+            wins: 0,
+            battles: 0,
+            registered: false,
+            reported: None,
+            sheet: Some(SheetRecord {
+                stats_battles: 4,
+                stats_wins: 3,
+                biased_battles: 0,
+                biased_wins: 0,
+                video_urls: vec!["https://youtu.be/abc".to_owned()],
+            }),
+        };
+        assert_eq!(fared(&sheet_only), "シート 4戦3勝");
+
+        // Sheet biased only
+        let biased_only = Tried {
+            sheet: Some(SheetRecord {
+                stats_battles: 0,
+                stats_wins: 0,
+                biased_battles: 2,
+                biased_wins: 2,
+                video_urls: Vec::new(),
+            }),
+            ..sheet_only.clone()
+        };
+        assert_eq!(fared(&biased_only), "シート参考 2戦2勝（偏りあり）");
+
+        // Own + sheet stats + sheet biased
+        let mixed = Tried {
+            wins: 1,
+            battles: 2,
+            sheet: Some(SheetRecord {
+                stats_battles: 4,
+                stats_wins: 3,
+                biased_battles: 1,
+                biased_wins: 1,
+                video_urls: Vec::new(),
+            }),
+            ..sheet_only
+        };
+        assert_eq!(
+            fared_parts(&mixed),
+            ["2戦1勝", "シート 4戦3勝", "参考 1戦1勝（偏りあり）"]
+        );
+
+        let report = SheetSyncReport {
+            synced_at_epoch: 100,
+            synced_at: "2026-12-07 01:15:00".to_owned(),
+            source_url: "https://example.com/a.csv".to_owned(),
+            total: 120,
+            imported: 10,
+            duplicates: 110,
+            skipped: 3,
+            unresolved: vec!["未知".to_owned()],
+        };
+        assert_eq!(
+            super::sheet_summary(&report),
+            "最終更新 12-07 01:15 ・ 保存 120件（新規 10件 / 重複 110件 / スキップ 3件）"
+        );
     }
 }

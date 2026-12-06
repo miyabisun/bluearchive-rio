@@ -2232,6 +2232,7 @@ mod tests {
                         mine: false,
                         mine_before: false,
                         registered: false,
+                        sheet_count: 0,
                         attacks: vec![
                             Tried {
                                 attack: attack_ok,
@@ -2239,6 +2240,7 @@ mod tests {
                                 battles: 3,
                                 registered: false,
                                 reported: None,
+                                sheet: None,
                             },
                             Tried {
                                 attack: attack_unheld,
@@ -2246,6 +2248,7 @@ mod tests {
                                 battles: 1,
                                 registered: false,
                                 reported: None,
+                                sheet: None,
                             },
                         ],
                     },
@@ -2259,6 +2262,7 @@ mod tests {
                         mine: false,
                         mine_before: false,
                         registered: false,
+                        sheet_count: 0,
                         attacks: Vec::new(),
                     },
                 ],

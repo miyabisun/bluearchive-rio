@@ -44,9 +44,11 @@ use crate::{
     defense::{DefenseBattle, DefenseReport, Period},
     draft::Draft,
     settings::{Placement, Settings, ThemeChoice},
-    store::{Kept, Player, Registered},
+    sheet::{self, SheetBiasPolicy},
+    source,
+    store::{Kept, Player, Registered, SheetSyncReport},
     view::{self, Out, UpdateState},
-    watch::{Choice, Status},
+    watch::{self, Choice, Status},
 };
 
 use self::{
@@ -215,6 +217,8 @@ enum Field {
     Battles,
     Wins,
     Page,
+    SheetUrl,
+    SheetAliasCsv,
 }
 
 impl Field {
@@ -225,6 +229,8 @@ impl Field {
             Self::Battles => "紹介の戦数",
             Self::Wins => "紹介の勝数",
             Self::Page => "元のページの URL",
+            Self::SheetUrl => "スプレッドシートの URL",
+            Self::SheetAliasCsv => "俗称辞書 CSV のパス",
         }
     }
 }
@@ -376,9 +382,24 @@ impl Default for Updates {
     }
 }
 
+/// How the window downloads the public spreadsheet CSV: HTTP in the app, a mock in tests.
+#[derive(Clone, Copy)]
+pub struct SheetFetcher {
+    pub fetch: fn(&str) -> Result<String, String>,
+}
+
+impl Default for SheetFetcher {
+    fn default() -> Self {
+        Self {
+            fetch: sheet::fetch_csv,
+        }
+    }
+}
+
 pub struct Rio {
     core: Arc<Core>,
     updates: Updates,
+    sheet_fetcher: SheetFetcher,
     /// The snapshot shown, taken from `core` on every change without deep cloning.
     shown: Arc<Snapshot>,
     settings: Settings,
@@ -429,6 +450,13 @@ pub struct Rio {
     /// What finds the students to put into the teams, and those to sort into tiers.
     picking: Finder,
     ranking: Finder,
+    /// Settings text inputs for spreadsheet URL and optional external alias CSV path.
+    sheet_url_input: Entity<TextInput>,
+    sheet_alias_input: Entity<TextInput>,
+    /// Last spreadsheet import summary, live syncing state, and latest sync failure.
+    sheet_report: Option<SheetSyncReport>,
+    sheet_syncing: bool,
+    sheet_error: Option<String>,
     /// Keeps the window's place once it stops moving (see `PLACE_SETTLES`).
     keeping_place: Option<Task<()>>,
     /// Where an update stands while it stays in the page: a newer version, taking it, a
@@ -479,9 +507,39 @@ impl Rio {
         .detach();
         let (picking, ranking) = (Finder::new(cx), Finder::new(cx));
         let told = Told::new(cx);
+        let initial_url = settings.sheet_url.as_deref().unwrap_or("");
+        let sheet_url_input = cx
+            .new(|cx| TextInput::new("Google スプレッドシートまたは CSV の URL", initial_url, cx));
+        cx.subscribe(&sheet_url_input, |_, _, _: &text_input::Changed, cx| {
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(
+            &sheet_url_input,
+            |this, _, _: &text_input::Submitted, cx| {
+                this.sync_sheet(true, cx);
+            },
+        )
+        .detach();
+        let initial_alias = settings.sheet_alias_csv.as_deref().unwrap_or("");
+        let sheet_alias_input =
+            cx.new(|cx| TextInput::new("追加・上書きする CSV ファイルのパス", initial_alias, cx));
+        cx.subscribe(&sheet_alias_input, |_, _, _: &text_input::Changed, cx| {
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(
+            &sheet_alias_input,
+            |this, _, _: &text_input::Submitted, cx| {
+                this.save_sheet_alias(cx);
+            },
+        )
+        .detach();
+        let sheet_report = core.sheet_sync().ok().flatten();
         Self {
             core,
             updates: Updates::default(),
+            sheet_fetcher: SheetFetcher::default(),
             shown,
             settings,
             tab: Tab::Match,
@@ -508,6 +566,11 @@ impl Rio {
             undo: None,
             picking,
             ranking,
+            sheet_url_input,
+            sheet_alias_input,
+            sheet_report,
+            sheet_syncing: false,
+            sheet_error: None,
             keeping_place: None,
             update: None,
             toast: None,
@@ -1041,8 +1104,50 @@ impl Rio {
                 };
                 // How it fared, a part for each thing told, the row broken between parts
                 // only; one the user registered says so, and its words have the menu that
-                // takes the registration away.
+                // takes the registration away. Video links from the external spreadsheet
+                // open in the browser without toggling attack selection.
                 let parts = view::fared_parts(tried).into_iter();
+                let videos: Vec<String> = tried
+                    .sheet
+                    .as_ref()
+                    .map(|sheet| {
+                        sheet
+                            .video_urls
+                            .iter()
+                            .filter(|url| source::of_web(url))
+                            .take(3)
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let video_count = videos.len();
+                let video_links = videos.into_iter().enumerate().map(|(idx, url)| {
+                    let label = if video_count == 1 {
+                        "動画".to_owned()
+                    } else {
+                        format!("動画{}", idx + 1)
+                    };
+                    let selector = format!("video:{id}:{idx}");
+                    let tip = format!("{url}\n押すとブラウザで開きます。");
+                    div()
+                        .id(SharedString::from(format!("video-{id}-{idx}")))
+                        .debug_selector(move || selector.clone())
+                        .role(gpui::Role::Link)
+                        .aria_label(url.clone())
+                        .tab_stop(true)
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_color(theme.muted)
+                        .underline()
+                        .cursor_pointer()
+                        .when(told, |link| link.tooltip(widgets::tooltip(tip)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            cx.open_url(&url);
+                        })
+                        .child(text(label))
+                });
                 let fared = div()
                     .id(SharedString::from(format!("fared-{id}")))
                     .flex()
@@ -1052,6 +1157,7 @@ impl Rio {
                     .gap_x(SP_2)
                     .font_features(theme::tabular())
                     .children(parts.map(|part| text(part).flex_none().whitespace_nowrap()))
+                    .children(video_links)
                     .when(tried.registered, |fared| {
                         let (selector, asked) = (
                             format!("registered:{id}"),
@@ -1114,6 +1220,8 @@ impl Rio {
             Field::Battles => &self.told.battles,
             Field::Wins => &self.told.wins,
             Field::Page => &self.told.url,
+            Field::SheetUrl => &self.sheet_url_input,
+            Field::SheetAliasCsv => &self.sheet_alias_input,
         }
     }
 
@@ -1307,9 +1415,170 @@ impl Rio {
         .into_any_element()
     }
 
-    /// The settings, in the tabs' place: the update first (as in Aoi), the theme, where the
-    /// records are kept.
-    fn settings_page(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// Saves the external alias CSV path typed in settings.
+    fn save_sheet_alias(&mut self, cx: &mut Context<Self>) {
+        let typed = self.sheet_alias_input.read(cx).text().trim().to_owned();
+        self.settings.sheet_alias_csv = (!typed.is_empty()).then_some(typed);
+        self.keep_settings();
+        let message = if self.settings.sheet_alias_csv.is_some() {
+            "俗称辞書 CSV のパスを保存しました"
+        } else {
+            "俗称辞書 CSV のパスをクリアしました"
+        };
+        self.notify_toast(Some(message), Some(TOAST_STAYS), cx);
+    }
+
+    /// Restores the default spreadsheet URL in settings.
+    fn reset_sheet_url(&mut self, cx: &mut Context<Self>) {
+        self.sheet_url_input
+            .update(cx, |input, cx| input.set_text(sheet::DEFAULT_URL, cx));
+        self.settings.sheet_url = Some(sheet::DEFAULT_URL.to_owned());
+        self.sheet_error = None;
+        self.keep_settings();
+        self.notify_toast(
+            Some("スプレッドシートの URL を既定に戻しました"),
+            Some(TOAST_STAYS),
+            cx,
+        );
+    }
+
+    /// Clears the spreadsheet URL and removes imported spreadsheet reference data.
+    fn clear_sheet_url(&mut self, cx: &mut Context<Self>) {
+        self.sheet_url_input
+            .update(cx, |input, cx| input.set_text("", cx));
+        self.settings.sheet_url = None;
+        self.sheet_report = None;
+        self.sheet_error = None;
+        self.keep_settings();
+        match self.core.clear_sheet_data() {
+            Ok(()) => self.notify_toast(
+                Some("スプレッドシートの設定と参考データをクリアしました"),
+                Some(TOAST_STAYS),
+                cx,
+            ),
+            Err(error) => {
+                self.sheet_error = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Clears the optional external alias CSV path.
+    fn clear_sheet_alias(&mut self, cx: &mut Context<Self>) {
+        self.sheet_alias_input
+            .update(cx, |input, cx| input.set_text("", cx));
+        self.settings.sheet_alias_csv = None;
+        self.keep_settings();
+        self.notify_toast(
+            Some("俗称辞書 CSV のパスをクリアしました"),
+            Some(TOAST_STAYS),
+            cx,
+        );
+    }
+
+    /// Updates how `統計 = FALSE` spreadsheet rows are treated and refreshes live counsel.
+    fn set_sheet_bias(&mut self, policy: SheetBiasPolicy, cx: &mut Context<Self>) {
+        self.settings.sheet_bias = policy;
+        self.keep_settings();
+        self.not_kept = self.core.set_sheet_bias(policy).err();
+        cx.notify();
+    }
+
+    /// Starts an asynchronous spreadsheet fetch and import without blocking the UI thread.
+    fn sync_sheet(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.sheet_syncing {
+            return;
+        }
+        if manual {
+            let typed_url = self.sheet_url_input.read(cx).text().trim().to_owned();
+            if typed_url.is_empty() {
+                self.sheet_error = Some("スプレッドシートの URL が空です。".to_owned());
+                cx.notify();
+                return;
+            }
+            if let Err(error) = sheet::export_url(&typed_url) {
+                self.sheet_error = Some(error);
+                cx.notify();
+                return;
+            }
+            let typed_alias = self.sheet_alias_input.read(cx).text().trim().to_owned();
+            self.settings.sheet_url = Some(typed_url);
+            self.settings.sheet_alias_csv = (!typed_alias.is_empty()).then_some(typed_alias);
+            self.keep_settings();
+        }
+        let Some(url) = self.settings.sheet_url.clone() else {
+            return;
+        };
+        let alias_path = self.settings.sheet_alias_csv.clone();
+        self.sheet_syncing = true;
+        self.sheet_error = None;
+        if manual {
+            self.notify_toast(Some("スプレッドシートを更新しています…"), None, cx);
+        } else {
+            cx.notify();
+        }
+        let fetch = self.sheet_fetcher.fetch;
+        let core = Arc::clone(&self.core);
+        let done = cx.background_executor().spawn(async move {
+            let csv = fetch(&url)?;
+            core.import_sheet_csv(&url, &csv, alias_path.as_deref())
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = done.await;
+            let _ = this.update(cx, |this, cx| {
+                this.sheet_syncing = false;
+                match outcome {
+                    Ok(report) => {
+                        this.sheet_error = None;
+                        this.sheet_report = Some(report.clone());
+                        if manual {
+                            let message = format!(
+                                "スプレッドシートを更新しました（保存 {}件・新規 {}件）",
+                                report.total, report.imported
+                            );
+                            this.notify_toast(Some(&message), Some(TOAST_STAYS), cx);
+                        }
+                    }
+                    Err(error) => {
+                        if manual {
+                            this.notify_toast(None, None, cx);
+                        }
+                        this.sheet_error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Triggers a startup background sync when a spreadsheet URL is configured and either
+    /// has never been synced, changed URL, or exceeded `AUTO_SYNC_INTERVAL_SECS`.
+    pub(crate) fn maybe_auto_sync(&mut self, cx: &mut Context<Self>) {
+        let Some(url) = self.settings.sheet_url.as_deref() else {
+            return;
+        };
+        let needs_sync = match &self.sheet_report {
+            None => true,
+            Some(report) => {
+                report.source_url != url
+                    || watch::clock().saturating_sub(report.synced_at_epoch)
+                        >= sheet::AUTO_SYNC_INTERVAL_SECS
+            }
+        };
+        if needs_sync {
+            self.sync_sheet(false, cx);
+        }
+    }
+
+    /// The settings, in the tabs' place: the update first (as in Aoi), the theme, the
+    /// external reference spreadsheet, and where the records are kept.
+    fn settings_page(
+        &mut self,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let update = div()
             .flex()
             .flex_wrap()
@@ -1334,12 +1603,183 @@ impl Rio {
                 this.apply_theme(window, cx);
             }))
         });
+
+        let input_box = |id: &'static str, asked: Field, input: &Entity<TextInput>| {
+            let focused = input.focus_handle(cx).is_focused(window);
+            div()
+                .id(id)
+                .debug_selector(move || id.to_owned())
+                .role(gpui::Role::TextInput)
+                .aria_label(asked.name())
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        this.asks_field(asked, event.position, window, cx);
+                    }),
+                )
+                .h(px(32.))
+                .px(SP_2)
+                .border_1()
+                .border_color(if focused { theme.accent } else { theme.border })
+                .rounded(RADIUS_SM)
+                .bg(theme.surface)
+                .text_size(FS_SM)
+                .child(input.clone())
+        };
+        let caption = |label: &'static str| {
+            div()
+                .text_size(FS_CAPTION)
+                .text_color(theme.muted)
+                .mb(SP_1)
+                .child(text(label))
+        };
+
+        let typed_url = self.sheet_url_input.read(cx).text().trim().to_owned();
+        let sync_blocked = if self.sheet_syncing {
+            Some("スプレッドシートを取得しています。")
+        } else if typed_url.is_empty() {
+            Some("スプレッドシートの URL を入力すると更新できます。")
+        } else if sheet::export_url(&typed_url).is_err() {
+            Some("URL は http:// か https:// で始まる有効なアドレスを入れます。")
+        } else {
+            None
+        };
+        let sync_label = if self.sheet_syncing {
+            "更新中…"
+        } else {
+            "今すぐ更新"
+        };
+        let sync_button =
+            widgets::outlined_button(theme, "sheet-sync", sync_label, sync_blocked.is_none())
+                .when_some(sync_blocked, |button, why| {
+                    button
+                        .aria_description(why)
+                        .tooltip(widgets::tooltip(why))
+                        .text_color(theme.muted)
+                        .cursor_default()
+                })
+                .when(sync_blocked.is_none(), |button| {
+                    button.on_click(cx.listener(|this, _, _, cx| this.sync_sheet(true, cx)))
+                });
+        let sheet_buttons = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(SP_2)
+            .mt(SP_2)
+            .mb(SP_3)
+            .child(sync_button)
+            .child(
+                widgets::outlined_button(theme, "sheet-default", "既定に戻す", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.reset_sheet_url(cx))),
+            )
+            .child(
+                widgets::outlined_button(theme, "sheet-clear", "クリア", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.clear_sheet_url(cx))),
+            );
+
+        let alias_row = div()
+            .flex()
+            .items_center()
+            .gap(SP_2)
+            .mb(SP_3)
+            .child(
+                input_box(
+                    "sheet-alias-csv",
+                    Field::SheetAliasCsv,
+                    &self.sheet_alias_input,
+                )
+                .flex_1()
+                .min_w_0(),
+            )
+            .child(
+                widgets::outlined_button(theme, "sheet-alias-save", "適用", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.save_sheet_alias(cx))),
+            )
+            .child(
+                widgets::outlined_button(theme, "sheet-alias-clear", "クリア", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.clear_sheet_alias(cx))),
+            );
+
+        let bias_choices = SheetBiasPolicy::ALL.into_iter().map(|(policy, label)| {
+            widgets::choice(
+                theme,
+                &format!("sheet-bias-{}", policy.to_u8()),
+                label,
+                self.settings.sheet_bias == policy,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.set_sheet_bias(policy, cx)))
+        });
+
+        let sheet_status = self
+            .sheet_syncing
+            .then(|| widgets::quiet(theme, "スプレッドシートを取得しています…").mb(SP_2));
+        let sheet_error = self
+            .sheet_error
+            .clone()
+            .map(|error| widgets::error(theme, "sheet-error", error));
+        let sheet_summary = self.sheet_report.as_ref().map(|report| {
+            let summary =
+                widgets::quiet(theme, view::sheet_summary(report)).font_features(theme::tabular());
+            let unresolved = (!report.unresolved.is_empty()).then(|| {
+                let shown: Vec<&str> = report
+                    .unresolved
+                    .iter()
+                    .take(30)
+                    .map(String::as_str)
+                    .collect();
+                let mut line = format!(
+                    "未解決の表記（{}種）: {}",
+                    report.unresolved.len(),
+                    shown.join("、")
+                );
+                if report.unresolved.len() > 30 {
+                    line.push_str(&format!(" …ほか {}種", report.unresolved.len() - 30));
+                }
+                div()
+                    .mt(SP_1)
+                    .text_size(FS_CAPTION)
+                    .text_color(theme.muted)
+                    .child(text(line))
+            });
+            div()
+                .id("sheet-report")
+                .debug_selector(|| "sheet-report".to_owned())
+                .mb(SP_4)
+                .child(summary)
+                .children(unresolved)
+        });
+
         let records = self.core.places.database.display().to_string();
         scroll("settings", &self.content)
             .child(group(theme, "アップデート", None))
             .child(update)
             .child(group(theme, "テーマ", None))
             .child(div().flex().flex_wrap().gap(SP_1).mb(SP_4).children(themes))
+            .child(group(theme, "参考スプレッドシート", None))
+            .child(caption(
+                "スプレッドシートの URL（Google スプレッドシートまたは CSV）",
+            ))
+            .child(input_box(
+                "sheet-url",
+                Field::SheetUrl,
+                &self.sheet_url_input,
+            ))
+            .child(sheet_buttons)
+            .child(caption("外部の俗称辞書 CSV（任意・正式名,略称）"))
+            .child(alias_row)
+            .child(caption("統計=FALSE（勝ち試合のみ投稿の偏りあり）の扱い"))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(SP_1)
+                    .mb(SP_3)
+                    .children(bias_choices),
+            )
+            .children(sheet_status)
+            .children(sheet_error)
+            .children(sheet_summary)
             .child(group(theme, "記録の保存先", None))
             .child(widgets::quiet(theme, records))
             .into_any_element()
@@ -1677,7 +2117,7 @@ impl Render for Rio {
         let not_kept =
             (self.not_kept.clone()).map(|message| widgets::error(&theme, "keep-error", message));
         let content = if self.settings_open {
-            self.settings_page(&theme, cx)
+            self.settings_page(&theme, window, cx)
         } else {
             match self.tab {
                 Tab::Match => self.match_tab(&theme, window, cx),
@@ -1869,6 +2309,7 @@ fn open_with_bridge(
                 let mut rio = Rio::new(core, changes, settings, window, cx);
                 if let Some(receiver) = ui_receiver {
                     rio.attach_ui_bridge(receiver, window, cx);
+                    rio.maybe_auto_sync(cx);
                 }
                 rio
             });

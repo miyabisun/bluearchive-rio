@@ -7,7 +7,10 @@
 
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -21,6 +24,7 @@ use crate::{
     live::LiveState,
     name,
     opponent::Front,
+    sheet::SheetBiasPolicy,
     standby::{Sight, Team},
     store::{Counsel, Kept, Store, Who},
     tier::Tier,
@@ -740,7 +744,14 @@ pub fn start(
     chosen: Arc<Mutex<Option<Choice>>>,
     report: impl Fn(Status, Option<Update>) + Send + 'static,
 ) {
-    start_observing(database, paused, chosen, LiveState::new(), report);
+    start_observing(
+        database,
+        paused,
+        chosen,
+        Arc::new(AtomicU8::new(SheetBiasPolicy::default().to_u8())),
+        LiveState::new(),
+        report,
+    );
 }
 
 /// Starts reading the game while publishing live window, recognition, and overlay metadata
@@ -749,11 +760,12 @@ pub fn start_observing(
     database: PathBuf,
     paused: Arc<AtomicBool>,
     chosen: Arc<Mutex<Option<Choice>>>,
+    sheet_bias: Arc<AtomicU8>,
     live: LiveState,
     report: impl Fn(Status, Option<Update>) + Send + 'static,
 ) {
     std::thread::spawn(move || {
-        if let Err(error) = run(&database, &paused, &chosen, &live, &report) {
+        if let Err(error) = run(&database, &paused, &chosen, &sheet_bias, &live, &report) {
             live.note_idle_or_paused(Status::Failed(error.clone()), false);
             report(Status::Failed(error), None);
         }
@@ -765,6 +777,7 @@ fn run(
     _database: &std::path::Path,
     _paused: &Arc<AtomicBool>,
     _chosen: &Mutex<Option<Choice>>,
+    _sheet_bias: &Arc<AtomicU8>,
     _live: &LiveState,
     _report: &dyn Fn(Status, Option<Update>),
 ) -> Result<(), String> {
@@ -942,12 +955,12 @@ fn run(
     database: &std::path::Path,
     paused: &Arc<AtomicBool>,
     chosen: &Mutex<Option<Choice>>,
+    sheet_bias: &Arc<AtomicU8>,
     live: &LiveState,
     report: &dyn Fn(Status, Option<Update>),
 ) -> Result<(), String> {
     use std::sync::{
         PoisonError,
-        atomic::Ordering,
         mpsc::{RecvTimeoutError, channel},
     };
 
@@ -1467,7 +1480,10 @@ fn run(
                 && let Some(mut opponent) = counselled.take()
             {
                 let (front, who) = (&opponent.front, Who::of(opponent.name.as_ref()));
-                opponent.counsel = store.counsel(front, who, clock()).map_err(records)?;
+                let bias = SheetBiasPolicy::from_u8(sheet_bias.load(Ordering::Relaxed));
+                opponent.counsel = store
+                    .counsel_with(front, who, clock(), bias)
+                    .map_err(records)?;
                 trail.note(clock(), opponent.trail());
                 live.set_opponent(Some(&opponent));
                 report(status.clone(), Some(Update::Opponent(opponent.clone())));
@@ -1547,8 +1563,9 @@ fn run(
             if !counselled.as_ref().is_some_and(same) {
                 let held = aoi::held().ok();
                 roll = guide::roll(held.as_deref().unwrap_or_default(), students);
+                let bias = SheetBiasPolicy::from_u8(sheet_bias.load(Ordering::Relaxed));
                 let counsel = store
-                    .counsel(&front, Who::of(name.as_ref()), clock())
+                    .counsel_with(&front, Who::of(name.as_ref()), clock(), bias)
                     .map_err(records)?;
                 let opponent = Opponent {
                     front,

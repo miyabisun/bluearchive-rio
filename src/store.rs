@@ -22,7 +22,8 @@ use crate::{
     list::Row,
     listing::{self, Fight, Listed, Match, Sight, Sighting, Sights, Told},
     opponent::Front,
-    source::{Reported, Source},
+    sheet::{ParseResult, SheetBiasPolicy},
+    source::{self, Reported, Source},
     tier::Tier,
 };
 
@@ -76,9 +77,47 @@ pub struct Player {
     pub plate: Vec<u8>,
 }
 
+/// Reference statistics and video links imported from the external spreadsheet for an
+/// attack against a defense.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SheetRecord {
+    /// Battles marked `統計 = TRUE` (unbiased statistics).
+    pub stats_battles: u32,
+    pub stats_wins: u32,
+    /// Battles marked `統計 = FALSE` (win-only submission bias).
+    pub biased_battles: u32,
+    pub biased_wins: u32,
+    /// Distinct `http`/`https` video URLs from matching rows (winning rows first).
+    pub video_urls: Vec<String>,
+}
+
+impl SheetRecord {
+    pub fn total_wins(&self) -> u32 {
+        self.stats_wins + self.biased_wins
+    }
+
+    pub fn total_battles(&self) -> u32 {
+        self.stats_battles + self.biased_battles
+    }
+}
+
+/// Summary of the most recent spreadsheet import, kept in SQLite beside `sheet_battles`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SheetSyncReport {
+    pub synced_at_epoch: i64,
+    pub synced_at: String,
+    pub source_url: String,
+    pub total: u32,
+    pub imported: u32,
+    pub duplicates: u32,
+    pub skipped: u32,
+    pub unresolved: Vec<String>,
+}
+
 /// An attack against one defense: the team, the battles kept that it won and all its
-/// battles kept, and whether the user registered it by hand as told to win (it may have no
-/// battle then), with the record it was introduced with where the registration has one.
+/// battles kept, whether the user registered it by hand as told to win (it may have no
+/// battle then) with the record it was introduced with, and any reference statistics from
+/// the imported spreadsheet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tried {
     pub attack: [i64; 6],
@@ -86,35 +125,68 @@ pub struct Tried {
     pub battles: u32,
     pub registered: bool,
     pub reported: Option<Reported>,
+    pub sheet: Option<SheetRecord>,
 }
 
-/// The attacks, the one likeliest to win first. The share an attack is taken to win is that
-/// of its battles, the user's own counted whole and those it was introduced with counted
-/// half (what is told is half believed until it is tried):
-/// (wins + reported wins / 2) / (battles + reported battles / 2).
-/// Of the same share, the one with more battles counted so first; then in the order given
-/// (the caller gives the newest first). An attack with no battle of either kind (registered
-/// with its students alone) has no share: it stands after those that have one.
-pub fn ranked(mut attacks: Vec<Tried>) -> Vec<Tried> {
-    /// The wins and the battles in halves: the user's own count two each, those told one.
-    fn halves(tried: &Tried) -> (u64, u64) {
+/// The attacks, the one likeliest to win first, using the default bias policy.
+pub fn ranked(attacks: Vec<Tried>) -> Vec<Tried> {
+    ranked_with(attacks, SheetBiasPolicy::default())
+}
+
+/// The attacks, the one likeliest to win first under `bias`. The share an attack is taken
+/// to win weights the user's own battles at 1, manually introduced records and unbiased
+/// spreadsheet battles (`統計 = TRUE`) at 1/2, and biased spreadsheet battles
+/// (`統計 = FALSE`) at 1/4 under `SheetBiasPolicy::Weighted` (or 0 otherwise).
+/// Of the same share, the one with more weighted battles comes first; then in the order
+/// given (the caller gives the newest first). An attack with no rated battle stands after
+/// those that have one.
+pub fn ranked_with(mut attacks: Vec<Tried>, bias: SheetBiasPolicy) -> Vec<Tried> {
+    /// Wins and battles in quarters: own=4, reported=2, sheet stats=2, sheet biased=1 or 0.
+    fn quarters(tried: &Tried, bias: SheetBiasPolicy) -> (u64, u64) {
         let told = tried
             .reported
             .map_or((0, 0), |told| (told.wins, told.battles));
+        let (sheet_wins, sheet_battles) = match &tried.sheet {
+            Some(sheet) => {
+                let (bw, bb) = match bias {
+                    SheetBiasPolicy::Weighted => (
+                        u64::from(sheet.biased_wins),
+                        u64::from(sheet.biased_battles),
+                    ),
+                    SheetBiasPolicy::ReferenceOnly | SheetBiasPolicy::Exclude => (0, 0),
+                };
+                (
+                    u64::from(sheet.stats_wins) * 2 + bw,
+                    u64::from(sheet.stats_battles) * 2 + bb,
+                )
+            }
+            None => (0, 0),
+        };
         (
-            u64::from(tried.wins) * 2 + u64::from(told.0),
-            u64::from(tried.battles) * 2 + u64::from(told.1),
+            u64::from(tried.wins) * 4 + u64::from(told.0) * 2 + sheet_wins,
+            u64::from(tried.battles) * 4 + u64::from(told.1) * 2 + sheet_battles,
         )
     }
     // Stable: those nothing tells apart stay as given.
     attacks.sort_by(|one, other| {
-        let ((wins, battles), (other_wins, other_battles)) = (halves(one), halves(other));
+        let ((wins, battles), (other_wins, other_battles)) =
+            (quarters(one, bias), quarters(other, bias));
         // The larger share first: wins / battles against the other's, without dividing.
-        // One with no battle is told apart from no other so, and stands last as the one
-        // with the fewest battles.
+        // One with no rated battle stands after rated ones; among unrated attacks,
+        // manually registered precedes sheet-only, then more biased wins first.
         (other_wins * battles)
             .cmp(&(wins * other_battles))
             .then(other_battles.cmp(&battles))
+            .then_with(|| {
+                if battles == 0 && other_battles == 0 {
+                    other.registered.cmp(&one.registered).then_with(|| {
+                        let bw = |t: &Tried| t.sheet.as_ref().map_or(0, |s| s.biased_wins);
+                        bw(other).cmp(&bw(one))
+                    })
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
     });
     attacks
 }
@@ -158,6 +230,8 @@ pub enum Ground {
     Trend,
     /// Only battles before those times tell it.
     Before,
+    /// Only external spreadsheet reference records tell it.
+    Sheet,
 }
 
 /// When a battle was: seconds since 1970, and the time of day in local time ("14:05").
@@ -192,6 +266,8 @@ pub struct Likely {
     pub mine_before: bool,
     /// Whether the user registered the defense by hand.
     pub registered: bool,
+    /// Number of reference battle rows in the imported spreadsheet with this defense.
+    pub sheet_count: u32,
     /// The attacks that won against it at least once, the best first: all of them, for
     /// the window to offer those the user can take (`view::offered`).
     pub attacks: Vec<Tried>,
@@ -324,6 +400,7 @@ struct Defended {
 fn likely(
     defended: &[Defended],
     registered: &[[i64; 3]],
+    sheet_defenses: &[([i64; 3], u32, i64)],
     (opponent, hidden): (Option<i64>, bool),
     me: Option<i64>,
     now: i64,
@@ -341,6 +418,8 @@ fn likely(
         lately: Vec<Option<i64>>,
         ever: Vec<Option<i64>>,
         registered: bool,
+        sheet_count: u32,
+        sheet_last: Option<i64>,
     }
     /// Where a defense is found, made if it is new.
     fn of(found: &mut Vec<Found>, rest: [i64; 3]) -> &mut Found {
@@ -355,6 +434,8 @@ fn likely(
                 lately: Vec::new(),
                 ever: Vec::new(),
                 registered: false,
+                sheet_count: 0,
+                sheet_last: None,
             });
             found.len() - 1
         });
@@ -369,6 +450,11 @@ fn likely(
     let mut found: Vec<Found> = Vec::new();
     for rest in registered {
         of(&mut found, *rest).registered = true;
+    }
+    for &(rest, count, last_id) in sheet_defenses {
+        let entry = of(&mut found, rest);
+        entry.sheet_count = count;
+        entry.sheet_last = Some(last_id);
     }
     for battle in defended {
         let found = of(&mut found, battle.rest);
@@ -417,8 +503,10 @@ fn likely(
                 (Ground::Registered, (players, last))
             } else if players > 0 {
                 (Ground::Trend, (players, last))
-            } else {
+            } else if theirs.is_some() || last.is_some() {
                 (Ground::Before, (0, theirs.max(last)))
+            } else {
+                (Ground::Sheet, (found.sheet_count, found.sheet_last))
             };
             let likely = Likely {
                 rest: found.rest,
@@ -430,6 +518,7 @@ fn likely(
                 mine,
                 mine_before: found.mine.is_some() && !mine,
                 registered: found.registered,
+                sheet_count: found.sheet_count,
                 attacks: Vec::new(),
             };
             (likely, order)
@@ -509,6 +598,33 @@ impl Store {
                 reported_wins INTEGER,
                 url TEXT,
                 UNIQUE ({every})
+            );
+            CREATE TABLE IF NOT EXISTS sheet_battles (
+                id INTEGER PRIMARY KEY,
+                imported_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+                source_url TEXT NOT NULL,
+                attacker_won INTEGER NOT NULL,
+                {slots}
+                video_url TEXT,
+                note TEXT,
+                version TEXT,
+                stats INTEGER NOT NULL,
+                fingerprint TEXT NOT NULL UNIQUE
+            );
+            CREATE INDEX IF NOT EXISTS idx_sheet_battles_front
+                ON sheet_battles (d1, dsp1, dsp2);
+            CREATE INDEX IF NOT EXISTS idx_sheet_battles_defense
+                ON sheet_battles (d1, d2, d3, d4, dsp1, dsp2);
+            CREATE TABLE IF NOT EXISTS sheet_sync (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                synced_at_epoch INTEGER NOT NULL,
+                synced_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+                source_url TEXT NOT NULL,
+                total INTEGER NOT NULL,
+                imported INTEGER NOT NULL,
+                duplicates INTEGER NOT NULL,
+                skipped INTEGER NOT NULL,
+                unresolved TEXT NOT NULL
             );",
             every = SLOTS.join(", ")
         ))?;
@@ -871,10 +987,21 @@ impl Store {
         most.optional()
     }
 
+    /// The attacks against a defense (D1 to D4, then the specials), using the default
+    /// spreadsheet bias policy.
+    pub fn attacks(&self, defense: [i64; 6]) -> rusqlite::Result<Vec<Tried>> {
+        self.attacks_with(defense, SheetBiasPolicy::default())
+    }
+
     /// The attacks against a defense (D1 to D4, then the specials): those of the battles
-    /// kept and those the user registered, the one likeliest to win first (see `ranked`);
-    /// of those `ranked` does not tell apart, the one fought or registered last first.
-    pub fn attacks(&self, mut defense: [i64; 6]) -> rusqlite::Result<Vec<Tried>> {
+    /// kept, those the user registered, and those from the imported spreadsheet under `bias`,
+    /// the one likeliest to win first (see `ranked_with`); of those `ranked_with` does not
+    /// tell apart, the one fought or registered last first.
+    pub fn attacks_with(
+        &self,
+        mut defense: [i64; 6],
+        bias: SheetBiasPolicy,
+    ) -> rusqlite::Result<Vec<Tried>> {
         defense[4..].sort_unstable();
         let against = "d1 = ?1 AND d2 = ?2 AND d3 = ?3 AND d4 = ?4 AND dsp1 = ?5 AND dsp2 = ?6";
         let team = |row: &rusqlite::Row<'_>| -> rusqlite::Result<[i64; 6]> {
@@ -898,6 +1025,7 @@ impl Store {
                     battles: row.get(7)?,
                     registered: false,
                     reported: None,
+                    sheet: None,
                 };
                 Ok((tried, (row.get(8)?, row.get(9)?)))
             })?
@@ -929,19 +1057,107 @@ impl Store {
                         battles: 0,
                         registered: true,
                         reported,
+                        sheet: None,
+                    };
+                    heard.push((tried, at));
+                }
+            }
+        }
+        // External spreadsheet reference rows for this defense.
+        let stats_filter = if bias == SheetBiasPolicy::Exclude {
+            " AND stats = 1"
+        } else {
+            ""
+        };
+        let mut sheet_stmt = self.0.prepare(&format!(
+            "SELECT a1, a2, a3, a4, asp1, asp2, attacker_won, stats, video_url, imported_at, id
+             FROM sheet_battles WHERE {against}{stats_filter}
+             ORDER BY attacker_won DESC, id DESC"
+        ))?;
+        let mut sheet_groups: Vec<([i64; 6], SheetRecord, (String, i64))> = Vec::new();
+        let sheet_rows = sheet_stmt.query_map(defense, |row| {
+            Ok((
+                team(row)?,
+                row.get::<_, bool>(6)?,
+                row.get::<_, bool>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                (row.get::<_, String>(9)?, row.get::<_, i64>(10)?),
+            ))
+        })?;
+        for item in sheet_rows {
+            let (attack, won, stats, video_url, at) = item?;
+            let pos = sheet_groups
+                .iter()
+                .position(|(known, _, _)| *known == attack)
+                .unwrap_or_else(|| {
+                    sheet_groups.push((attack, SheetRecord::default(), at.clone()));
+                    sheet_groups.len() - 1
+                });
+            let (_, record, last) = &mut sheet_groups[pos];
+            if stats {
+                record.stats_battles = record.stats_battles.saturating_add(1);
+                if won {
+                    record.stats_wins = record.stats_wins.saturating_add(1);
+                }
+            } else {
+                record.biased_battles = record.biased_battles.saturating_add(1);
+                if won {
+                    record.biased_wins = record.biased_wins.saturating_add(1);
+                }
+            }
+            if let Some(url) = video_url
+                && source::of_web(&url)
+                && record.video_urls.len() < 5
+                && !record.video_urls.contains(&url)
+            {
+                record.video_urls.push(url);
+            }
+            if at > *last {
+                *last = at;
+            }
+        }
+        for (attack, record, at) in sheet_groups {
+            let known = heard.iter_mut().find(|(tried, _)| tried.attack == attack);
+            match known {
+                Some((tried, _)) => {
+                    tried.sheet = Some(record);
+                }
+                None => {
+                    let tried = Tried {
+                        attack,
+                        wins: 0,
+                        battles: 0,
+                        registered: false,
+                        reported: None,
+                        sheet: Some(record),
                     };
                     heard.push((tried, at));
                 }
             }
         }
         heard.sort_by(|(_, one), (_, other)| other.cmp(one));
-        Ok(ranked(heard.into_iter().map(|(tried, _)| tried).collect()))
+        Ok(ranked_with(
+            heard.into_iter().map(|(tried, _)| tried).collect(),
+            bias,
+        ))
     }
 
-    /// What the records say against a front at the time `now` (seconds since 1970): the
-    /// defenses that may stand behind it (see `likely`), each with the attacks that won
-    /// against it.
+    /// What the records say against a front at the time `now` (seconds since 1970), using
+    /// the default spreadsheet bias policy.
     pub fn counsel(&self, front: &Front, opponent: Who<'_>, now: i64) -> rusqlite::Result<Counsel> {
+        self.counsel_with(front, opponent, now, SheetBiasPolicy::default())
+    }
+
+    /// What the records say against a front at the time `now` (seconds since 1970) under
+    /// `bias`: the defenses that may stand behind it (see `likely`), each with the attacks
+    /// that won against it.
+    pub fn counsel_with(
+        &self,
+        front: &Front,
+        opponent: Who<'_>,
+        now: i64,
+        bias: SheetBiasPolicy,
+    ) -> rusqlite::Result<Counsel> {
         let opponent = match opponent {
             Who::Named(plate) => (self.known(plate)?, false),
             // One who took the word for a name is known by it as any other player: the
@@ -985,16 +1201,186 @@ impl Store {
                 Ok([row.get(0)?, row.get(1)?, row.get(2)?])
             })?
             .collect::<rusqlite::Result<_>>()?;
-        let mut likely = likely(&defended, &registered, opponent, self.me()?, now);
+        // The defenses recorded in the imported spreadsheet behind the same front.
+        let stats_filter = if bias == SheetBiasPolicy::Exclude {
+            " AND stats = 1"
+        } else {
+            ""
+        };
+        let mut sheet_defenses_stmt = self.0.prepare(&format!(
+            "SELECT d2, d3, d4, COUNT(*), MAX(id) FROM sheet_battles
+             WHERE d1 = ?1 AND dsp1 = ?2 AND dsp2 = ?3{stats_filter}
+             GROUP BY d2, d3, d4"
+        ))?;
+        let sheet_defenses: Vec<([i64; 3], u32, i64)> = sheet_defenses_stmt
+            .query_map([front.first, specials[0], specials[1]], |row| {
+                Ok((
+                    [row.get(0)?, row.get(1)?, row.get(2)?],
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut likely = likely(
+            &defended,
+            &registered,
+            &sheet_defenses,
+            opponent,
+            self.me()?,
+            now,
+        );
         likely.truncate(SHOWN);
         for defense in &mut likely {
             let [second, third, fourth] = defense.rest;
             let [left, right] = specials;
-            let mut tried = self.attacks([front.first, second, third, fourth, left, right])?;
-            tried.retain(|tried| tried.wins > 0 || tried.registered);
+            let mut tried =
+                self.attacks_with([front.first, second, third, fourth, left, right], bias)?;
+            tried.retain(|tried| {
+                tried.wins > 0
+                    || tried.registered
+                    || tried.sheet.as_ref().is_some_and(|s| s.total_wins() > 0)
+            });
             defense.attacks = tried;
         }
         Ok(Counsel { likely })
+    }
+
+    /// Imports parsed spreadsheet rows into `sheet_battles` (deduplicating against existing
+    /// rows and pruning rows removed upstream or from another `source_url`) and records the
+    /// sync summary in `sheet_sync`.
+    pub fn import_sheet_battles(
+        &self,
+        source_url: &str,
+        parsed: &ParseResult,
+        now_epoch: i64,
+    ) -> rusqlite::Result<SheetSyncReport> {
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM sheet_battles WHERE source_url != ?1",
+            [source_url],
+        )?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS _sheet_seen (fp TEXT PRIMARY KEY);
+             DELETE FROM _sheet_seen;",
+        )?;
+        let insert_sql = format!(
+            "INSERT OR IGNORE INTO sheet_battles (
+                 source_url, attacker_won, {}, video_url, note, version, stats, fingerprint
+             ) VALUES ({})",
+            SLOTS.join(", "),
+            marks(19)
+        );
+        let mut insert_stmt = tx.prepare(&insert_sql)?;
+        let mut seen_stmt = tx.prepare("INSERT OR IGNORE INTO _sheet_seen (fp) VALUES (?1)")?;
+        let mut imported: u32 = 0;
+        let mut db_duplicates: u32 = 0;
+        for battle in &parsed.battles {
+            seen_stmt.execute([&battle.fingerprint])?;
+            let teams = both(battle.attack, battle.defense);
+            let mut values: Vec<Value> = Vec::with_capacity(19);
+            values.push(source_url.to_owned().into());
+            values.push(battle.attacker_won.into());
+            values.extend(teams.map(Value::from));
+            values.push(battle.video_url.clone().into());
+            values.push(battle.note.clone().into());
+            values.push(battle.version.clone().into());
+            values.push(battle.stats.into());
+            values.push(battle.fingerprint.clone().into());
+            let changed = insert_stmt.execute(params_from_iter(values))?;
+            if changed > 0 {
+                imported = imported.saturating_add(1);
+            } else {
+                db_duplicates = db_duplicates.saturating_add(1);
+            }
+        }
+        drop(insert_stmt);
+        drop(seen_stmt);
+        tx.execute(
+            "DELETE FROM sheet_battles
+             WHERE source_url = ?1 AND fingerprint NOT IN (SELECT fp FROM _sheet_seen)",
+            [source_url],
+        )?;
+        let total: u32 =
+            tx.query_row("SELECT COUNT(*) FROM sheet_battles", [], |row| row.get(0))?;
+        let duplicates = parsed.duplicates.saturating_add(db_duplicates);
+        let unresolved_json =
+            serde_json::to_string(&parsed.unresolved).unwrap_or_else(|_| "[]".to_owned());
+        tx.execute(
+            "INSERT INTO sheet_sync (
+                 id, synced_at_epoch, synced_at, source_url, total, imported, duplicates, skipped,
+                 unresolved
+             ) VALUES (1, ?1, datetime('now', 'localtime'), ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (id) DO UPDATE SET
+                 synced_at_epoch = excluded.synced_at_epoch,
+                 synced_at = excluded.synced_at,
+                 source_url = excluded.source_url,
+                 total = excluded.total,
+                 imported = excluded.imported,
+                 duplicates = excluded.duplicates,
+                 skipped = excluded.skipped,
+                 unresolved = excluded.unresolved",
+            rusqlite::params![
+                now_epoch,
+                source_url,
+                total,
+                imported,
+                duplicates,
+                parsed.skipped,
+                unresolved_json
+            ],
+        )?;
+        let synced_at: String =
+            tx.query_row("SELECT synced_at FROM sheet_sync WHERE id = 1", [], |row| {
+                row.get(0)
+            })?;
+        tx.commit()?;
+        Ok(SheetSyncReport {
+            synced_at_epoch: now_epoch,
+            synced_at,
+            source_url: source_url.to_owned(),
+            total,
+            imported,
+            duplicates,
+            skipped: parsed.skipped,
+            unresolved: parsed.unresolved.clone(),
+        })
+    }
+
+    /// Returns the last recorded spreadsheet sync report, if any.
+    pub fn sheet_sync(&self) -> rusqlite::Result<Option<SheetSyncReport>> {
+        self.0
+            .query_row(
+                "SELECT synced_at_epoch, synced_at, source_url, total, imported, duplicates,
+                        skipped, unresolved
+                 FROM sheet_sync WHERE id = 1",
+                [],
+                |row| {
+                    let unresolved_json: String = row.get(7)?;
+                    let unresolved =
+                        serde_json::from_str::<Vec<String>>(&unresolved_json).unwrap_or_default();
+                    Ok(SheetSyncReport {
+                        synced_at_epoch: row.get(0)?,
+                        synced_at: row.get(1)?,
+                        source_url: row.get(2)?,
+                        total: row.get(3)?,
+                        imported: row.get(4)?,
+                        duplicates: row.get(5)?,
+                        skipped: row.get(6)?,
+                        unresolved,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    /// Removes all imported spreadsheet battles and the recorded sync report.
+    pub fn clear_sheet_battles(&self) -> rusqlite::Result<()> {
+        self.0.execute_batch(
+            "BEGIN;
+             DELETE FROM sheet_battles;
+             DELETE FROM sheet_sync;
+             COMMIT;",
+        )
     }
 
     /// The students the user sorted into tiers, each with its tier, by id. A number no
@@ -2129,6 +2515,7 @@ mod tests {
             battles: 0,
             registered: true,
             reported: None,
+            sheet: None,
         };
         assert_eq!(likely.attacks, [told]);
         // Another front does not see it.
@@ -2321,6 +2708,7 @@ mod tests {
             battles: own.1,
             registered,
             reported: told.and_then(|(wins, battles)| Reported::new(battles, wins)),
+            sheet: None,
         }
     }
 
@@ -3311,5 +3699,106 @@ mod tests {
         let ids: Vec<i64> = kept.iter().map(|b| b.id).collect();
         assert_eq!(ids, vec![id_def2, id_def1]);
         assert!(!ids.contains(&id_atk1));
+    }
+
+    #[test]
+    fn sheet_battles_import_deduplicates_prunes_and_integrates_with_bias_policies() {
+        use crate::sheet::{ParseResult, SheetBattle, SheetBiasPolicy};
+
+        let store = store();
+        let url = "https://docs.google.com/spreadsheets/d/test/edit?gid=1";
+        let def = [20000, 20001, 20002, 20003, 20004, 20005];
+        let atk_stats = [10001, 10002, 10003, 10004, 20010, 20011];
+        let atk_biased = [10011, 10012, 10013, 10014, 20010, 20011];
+        let atk_loss = [10021, 10022, 10023, 10024, 20010, 20011];
+
+        let mk = |attack, attacker_won, stats, video: Option<&str>, fp: &str| SheetBattle {
+            attack,
+            defense: def,
+            attacker_won,
+            video_url: video.map(str::to_owned),
+            note: None,
+            version: Some("v1".to_owned()),
+            stats,
+            fingerprint: fp.to_owned(),
+        };
+
+        let parsed = ParseResult {
+            battles: vec![
+                mk(atk_stats, true, true, Some("https://youtu.be/s1"), "fp1"),
+                mk(atk_stats, false, true, Some("https://youtu.be/s2"), "fp2"),
+                mk(atk_biased, true, false, Some("https://youtu.be/b1"), "fp3"),
+                mk(atk_biased, true, false, Some("https://youtu.be/b2"), "fp4"),
+                mk(atk_loss, false, true, Some("https://youtu.be/l1"), "fp5"),
+            ],
+            duplicates: 1,
+            skipped: 2,
+            unresolved: vec!["不明生徒".to_owned()],
+        };
+
+        let first = store.import_sheet_battles(url, &parsed, 1_000).unwrap();
+        assert_eq!(first.total, 5);
+        assert_eq!(first.imported, 5);
+        assert_eq!(first.duplicates, 1);
+        assert_eq!(first.skipped, 2);
+        assert_eq!(first.unresolved, vec!["不明生徒"]);
+        assert_eq!(store.sheet_sync().unwrap(), Some(first));
+        // Sheet battles never pollute user's own `battles` or `registered`.
+        assert!(store.battles().unwrap().is_empty());
+        assert!(store.registered().unwrap().is_empty());
+
+        // Re-importing the same data counts all DB rows as duplicates.
+        let again = store.import_sheet_battles(url, &parsed, 2_000).unwrap();
+        assert_eq!(again.total, 5);
+        assert_eq!(again.imported, 0);
+        assert_eq!(again.duplicates, 6);
+
+        // Counsel under ReferenceOnly (default):
+        // - Defense appears under Ground::Sheet with sheet_count = 5.
+        // - atk_stats (1/2 = 50% unbiased) ranks BEFORE atk_biased (2/2 biased, 0 weight).
+        // - atk_loss (0 wins) is excluded.
+        let ref_only = store
+            .counsel_with(&FRONT, Who::Untold, NOW, SheetBiasPolicy::ReferenceOnly)
+            .unwrap();
+        assert_eq!(ref_only.likely.len(), 1);
+        let d = &ref_only.likely[0];
+        assert_eq!(d.ground, Ground::Sheet);
+        assert_eq!(d.sheet_count, 5);
+        assert_eq!(d.attacks.len(), 2);
+        assert_eq!(d.attacks[0].attack, atk_stats);
+        assert_eq!(d.attacks[1].attack, atk_biased);
+        let rec0 = d.attacks[0].sheet.as_ref().unwrap();
+        assert_eq!((rec0.stats_battles, rec0.stats_wins), (2, 1));
+        assert_eq!(rec0.video_urls[0], "https://youtu.be/s1");
+        let rec1 = d.attacks[1].sheet.as_ref().unwrap();
+        assert_eq!((rec1.biased_battles, rec1.biased_wins), (2, 2));
+
+        // Counsel under Weighted:
+        // - atk_biased (2/2 at 1/4 weight = 100% share) now ranks BEFORE atk_stats (50% share).
+        let weighted = store
+            .counsel_with(&FRONT, Who::Untold, NOW, SheetBiasPolicy::Weighted)
+            .unwrap();
+        assert_eq!(weighted.likely[0].attacks[0].attack, atk_biased);
+        assert_eq!(weighted.likely[0].attacks[1].attack, atk_stats);
+
+        // Counsel under Exclude:
+        // - stats=FALSE rows are completely excluded (sheet_count = 3, only atk_stats offered).
+        let excluded = store
+            .counsel_with(&FRONT, Who::Untold, NOW, SheetBiasPolicy::Exclude)
+            .unwrap();
+        assert_eq!(excluded.likely[0].sheet_count, 3);
+        assert_eq!(excluded.likely[0].attacks.len(), 1);
+        assert_eq!(excluded.likely[0].attacks[0].attack, atk_stats);
+
+        // Clear removes all sheet rows and sync report.
+        store.clear_sheet_battles().unwrap();
+        assert_eq!(store.sheet_sync().unwrap(), None);
+        assert!(
+            store
+                .counsel_with(&FRONT, Who::Untold, NOW, SheetBiasPolicy::ReferenceOnly)
+                .unwrap()
+                .likely
+                .is_empty()
+        );
     }
 }

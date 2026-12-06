@@ -19,6 +19,7 @@ use bluearchive_rio::{
     history::Reader,
     mcp,
     opponent::{self, Front},
+    settings::Settings,
     store::{Counsel, Kept, Player, Store, Who},
     students, view, watch,
 };
@@ -209,6 +210,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             Ok(())
         }
         ["predict", paths @ ..] if !paths.is_empty() => {
+            let places = bluearchive_rio::app::places()?;
+            let settings = Settings::load(&places.settings);
             let (reader, store, names) = (Reader::new(), Store::open(&database()?)?, names());
             let held = held();
             let barred = store.barred()?;
@@ -219,7 +222,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                     Some(front) => {
                         let name = opponent::name(&screen);
                         let now = watch::clock();
-                        let counsel = store.counsel(&front, Who::of(name.as_ref()), now)?;
+                        let counsel = store.counsel_with(
+                            &front,
+                            Who::of(name.as_ref()),
+                            now,
+                            settings.sheet_bias,
+                        )?;
                         let told = foretell(&front, &counsel, held.as_deref(), &barred, &names);
                         println!("{path}: {told}");
                     }
@@ -313,6 +321,7 @@ mod tests {
             mine: false,
             mine_before: false,
             registered: false,
+            sheet_count: 0,
             attacks,
         };
         let won = Tried {
@@ -321,6 +330,7 @@ mod tests {
             battles: 3,
             registered: false,
             reported: None,
+            sheet: None,
         };
         // The best attack needs トキ, whom the user barred, and one not held.
         let better = Tried {
@@ -329,6 +339,7 @@ mod tests {
             battles: 1,
             registered: false,
             reported: None,
+            sheet: None,
         };
         // One the user registered, with the record it was introduced with.
         let told = Tried {
@@ -337,6 +348,7 @@ mod tests {
             battles: 0,
             registered: true,
             reported: Reported::new(20, 18),
+            sheet: None,
         };
         let held: Vec<i64> = (1..10).collect();
         let counsel = Counsel {

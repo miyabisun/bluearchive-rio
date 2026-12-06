@@ -3,10 +3,10 @@
 //! changes the snapshot and signals it, and the window takes a copy on every signal.
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
 };
 
@@ -15,8 +15,10 @@ use futures::channel::mpsc::UnboundedSender;
 use crate::{
     defense::DefenseBattle,
     live::LiveState,
+    settings::Settings,
+    sheet::{self, SheetBiasPolicy, StudentResolver},
     source::Source,
-    store::{Amended, Kept, Registered, Store, Who},
+    store::{Amended, Kept, Registered, SheetSyncReport, Store, Who},
     tier::Tier,
     update,
     watch::{self, Choice, Opponent, Status, Update},
@@ -136,20 +138,90 @@ pub struct Core {
     pub places: Places,
     paused: Arc<AtomicBool>,
     chosen: Arc<Mutex<Option<Choice>>>,
+    sheet_bias: Arc<AtomicU8>,
     live: LiveState,
     changed: UnboundedSender<()>,
 }
 
 impl Core {
     pub fn new(places: Places, changed: UnboundedSender<()>) -> Self {
+        let initial_bias = Settings::load(&places.settings).sheet_bias;
         Self {
             latest: Mutex::new(Arc::new(Snapshot::starting())),
             places,
             paused: Arc::new(AtomicBool::new(false)),
             chosen: Arc::default(),
+            sheet_bias: Arc::new(AtomicU8::new(initial_bias.to_u8())),
             live: LiveState::new(),
             changed,
         }
+    }
+
+    /// Current policy for handling `統計 = FALSE` spreadsheet rows in counsel.
+    pub fn sheet_bias(&self) -> SheetBiasPolicy {
+        SheetBiasPolicy::from_u8(self.sheet_bias.load(Ordering::Relaxed))
+    }
+
+    /// Updates the spreadsheet bias policy and refreshes counsel for any recognized opponent.
+    pub fn set_sheet_bias(&self, bias: SheetBiasPolicy) -> Result<(), String> {
+        self.sheet_bias.store(bias.to_u8(), Ordering::Relaxed);
+        if self.snapshot().opponent.is_none() {
+            return Ok(());
+        }
+        let store = Store::open(&self.places.database).map_err(not_kept)?;
+        self.counsel_anew(&store)
+    }
+
+    /// Returns the most recent spreadsheet sync report recorded in SQLite, if any.
+    pub fn sheet_sync(&self) -> Result<Option<SheetSyncReport>, String> {
+        if !self.places.database.exists() {
+            return Ok(None);
+        }
+        let store = Store::open(&self.places.database)
+            .map_err(|e| format!("スプレッドシートの取込状況を読めません: {e}"))?;
+        store
+            .sheet_sync()
+            .map_err(|e| format!("スプレッドシートの取込状況を読めません: {e}"))
+    }
+
+    /// Parses CSV text from `source_url` (with optional external alias CSV override), stores
+    /// validated battles in `sheet_battles`, and refreshes counsel for any shown opponent.
+    pub fn import_sheet_csv(
+        &self,
+        source_url: &str,
+        csv_text: &str,
+        alias_csv_path: Option<&str>,
+    ) -> Result<SheetSyncReport, String> {
+        let mut resolver = StudentResolver::from_students(crate::cached_students());
+        if let Some(path) = alias_csv_path
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        {
+            resolver.apply_alias_file(Path::new(path))?;
+        }
+        let parsed = sheet::parse_sheet(csv_text, &resolver)?;
+        if let Some(dir) = self.places.database.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("データベースのフォルダを作れません: {e}"))?;
+        }
+        let fail = |e: rusqlite::Error| format!("スプレッドシートを保存できません: {e}");
+        let store = Store::open(&self.places.database).map_err(fail)?;
+        let report = store
+            .import_sheet_battles(source_url, &parsed, watch::clock())
+            .map_err(fail)?;
+        self.counsel_anew(&store)?;
+        Ok(report)
+    }
+
+    /// Removes all imported spreadsheet battles and refreshes counsel for any shown opponent.
+    pub fn clear_sheet_data(&self) -> Result<(), String> {
+        if !self.places.database.exists() {
+            return Ok(());
+        }
+        let fail = |e: rusqlite::Error| format!("スプレッドシートの記録を消せません: {e}");
+        let store = Store::open(&self.places.database).map_err(fail)?;
+        store.clear_sheet_battles().map_err(fail)?;
+        self.counsel_anew(&store)
     }
 
     /// Shared live observation handle for on-demand MCP state and screenshot queries.
@@ -296,7 +368,9 @@ impl Core {
             return Ok(());
         };
         let (front, who) = (opponent.front, Who::of(opponent.name.as_ref()));
-        opponent.counsel = (store.counsel(&front, who, watch::clock())).map_err(not_kept)?;
+        opponent.counsel = store
+            .counsel_with(&front, who, watch::clock(), self.sheet_bias())
+            .map_err(not_kept)?;
         self.live.set_opponent(Some(&opponent));
         self.update(|snapshot| snapshot.opponent = Some(opponent));
         Ok(())
@@ -317,6 +391,7 @@ impl Core {
             self.places.database.clone(),
             self.paused.clone(),
             self.chosen.clone(),
+            self.sheet_bias.clone(),
             self.live.clone(),
             move |status, update| {
                 if let Some(core) = core.upgrade() {

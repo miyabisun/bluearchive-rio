@@ -879,6 +879,7 @@ pub(crate) fn ground_str(ground: Ground) -> &'static str {
         Ground::Registered => "registered",
         Ground::Trend => "trend",
         Ground::Before => "before",
+        Ground::Sheet => "sheet",
     }
 }
 

@@ -147,6 +147,7 @@ fn opponent() -> Opponent {
         battles,
         registered: false,
         reported: None,
+        sheet: None,
     };
     let own = Likely {
         rest: BEHIND[0],
@@ -158,6 +159,7 @@ fn opponent() -> Opponent {
         mine: false,
         mine_before: false,
         registered: false,
+        sheet_count: 0,
         attacks: vec![tried(ATTACKS[0], 2, 3), tried(ATTACKS[1], 1, 2)],
     };
     let others = Likely {
@@ -170,6 +172,7 @@ fn opponent() -> Opponent {
         mine: true,
         mine_before: false,
         registered: false,
+        sheet_count: 0,
         attacks: Vec::new(),
     };
     Opponent {
@@ -2016,6 +2019,7 @@ fn an_attack_registered_is_offered_beside_the_five_with_what_was_told_of_it(
             battles: 1,
             registered,
             reported: registered.then(|| Reported::new(20, 18)).flatten(),
+            sheet: None,
         };
         let firsts = [10005, 10000, 10045, 13000, 13002, 16017];
         let mut attacks: Vec<Tried> = firsts.map(|first| tried(first, false)).into();
@@ -2417,4 +2421,172 @@ fn defense_research_handles_empty_period_and_live_refresh(cx: &mut TestAppContex
     assert!(shows(vcx, "計 1戦"));
     assert!(shows(vcx, "防衛 0勝"));
     assert!(shows(vcx, "1敗"));
+}
+
+#[gpui::test]
+fn match_tab_shows_sheet_reference_candidates_and_video_links_without_selecting_attack(
+    cx: &mut TestAppContext,
+) {
+    use crate::store::SheetRecord;
+
+    let (_, core, vcx) = open(cx);
+    set(&core, vcx, |snapshot| {
+        let mut opp = opponent();
+        opp.counsel.likely = vec![Likely {
+            rest: BEHIND[0],
+            ground: Ground::Sheet,
+            again: None,
+            their_last: None,
+            others: 0,
+            others_before: 0,
+            mine: false,
+            mine_before: false,
+            registered: false,
+            sheet_count: 3,
+            attacks: vec![
+                Tried {
+                    attack: ATTACKS[0],
+                    wins: 0,
+                    battles: 0,
+                    registered: false,
+                    reported: None,
+                    sheet: Some(SheetRecord {
+                        stats_battles: 3,
+                        stats_wins: 2,
+                        biased_battles: 0,
+                        biased_wins: 0,
+                        video_urls: vec!["https://youtu.be/example1".to_owned()],
+                    }),
+                },
+                Tried {
+                    attack: ATTACKS[1],
+                    wins: 0,
+                    battles: 0,
+                    registered: false,
+                    reported: None,
+                    sheet: Some(SheetRecord {
+                        stats_battles: 0,
+                        stats_wins: 0,
+                        biased_battles: 1,
+                        biased_wins: 1,
+                        video_urls: Vec::new(),
+                    }),
+                },
+            ],
+        }];
+        // Bar トキ (10062), who stands in ATTACKS[1]: excluded just like user battles.
+        snapshot.barred = vec![10062];
+        snapshot.opponent = Some(opp);
+    });
+
+    assert!(shows(vcx, "スプレッドシートの参考編成"));
+    assert!(shows(vcx, "シート 3件"));
+    assert!(shows(vcx, "シート 3戦2勝"));
+    assert!(shows(vcx, "シート参考 1戦1勝（偏りあり）"));
+    assert!(has(vcx, "video:attack-0-0:0"));
+    assert!(has(vcx, "excluded:attack-0-1"));
+
+    // Clicking the video link must NOT toggle attack selection.
+    click(vcx, "video:attack-0-0:0");
+    assert_eq!(core.chosen(), None);
+
+    // Clicking the attack row itself still selects it.
+    click(vcx, "candidate:attack-0-0");
+    assert_eq!(core.chosen(), choice(BEHIND[0], Some(ATTACKS[0])));
+}
+
+#[gpui::test]
+fn settings_sheet_sync_bias_policy_and_clear_work_offline(cx: &mut TestAppContext) {
+    use super::SheetFetcher;
+    use crate::sheet::SheetBiasPolicy;
+
+    fn mock_fetch(_url: &str) -> Result<String, String> {
+        let header = "A1,A2,A3,A4,D1,D2,D3,D4,A勝利,A勝利,A1,A2,A3,A4,A5,A6,D1,D2,D3,D4,D5,D6,動画,備考,推定バージョン,(準備中),統計";
+        // Defense: FRONT (ユウカ 13010 + イロハ 20016 / ドミチル 20053) + BEHIND[0] (マリナ 10037, トキ 10062, イオリ 10006)
+        let row_stats = ",,,,,,,,✅,TRUE,ホシノ,マリナ,ミカ,イオリ,イロハ,アコ,ユウカ,マリナ,トキ,イオリ,イロハ,ドミチル,https://youtu.be/ok1,,v1,,TRUE";
+        let row_biased = ",,,,,,,,✅,TRUE,アル,マリナ,ミカ,イオリ,イロハ,アコ,ユウカ,マリナ,トキ,イオリ,イロハ,ドミチル,https://youtu.be/b1,,v1,,FALSE";
+        let row_unknown = ",,,,,,,,✅,TRUE,未実装生徒,マリナ,ミカ,イオリ,イロハ,アコ,ユウカ,マリナ,トキ,イオリ,イロハ,ドミチル,,,,TRUE";
+        Ok([header, row_stats, row_biased, row_unknown].join("\n"))
+    }
+
+    let (rio, core, vcx) = open(cx);
+    rio.update(vcx, |this, _| {
+        this.sheet_fetcher = SheetFetcher { fetch: mock_fetch };
+    });
+    // Place an opponent with empty counsel so we can observe live refresh on sync & bias toggle.
+    set(&core, vcx, |snapshot| {
+        let mut opp = opponent();
+        opp.counsel = Counsel { likely: Vec::new() };
+        snapshot.opponent = Some(opp);
+    });
+
+    click(vcx, "settings-button");
+    assert!(shows(vcx, "参考スプレッドシート"));
+    click(vcx, "sheet-sync");
+    vcx.run_until_parked();
+
+    assert!(has(vcx, "sheet-report"));
+    assert!(shows(vcx, "未解決の表記（1種）: 未実装生徒"));
+    // Opponent counsel was refreshed with both sheet attacks (stats + biased under ReferenceOnly).
+    let counsel = core.snapshot().opponent.unwrap().counsel;
+    assert_eq!(counsel.likely.len(), 1);
+    assert_eq!(counsel.likely[0].ground, Ground::Sheet);
+    assert_eq!(counsel.likely[0].attacks.len(), 2);
+
+    // Switching bias policy to Exclude hides the stats=FALSE row immediately and saves settings.
+    click(vcx, "choice-sheet-bias-2");
+    assert_eq!(
+        Settings::load(&core.places.settings).sheet_bias,
+        SheetBiasPolicy::Exclude
+    );
+    let counsel = core.snapshot().opponent.unwrap().counsel;
+    assert_eq!(counsel.likely[0].attacks.len(), 1);
+
+    // Clearing the sheet URL removes sheet rows and saves sheet_url: null.
+    click(vcx, "sheet-clear");
+    assert_eq!(Settings::load(&core.places.settings).sheet_url, None);
+    assert!(!has(vcx, "sheet-report"));
+    assert!(core.snapshot().opponent.unwrap().counsel.likely.is_empty());
+
+    // Resetting restores the default URL.
+    click(vcx, "sheet-default");
+    assert_eq!(
+        Settings::load(&core.places.settings).sheet_url.as_deref(),
+        Some(crate::sheet::DEFAULT_URL)
+    );
+}
+
+#[gpui::test]
+fn startup_auto_sync_runs_once_when_needed_and_skips_when_recent(cx: &mut TestAppContext) {
+    use super::SheetFetcher;
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn counting_fetch(_url: &str) -> Result<String, String> {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        let header = "A1,A2,A3,A4,D1,D2,D3,D4,A勝利,A勝利,A1,A2,A3,A4,A5,A6,D1,D2,D3,D4,D5,D6,動画,備考,推定バージョン,(準備中),統計";
+        let row = ",,,,,,,,✅,TRUE,ホシノ,マリナ,ミカ,イオリ,イロハ,アコ,ユウカ,マリナ,トキ,イオリ,イロハ,ドミチル,https://youtu.be/auto,,v1,,TRUE";
+        Ok([header, row].join("\n"))
+    }
+
+    CALLS.store(0, Ordering::Relaxed);
+    let (rio, _, vcx) = open(cx);
+    rio.update(vcx, |this, cx| {
+        this.sheet_fetcher = SheetFetcher {
+            fetch: counting_fetch,
+        };
+        this.maybe_auto_sync(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1, "first start syncs once");
+
+    // Calling maybe_auto_sync again right away skips because the last sync is recent.
+    rio.update(vcx, |this, cx| {
+        this.maybe_auto_sync(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        CALLS.load(Ordering::Relaxed),
+        1,
+        "recent sync is not repeated"
+    );
 }

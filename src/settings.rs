@@ -6,6 +6,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::sheet::{self, SheetBiasPolicy};
+
 /// The theme: light, dark, or the OS's (自動, the default).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,11 +38,29 @@ pub struct Placement {
     pub height: i32,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeChoice,
     pub window: Option<Placement>,
+    /// Public spreadsheet URL to import reference battles from; `None` disables sheet sync.
+    pub sheet_url: Option<String>,
+    /// Optional local CSV path (`正式名,略称`) extending or overriding student nicknames.
+    pub sheet_alias_csv: Option<String>,
+    /// How `統計 = FALSE` (win-only biased) spreadsheet rows are handled in counsel.
+    pub sheet_bias: SheetBiasPolicy,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeChoice::default(),
+            window: None,
+            sheet_url: Some(sheet::DEFAULT_URL.to_owned()),
+            sheet_alias_csv: None,
+            sheet_bias: SheetBiasPolicy::default(),
+        }
+    }
 }
 
 impl Settings {
@@ -57,6 +77,33 @@ impl Settings {
             settings.window = Placement::deserialize(window.clone())
                 .ok()
                 .filter(|placement| placement.width > 0 && placement.height > 0);
+        }
+        if let Some(url) = fields.get("sheet_url") {
+            match url {
+                serde_json::Value::Null => settings.sheet_url = None,
+                serde_json::Value::String(text) => {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        settings.sheet_url = None;
+                    } else if sheet::export_url(trimmed).is_ok() {
+                        settings.sheet_url = Some(trimmed.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(path) = fields.get("sheet_alias_csv") {
+            match path {
+                serde_json::Value::Null => settings.sheet_alias_csv = None,
+                serde_json::Value::String(text) => {
+                    let trimmed = text.trim();
+                    settings.sheet_alias_csv = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                }
+                _ => {}
+            }
+        }
+        if let Some(bias) = fields.get("sheet_bias") {
+            settings.sheet_bias = SheetBiasPolicy::deserialize(bias.clone()).unwrap_or_default();
         }
         settings
     }
@@ -83,6 +130,7 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::{Placement, Settings, ThemeChoice};
+    use crate::sheet::{DEFAULT_URL, SheetBiasPolicy};
 
     #[test]
     fn what_was_chosen_comes_back() {
@@ -99,9 +147,21 @@ mod tests {
                 width: 720,
                 height: 820,
             }),
+            sheet_url: Some("https://example.com/pvp.csv".to_owned()),
+            sheet_alias_csv: Some("C:\\data\\aliases.csv".to_owned()),
+            sheet_bias: SheetBiasPolicy::Weighted,
         };
         chosen.save(&path).unwrap();
         assert_eq!(Settings::load(&path), chosen);
+        // Clearing sheet_url to None persists as null and reloads as None (not DEFAULT_URL).
+        let cleared = Settings {
+            sheet_url: None,
+            sheet_alias_csv: None,
+            sheet_bias: SheetBiasPolicy::Exclude,
+            ..chosen
+        };
+        cleared.save(&path).unwrap();
+        assert_eq!(Settings::load(&path), cleared);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -115,5 +175,15 @@ mod tests {
             ThemeChoice::Dark,
             "a field of a later version is passed over"
         );
+        // Invalid sheet_url falls back to default, while explicit null disables it.
+        assert_eq!(
+            Settings::parse(r#"{"sheet_url": "file:///C:/a.csv", "sheet_bias": "bad"}"#),
+            Settings {
+                sheet_url: Some(DEFAULT_URL.to_owned()),
+                sheet_bias: SheetBiasPolicy::ReferenceOnly,
+                ..Settings::default()
+            }
+        );
+        assert_eq!(Settings::parse(r#"{"sheet_url": null}"#).sheet_url, None);
     }
 }
