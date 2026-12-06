@@ -492,8 +492,222 @@ impl FrameResync {
     }
 }
 
+/// Active target-screen frame interval cap (`34ms`, ~29.4fps <= 30fps).
+pub const ACTIVE_INTERVAL: Duration = Duration::from_millis(34);
+/// Sustained-static target-screen frame interval (`150ms`, ~6.7fps).
+pub const STATIC_INTERVAL: Duration = Duration::from_millis(150);
+/// Non-target screen (`ReadScreen::Other`) frame interval (`180ms`, ~5.6fps).
+pub const OTHER_INTERVAL: Duration = Duration::from_millis(180);
+/// Background window (`!in_front`) frame interval (`220ms`, ~4.5fps).
+pub const BACKGROUND_INTERVAL: Duration = Duration::from_millis(220);
+
+/// Duration a settled target screen must stay unchanged before stepping down to `Static`.
+pub const STATIC_HOLD: Duration = Duration::from_millis(750);
+/// Minimum consecutive unchanged frames before stepping down to `Static`.
+pub const STATIC_MIN_UNCHANGED_FRAMES: u32 = 4;
+/// Hysteresis window before stepping down to `Other` after leaving a target screen or
+/// waking on a static `Other` transition.
+pub const OTHER_HOLD: Duration = Duration::from_millis(300);
+/// Minimum consecutive `Other` frames before stepping down to `Other`.
+pub const OTHER_MIN_FRAMES: u32 = 3;
+
+/// Adaptive capture pacing modes ordered from highest to lowest frame cadence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaceMode {
+    /// Target screen (`Record`, `List`, `Opponent`, `Formation`, `Standby`) with recent
+    /// pixel changes or still settling: <= 30fps cap (`34ms`).
+    Active,
+    /// Target screen whose diff regions have stayed static for `STATIC_HOLD` and whose
+    /// state is settled: low polling rate (`150ms`).
+    Static,
+    /// Non-target screen (`ReadScreen::Other`, e.g. lobby/combat/menu): low polling rate
+    /// (`180ms`).
+    Other,
+    /// Game window is behind another window (`!in_front`): lowest active polling rate
+    /// (`220ms`).
+    Background,
+    /// Reading is paused: WGC skips `client_area` and `CopySubresourceRegion` entirely.
+    Paused,
+}
+
+impl PaceMode {
+    /// Target minimum interval between captured frames for this mode, or `None` when paused.
+    pub const fn interval(self) -> Option<Duration> {
+        match self {
+            Self::Active => Some(ACTIVE_INTERVAL),
+            Self::Static => Some(STATIC_INTERVAL),
+            Self::Other => Some(OTHER_INTERVAL),
+            Self::Background => Some(BACKGROUND_INTERVAL),
+            Self::Paused => None,
+        }
+    }
+}
+
+/// Snapshot of watch-loop state fed into `AdaptivePacer` after each frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaceInput {
+    pub paused: bool,
+    pub in_front: bool,
+    pub screen: Option<Screen>,
+    pub changed: bool,
+    /// True while a target screen still needs rapid follow-up frames to confirm state
+    /// (e.g. battle-history list before 2-frame settlement, or battle record before `Steady`).
+    pub settling: bool,
+}
+
+/// Pure adaptive capture pacing state machine with hysteresis.
+#[derive(Debug, Clone)]
+pub struct AdaptivePacer {
+    mode: PaceMode,
+    last_in_front: Option<bool>,
+    last_screen: Option<Screen>,
+    static_since: Option<Instant>,
+    unchanged_frames: u32,
+    other_since: Option<Instant>,
+    other_frames: u32,
+    other_was_static: bool,
+}
+
+impl Default for AdaptivePacer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AdaptivePacer {
+    pub const fn new() -> Self {
+        Self {
+            mode: PaceMode::Active,
+            last_in_front: None,
+            last_screen: None,
+            static_since: None,
+            unchanged_frames: 0,
+            other_since: None,
+            other_frames: 0,
+            other_was_static: false,
+        }
+    }
+
+    /// Current pacing mode.
+    pub const fn mode(&self) -> PaceMode {
+        self.mode
+    }
+
+    /// Target capture interval for the current mode, or `None` while paused.
+    pub const fn interval(&self) -> Option<Duration> {
+        self.mode.interval()
+    }
+
+    /// Transitions to `PaceMode::Paused` and clears accumulated hysteresis timers so resume
+    /// immediately starts at `PaceMode::Active`.
+    pub fn note_paused(&mut self) {
+        self.clear_timers();
+        self.last_in_front = None;
+        self.last_screen = None;
+        self.mode = PaceMode::Paused;
+    }
+
+    /// Resets back to `PaceMode::Active` (e.g. when the game window closes or times out).
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    fn clear_timers(&mut self) {
+        self.static_since = None;
+        self.unchanged_frames = 0;
+        self.other_since = None;
+        self.other_frames = 0;
+        self.other_was_static = false;
+    }
+
+    /// Advances the pacing state machine from one frame observation at `now`.
+    pub fn update(&mut self, input: PaceInput, now: Instant) -> PaceMode {
+        if input.paused {
+            self.note_paused();
+            return self.mode;
+        }
+        if !input.in_front {
+            self.clear_timers();
+            self.last_in_front = Some(false);
+            self.last_screen = input.screen;
+            self.mode = PaceMode::Background;
+            return self.mode;
+        }
+
+        let focus_gained = self.last_in_front == Some(false);
+        let screen_changed = self.last_screen != input.screen;
+        self.last_in_front = Some(true);
+        self.last_screen = input.screen;
+
+        if input.screen.is_some() {
+            self.other_since = None;
+            self.other_frames = 0;
+            self.other_was_static = false;
+            if focus_gained
+                || screen_changed
+                || input.changed
+                || input.settling
+                || matches!(
+                    self.mode,
+                    PaceMode::Paused | PaceMode::Background | PaceMode::Other
+                )
+            {
+                self.static_since = None;
+                self.unchanged_frames = 0;
+                self.mode = PaceMode::Active;
+                return self.mode;
+            }
+            self.unchanged_frames = self.unchanged_frames.saturating_add(1);
+            let since = *self.static_since.get_or_insert(now);
+            if self.unchanged_frames >= STATIC_MIN_UNCHANGED_FRAMES
+                && now.saturating_duration_since(since) >= STATIC_HOLD
+            {
+                self.mode = PaceMode::Static;
+            } else {
+                self.mode = PaceMode::Active;
+            }
+            return self.mode;
+        }
+
+        // Non-target screen (`ReadScreen::Other`).
+        self.static_since = None;
+        self.unchanged_frames = 0;
+        if focus_gained
+            || screen_changed
+            || matches!(self.mode, PaceMode::Paused | PaceMode::Background)
+        {
+            self.other_since = Some(now);
+            self.other_frames = 1;
+            self.other_was_static = !input.changed;
+            self.mode = PaceMode::Active;
+            return self.mode;
+        }
+        if self.mode == PaceMode::Other && self.other_was_static && input.changed {
+            // Static non-target screen started changing (e.g. modal fade-in): wake briefly
+            // to active rate for `OTHER_HOLD` to capture transitions promptly.
+            self.other_since = Some(now);
+            self.other_frames = 1;
+            self.other_was_static = false;
+            self.mode = PaceMode::Active;
+            return self.mode;
+        }
+        self.other_frames = self.other_frames.saturating_add(1);
+        let since = *self.other_since.get_or_insert(now);
+        self.other_was_static = !input.changed;
+        if self.mode == PaceMode::Other
+            || (self.other_frames >= OTHER_MIN_FRAMES
+                && now.saturating_duration_since(since) >= OTHER_HOLD)
+        {
+            self.mode = PaceMode::Other;
+        } else {
+            self.mode = PaceMode::Active;
+        }
+        self.mode
+    }
+}
+
 /// Tracks whether GPU scratch buffers have already been trimmed for the current
-/// paused/idle period so 60 Hz paused capture frames do not call `trim_idle()` repeatedly.
+/// paused/idle period so repeated paused/idle ticks do not call `trim_idle()` repeatedly.
 #[cfg(any(windows, test))]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct IdleTrim {
@@ -530,7 +744,7 @@ pub fn start(
 }
 
 /// Starts reading the game while publishing live window, recognition, and overlay metadata
-/// to `live` for on-demand MCP queries without impacting the 60fps capture loop.
+/// to `live` for on-demand MCP queries without impacting the capture loop.
 pub fn start_observing(
     database: PathBuf,
     paused: Arc<AtomicBool>,
@@ -549,7 +763,7 @@ pub fn start_observing(
 #[cfg(not(windows))]
 fn run(
     _database: &std::path::Path,
-    _paused: &AtomicBool,
+    _paused: &Arc<AtomicBool>,
     _chosen: &Mutex<Option<Choice>>,
     _live: &LiveState,
     _report: &dyn Fn(Status, Option<Update>),
@@ -726,7 +940,7 @@ pub fn inspect_cpu(
 #[cfg(windows)]
 fn run(
     database: &std::path::Path,
-    paused: &AtomicBool,
+    paused: &Arc<AtomicBool>,
     chosen: &Mutex<Option<Choice>>,
     live: &LiveState,
     report: &dyn Fn(Status, Option<Update>),
@@ -739,7 +953,7 @@ fn run(
 
     use crate::{
         aoi,
-        capture::{self, FrameEvent, GpuFallbackState, LatestFrame, Seen},
+        capture::{self, CapturePace, FrameEvent, GpuFallbackState, LatestFrame, Seen},
         gpu::GpuEngine,
         guide::{self, Visit, Words},
         history::{self, Battle, Steady},
@@ -836,6 +1050,11 @@ fn run(
 
     /// Minimum interval between periodic frame/diff/inspect cadence lines in `list-trail.log`.
     const STATS_TRAIL_INTERVAL: Duration = Duration::from_secs(10);
+    /// Maximum wait slice per watch loop iteration so overlay messages and pause toggles
+    /// respond quickly while sleeping cleanly with near-zero CPU when paused or idle.
+    const WATCH_POLL_SLICE: Duration = Duration::from_millis(100);
+    /// Duration without a game frame before hiding the overlay and reporting idle/NoGame.
+    const NO_FRAME_TIMEOUT: Duration = Duration::from_secs(1);
 
     // Watch-thread-exclusive GPU compute engine (never shared under a mutex with WGC).
     let mut gpu: Option<GpuEngine> = None;
@@ -848,15 +1067,23 @@ fn run(
     let mut last_list_marks: Option<Vec<Mark>> = None;
     let mut resync = FrameResync::default();
     let mut idle_trim = IdleTrim::default();
+    let mut pacer = AdaptivePacer::new();
+    let mut last_frame_at: Option<Instant> = None;
 
     let latest = LatestFrame::new();
     *LATEST_FRAME.lock().unwrap_or_else(PoisonError::into_inner) = Some(latest.clone());
     live.attach_gpu_frame(latest.clone());
 
+    let capture_pace = CapturePace::new(Arc::clone(paused), ACTIVE_INTERVAL);
     let (seen, window) = channel();
-    let frames = capture::frames(latest.clone(), gpu_fallback.clone(), move |what| {
-        let _ = seen.send(what);
-    });
+    let frames = capture::frames(
+        latest.clone(),
+        gpu_fallback.clone(),
+        capture_pace.clone(),
+        move |what| {
+            let _ = seen.send(what);
+        },
+    );
     let (mut status, mut trouble) = (Status::NoGame, None);
     let tell = |now: Status, status: &mut Status| {
         if now != *status {
@@ -877,12 +1104,17 @@ fn run(
                 }
                 Seen::Found => {
                     resync.mark_stale();
+                    pacer.reset();
+                    capture_pace.set_target_interval(ACTIVE_INTERVAL);
                     logged_cpu_fallback = None;
                     live.note_window_found();
                     None
                 }
                 Seen::Gone => {
                     resync.mark_stale();
+                    pacer.reset();
+                    capture_pace.set_target_interval(ACTIVE_INTERVAL);
+                    last_frame_at = None;
                     logged_cpu_fallback = None;
                     last_stats_trail = None;
                     if let Some(mut engine) = gpu.take() {
@@ -896,61 +1128,82 @@ fn run(
                 }
             };
         }
-        let event = match frames.recv_timeout(Duration::from_secs(1)) {
-            Ok(event) if !paused.load(Ordering::Relaxed) => event,
-            // Paused, or no frame for a while (no window, or one hidden): nothing to lie over.
-            Ok(dropped) => {
-                if let FrameEvent::Gpu { frame, .. } = dropped {
+        let event = if paused.load(Ordering::Relaxed) {
+            if let Some(FrameEvent::Gpu { frame, .. }) = frames.try_take() {
+                latest.recycle(frame.into_inner());
+            }
+            resync.mark_stale();
+            pacer.note_paused();
+            capture_pace.set_target_interval(ACTIVE_INTERVAL);
+            last_frame_at = None;
+            if let Some(overlay) = &mut overlay {
+                overlay.hide();
+            }
+            if idle_trim.should_trim_on_idle() {
+                if let Some(overlay) = &mut overlay {
+                    overlay.release_buffers();
+                }
+                if let Some(engine) = &mut gpu {
+                    engine.trim_scratch();
+                }
+                latest.trim_idle();
+            }
+            live.note_idle_or_paused(Status::Paused, true);
+            tell(Status::Paused, &mut status);
+            match frames.recv_timeout(WATCH_POLL_SLICE) {
+                Ok(event) if !paused.load(Ordering::Relaxed) => {
+                    // Unpaused mid-sleep and a fresh frame arrived: process immediately.
+                    last_frame_at = Some(Instant::now());
+                    event
+                }
+                Ok(FrameEvent::Gpu { frame, .. }) => {
                     latest.recycle(frame.into_inner());
+                    continue;
                 }
-                resync.mark_stale();
-                if let Some(overlay) = &mut overlay {
-                    overlay.hide();
-                }
-                if idle_trim.should_trim_on_idle() {
-                    if let Some(overlay) = &mut overlay {
-                        overlay.release_buffers();
-                    }
-                    if let Some(engine) = &mut gpu {
-                        engine.trim_scratch();
-                    }
-                    latest.trim_idle();
-                }
-                let is_paused = paused.load(Ordering::Relaxed);
-                let now = if is_paused {
-                    Status::Paused
-                } else {
-                    trouble.clone().map_or(Status::NoGame, Status::Failed)
-                };
-                live.note_idle_or_paused(now.clone(), is_paused);
-                tell(now, &mut status);
-                continue;
+                Ok(FrameEvent::Cpu(_)) | Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
-            Err(RecvTimeoutError::Timeout) => {
-                resync.mark_stale();
-                if let Some(overlay) = &mut overlay {
-                    overlay.hide();
+        } else {
+            match frames.recv_timeout(WATCH_POLL_SLICE) {
+                Ok(event) if !paused.load(Ordering::Relaxed) => {
+                    last_frame_at = Some(Instant::now());
+                    event
                 }
-                if idle_trim.should_trim_on_idle() {
+                Ok(dropped) => {
+                    if let FrameEvent::Gpu { frame, .. } = dropped {
+                        latest.recycle(frame.into_inner());
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if paused.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    if last_frame_at.is_some_and(|t| t.elapsed() < NO_FRAME_TIMEOUT) {
+                        continue;
+                    }
+                    resync.mark_stale();
+                    pacer.reset();
+                    capture_pace.set_target_interval(ACTIVE_INTERVAL);
                     if let Some(overlay) = &mut overlay {
-                        overlay.release_buffers();
+                        overlay.hide();
                     }
-                    if let Some(engine) = &mut gpu {
-                        engine.trim_scratch();
+                    if idle_trim.should_trim_on_idle() {
+                        if let Some(overlay) = &mut overlay {
+                            overlay.release_buffers();
+                        }
+                        if let Some(engine) = &mut gpu {
+                            engine.trim_scratch();
+                        }
+                        latest.trim_idle();
                     }
-                    latest.trim_idle();
+                    let now = trouble.clone().map_or(Status::NoGame, Status::Failed);
+                    live.note_idle_or_paused(now.clone(), false);
+                    tell(now, &mut status);
+                    continue;
                 }
-                let is_paused = paused.load(Ordering::Relaxed);
-                let now = if is_paused {
-                    Status::Paused
-                } else {
-                    trouble.clone().map_or(Status::NoGame, Status::Failed)
-                };
-                live.note_idle_or_paused(now.clone(), is_paused);
-                tell(now, &mut status);
-                continue;
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
         };
         idle_trim.note_active();
         let now = Instant::now();
@@ -1375,6 +1628,22 @@ fn run(
             );
             last_stats_trail = Some(now);
         }
+        let settling = match screen {
+            Some(Screen::List) => !listing.settled() || last_list_marks.is_none(),
+            Some(Screen::Record { kept }) => !kept,
+            _ => false,
+        };
+        let pace_mode = pacer.update(
+            PaceInput {
+                paused: paused.load(Ordering::Relaxed),
+                in_front,
+                screen,
+                changed: frame_changed,
+                settling,
+            },
+            now,
+        );
+        capture_pace.set_target_interval(pace_mode.interval().unwrap_or(ACTIVE_INTERVAL));
         tell(Status::Watching(screen), &mut status);
     }
 }
@@ -2491,6 +2760,293 @@ mod tests {
         assert!(
             diff_closed,
             "closing list modal must trigger diff_changed == true immediately"
+        );
+    }
+
+    #[test]
+    fn adaptive_pacer_enforces_30fps_active_cap_and_interval_hierarchy() {
+        use super::{
+            ACTIVE_INTERVAL, BACKGROUND_INTERVAL, OTHER_INTERVAL, PaceMode, STATIC_INTERVAL,
+        };
+
+        // Strictly <= 30fps active cap.
+        assert!(
+            ACTIVE_INTERVAL.as_millis() >= 34,
+            "active interval must cap throughput <= 30fps"
+        );
+        assert!(ACTIVE_INTERVAL < STATIC_INTERVAL);
+        assert!(STATIC_INTERVAL < OTHER_INTERVAL);
+        assert!(OTHER_INTERVAL < BACKGROUND_INTERVAL);
+
+        assert_eq!(PaceMode::Active.interval(), Some(ACTIVE_INTERVAL));
+        assert_eq!(PaceMode::Static.interval(), Some(STATIC_INTERVAL));
+        assert_eq!(PaceMode::Other.interval(), Some(OTHER_INTERVAL));
+        assert_eq!(PaceMode::Background.interval(), Some(BACKGROUND_INTERVAL));
+        assert_eq!(PaceMode::Paused.interval(), None);
+    }
+
+    #[test]
+    fn adaptive_pacer_decays_to_static_after_hold_and_wakes_immediately_on_change() {
+        use super::{
+            AdaptivePacer, PaceInput, PaceMode, STATIC_HOLD, STATIC_MIN_UNCHANGED_FRAMES, Screen,
+        };
+
+        let start = Instant::now();
+        let mut pacer = AdaptivePacer::new();
+        let list_input = |changed: bool, settling: bool| PaceInput {
+            paused: false,
+            in_front: true,
+            screen: Some(Screen::List),
+            changed,
+            settling,
+        };
+
+        // Frame 1: initial list frame (settling) stays Active.
+        assert_eq!(
+            pacer.update(list_input(true, true), start),
+            PaceMode::Active
+        );
+        // Settling frames never drop to Static even past STATIC_HOLD.
+        for i in 1..=30u64 {
+            let now = start + Duration::from_millis(i * 40);
+            assert_eq!(
+                pacer.update(list_input(false, true), now),
+                PaceMode::Active,
+                "unsettled list must remain Active for 2-frame confirmation"
+            );
+        }
+
+        // Once settled, unchanged frames hold Active until BOTH min frames and STATIC_HOLD pass.
+        let settled_t0 = start + Duration::from_millis(1300);
+        assert_eq!(
+            pacer.update(list_input(false, false), settled_t0),
+            PaceMode::Active
+        );
+        // Even if STATIC_HOLD elapses before STATIC_MIN_UNCHANGED_FRAMES frames arrive,
+        // min frame count prevents premature drop until the threshold frame arrives.
+        for frame in 1..STATIC_MIN_UNCHANGED_FRAMES - 1 {
+            assert_eq!(
+                pacer.update(
+                    list_input(false, false),
+                    settled_t0 + STATIC_HOLD + Duration::from_millis(u64::from(frame) * 50)
+                ),
+                PaceMode::Active
+            );
+        }
+        // Threshold unchanged frame past STATIC_HOLD transitions to Static.
+        assert_eq!(
+            pacer.update(
+                list_input(false, false),
+                settled_t0 + STATIC_HOLD + Duration::from_millis(200)
+            ),
+            PaceMode::Static
+        );
+
+        // Any pixel change wakes IMMEDIATELY to Active on that very frame.
+        let wake_t = settled_t0 + STATIC_HOLD + Duration::from_millis(350);
+        assert_eq!(
+            pacer.update(list_input(true, false), wake_t),
+            PaceMode::Active
+        );
+        // Must sustain a fresh STATIC_HOLD after waking before dropping to Static again.
+        for i in 1..=10u64 {
+            assert_eq!(
+                pacer.update(
+                    list_input(false, false),
+                    wake_t + Duration::from_millis(i * 50)
+                ),
+                PaceMode::Active
+            );
+        }
+        assert_eq!(
+            pacer.update(
+                list_input(false, false),
+                wake_t + STATIC_HOLD + Duration::from_millis(60)
+            ),
+            PaceMode::Static
+        );
+
+        // Switching to another target screen wakes IMMEDIATELY even if `changed == false`.
+        let screen_switch_t = wake_t + STATIC_HOLD + Duration::from_millis(210);
+        assert_eq!(
+            pacer.update(
+                PaceInput {
+                    paused: false,
+                    in_front: true,
+                    screen: Some(Screen::Record { kept: false }),
+                    changed: false,
+                    settling: true,
+                },
+                screen_switch_t
+            ),
+            PaceMode::Active
+        );
+    }
+
+    #[test]
+    fn adaptive_pacer_throttles_other_screen_with_hysteresis_and_wakes_on_target_or_transition() {
+        use super::{AdaptivePacer, OTHER_HOLD, PaceInput, PaceMode, Screen};
+
+        let start = Instant::now();
+        let mut pacer = AdaptivePacer::new();
+        let other = |changed: bool| PaceInput {
+            paused: false,
+            in_front: true,
+            screen: None,
+            changed,
+            settling: false,
+        };
+
+        // Start on a target screen (`List`), then leave for a brief transient `Other` gap
+        // (e.g. dialog fade between List and Record): stays Active during OTHER_HOLD hysteresis.
+        assert_eq!(
+            pacer.update(
+                PaceInput {
+                    paused: false,
+                    in_front: true,
+                    screen: Some(Screen::List),
+                    changed: true,
+                    settling: false,
+                },
+                start
+            ),
+            PaceMode::Active
+        );
+        assert_eq!(
+            pacer.update(other(true), start + Duration::from_millis(34)),
+            PaceMode::Active
+        );
+        assert_eq!(
+            pacer.update(other(true), start + Duration::from_millis(100)),
+            PaceMode::Active
+        );
+
+        // After OTHER_HOLD with >= OTHER_MIN_FRAMES, drops to `Other` even when continuously
+        // animating (e.g. Live2D lobby or 3D battle where `changed == true` every frame).
+        let t_other = start + Duration::from_millis(34) + OTHER_HOLD + Duration::from_millis(10);
+        assert_eq!(pacer.update(other(true), t_other), PaceMode::Other);
+        assert_eq!(
+            pacer.update(other(true), t_other + Duration::from_millis(180)),
+            PaceMode::Other,
+            "continuous lobby animation stays throttled on Other"
+        );
+
+        // Static `Other` screen stays throttled, then wakes briefly when pixels suddenly start
+        // changing (e.g. modal fade-in beginning), returning to `Other` if no target appears.
+        let t_static_other = t_other + Duration::from_millis(360);
+        assert_eq!(pacer.update(other(false), t_static_other), PaceMode::Other);
+        let t_fade = t_static_other + Duration::from_millis(180);
+        assert_eq!(
+            pacer.update(other(true), t_fade),
+            PaceMode::Active,
+            "change after static Other wakes immediately to catch modal fade-in"
+        );
+        assert_eq!(
+            pacer.update(other(true), t_fade + Duration::from_millis(34)),
+            PaceMode::Active
+        );
+        assert_eq!(
+            pacer.update(other(true), t_fade + OTHER_HOLD + Duration::from_millis(10)),
+            PaceMode::Other,
+            "returns to Other throttle if fade-in was not a target screen"
+        );
+
+        // Detecting any target screen wakes IMMEDIATELY to Active on that frame.
+        assert_eq!(
+            pacer.update(
+                PaceInput {
+                    paused: false,
+                    in_front: true,
+                    screen: Some(Screen::Formation),
+                    changed: true,
+                    settling: false,
+                },
+                t_fade + OTHER_HOLD + Duration::from_millis(190)
+            ),
+            PaceMode::Active
+        );
+    }
+
+    #[test]
+    fn adaptive_pacer_handles_background_and_paused_transitions_with_immediate_resume() {
+        use super::{AdaptivePacer, PaceInput, PaceMode, STATIC_HOLD, Screen};
+
+        let start = Instant::now();
+        let mut pacer = AdaptivePacer::new();
+
+        // Active on Formation -> user switches focus to another window (`!in_front`).
+        assert_eq!(
+            pacer.update(
+                PaceInput {
+                    paused: false,
+                    in_front: true,
+                    screen: Some(Screen::Formation),
+                    changed: true,
+                    settling: false,
+                },
+                start
+            ),
+            PaceMode::Active
+        );
+        assert_eq!(
+            pacer.update(
+                PaceInput {
+                    paused: false,
+                    in_front: false,
+                    screen: Some(Screen::Formation),
+                    changed: true,
+                    settling: false,
+                },
+                start + Duration::from_millis(34)
+            ),
+            PaceMode::Background
+        );
+        // Regaining focus wakes IMMEDIATELY to Active even if the frame is unchanged.
+        let refocus_t = start + Duration::from_millis(254);
+        assert_eq!(
+            pacer.update(
+                PaceInput {
+                    paused: false,
+                    in_front: true,
+                    screen: Some(Screen::Formation),
+                    changed: false,
+                    settling: false,
+                },
+                refocus_t
+            ),
+            PaceMode::Active
+        );
+
+        // Pause overrides everything (even foreground target screen with changes).
+        assert_eq!(
+            pacer.update(
+                PaceInput {
+                    paused: true,
+                    in_front: true,
+                    screen: Some(Screen::List),
+                    changed: true,
+                    settling: true,
+                },
+                refocus_t + Duration::from_millis(34)
+            ),
+            PaceMode::Paused
+        );
+        assert_eq!(pacer.interval(), None);
+
+        // Unpausing immediately resumes at Active (even if the resumed frame is unchanged).
+        let resume_t = refocus_t + STATIC_HOLD + Duration::from_secs(5);
+        assert_eq!(
+            pacer.update(
+                PaceInput {
+                    paused: false,
+                    in_front: true,
+                    screen: Some(Screen::List),
+                    changed: false,
+                    settling: false,
+                },
+                resume_t
+            ),
+            PaceMode::Active
         );
     }
 }

@@ -12,7 +12,7 @@
 use std::{
     sync::{
         Arc, Condvar, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::RecvTimeoutError,
     },
     thread,
@@ -32,18 +32,18 @@ use windows_capture::{
     window::Window,
 };
 
-use crate::gpu::{GpuTex, enable_multithread_protection};
+use crate::{
+    gpu::{GpuTex, enable_multithread_protection},
+    watch::{ACTIVE_INTERVAL, BACKGROUND_INTERVAL},
+};
 
 const GAME: &str = "BlueArchive.exe";
 /// How often the game's window is looked for.
 const LOOK_INTERVAL: Duration = Duration::from_secs(1);
-/// WGC minimum update interval (~83 Hz cap): leaves > 4.6 ms of OS jitter headroom below
-/// 60 Hz VSync (16.67 ms) so frames never beat-drop to 30 fps.
-const MIN_UPDATE_INTERVAL: Duration = Duration::from_millis(12);
-/// Non-destructive software fallback guard strictly shorter than `MIN_UPDATE_INTERVAL` so
-/// it never beats against WGC's 12 ms timer while still capping high-refresh-rate bursts
-/// on Windows builds that ignore `MinimumUpdateIntervalSettings`.
-const SOFTWARE_PACE_GUARD: Duration = Duration::from_millis(10);
+/// WGC minimum update interval (~35.7 Hz OS ceiling): leaves > 5.3 ms of OS jitter headroom
+/// below 30 Hz (every second 60 Hz VSync = 33.33 ms) so WGC skips odd 60 Hz frames without
+/// beat-dropping to 15 fps, while `PaceGuard` caps delivered throughput strictly to <= 30 fps.
+const MIN_UPDATE_INTERVAL: Duration = Duration::from_millis(28);
 /// Maximum number of recycled VRAM textures kept in the spare pool.
 const MAX_SPARE_TEXTURES: usize = 3;
 
@@ -80,8 +80,8 @@ impl GpuFrame {
     }
 }
 
-/// Notification delivered from the 60fps capture thread to the watch loop without copying
-/// the full frame to CPU memory or stalling the WGC callback on `Map(D3D11_MAP_READ)`.
+/// Notification delivered from the adaptive <= 30fps capture thread to the watch loop without
+/// copying the full frame to CPU memory or stalling the WGC callback on `Map(D3D11_MAP_READ)`.
 pub enum FrameEvent {
     /// A new GPU-resident client-area frame is ready for watch-thread GPU diff & inspection.
     Gpu {
@@ -105,7 +105,7 @@ struct LatestFrameState {
 /// The capture loop copies client pixels in VRAM with zero per-frame full-screen CPU
 /// readback and zero mutex contention against watch-thread recognition. Callers such as MCP
 /// screenshot tools can call `snapshot_rgb` or `snapshot_rgba` to read back the latest frame
-/// on demand without degrading the 60fps watch loop.
+/// on demand without degrading the watch loop.
 #[derive(Clone, Default)]
 pub struct LatestFrame {
     inner: Arc<Mutex<LatestFrameState>>,
@@ -343,6 +343,16 @@ impl<T> FrameSender<T> {
 }
 
 impl<T> FrameReceiver<T> {
+    /// Takes a pending frame immediately if one is already waiting, without blocking.
+    pub(crate) fn try_take(&self) -> Option<T> {
+        let mut guard = self
+            .slot
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.latest.take()
+    }
+
     /// Waits up to `timeout` for the latest frame to arrive, taking it from the slot.
     pub fn recv_timeout(&self, timeout: Duration) -> Result<T, RecvTimeoutError> {
         let mut guard = self
@@ -381,21 +391,109 @@ impl<T> FrameReceiver<T> {
     }
 }
 
-/// Non-destructive software pace guard: records timestamps only when a frame is actually
-/// captured and published so skipped or invalid frames never burn a pace window.
+/// Shared lock-free capture pacing control read at the WGC frame arrival boundary.
+///
+/// The watch thread updates `target_interval_ms` from `AdaptivePacer`, while the UI and
+/// watch threads control `paused`. The WGC callback checks both BEFORE calling `client_area`
+/// or `CopySubresourceRegion`, so throttled and paused states skip both Win32 geometry
+/// queries and GPU texture copies.
+#[derive(Clone)]
+pub struct CapturePace {
+    paused: Arc<AtomicBool>,
+    target_interval_ms: Arc<AtomicU64>,
+}
+
+impl CapturePace {
+    pub fn new(paused: Arc<AtomicBool>, initial_interval: Duration) -> Self {
+        Self {
+            paused,
+            target_interval_ms: Arc::new(AtomicU64::new(Self::clamp_ms(initial_interval))),
+        }
+    }
+
+    fn clamp_ms(interval: Duration) -> u64 {
+        let floor = ACTIVE_INTERVAL.as_millis() as u64;
+        u64::try_from(interval.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(floor)
+    }
+
+    /// Returns whether capture processing is currently paused.
+    #[inline]
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    /// Updates the target minimum interval between captured frames (clamped >= `ACTIVE_INTERVAL`).
+    #[inline]
+    pub fn set_target_interval(&self, interval: Duration) {
+        self.target_interval_ms
+            .store(Self::clamp_ms(interval), Ordering::Relaxed);
+    }
+
+    /// Reads the current target minimum interval between captured frames.
+    #[inline]
+    pub fn target_interval(&self) -> Duration {
+        Duration::from_millis(self.target_interval_ms.load(Ordering::Relaxed))
+    }
+}
+
+/// Non-destructive, phase-preserving software pace guard enforced at the WGC callback
+/// boundary before `client_area` and `CopySubresourceRegion`.
+///
+/// - Records timestamps only when a frame is actually captured and published so skipped or
+///   invalid frames never burn a pace window.
+/// - While `min_gap` stays unchanged, advances a phase-locked deadline by `min_gap` with a
+///   small early-jitter tolerance (`<= 4ms`, capped to `min_gap / 4`) so 60 Hz VSync
+///   callbacks delivered every ~33.33 ms (+/-2 ms OS jitter) hold steady ~29 fps instead of
+///   beat-dropping to 15 fps, while long-run throughput stays strictly `<= 1 / min_gap`.
+/// - When `min_gap` changes (e.g. waking immediately from a 180 ms/220 ms throttled state
+///   back to the 34 ms active cap), evaluates due time from `last_captured + min_gap` so
+///   rate increases take effect on the very next frame without waiting out the old deadline.
 #[derive(Debug, Default, Clone, Copy)]
 struct PaceGuard {
     last_captured: Option<Instant>,
+    last_gap: Duration,
+    next_due: Option<Instant>,
 }
 
 impl PaceGuard {
-    fn due(&self, now: Instant, min_gap: Duration) -> bool {
-        self.last_captured
-            .is_none_or(|prev| now.saturating_duration_since(prev) >= min_gap)
+    #[inline]
+    fn jitter_tolerance(min_gap: Duration) -> Duration {
+        Duration::from_millis(4).min(min_gap / 4)
     }
 
-    fn note_captured(&mut self, now: Instant) {
+    #[inline]
+    fn deadline(&self, min_gap: Duration) -> Option<Instant> {
+        let last = self.last_captured?;
+        if min_gap == self.last_gap
+            && let Some(due) = self.next_due
+        {
+            Some(due)
+        } else {
+            Some(last + min_gap)
+        }
+    }
+
+    fn due(&self, now: Instant, min_gap: Duration) -> bool {
+        let Some(deadline) = self.deadline(min_gap) else {
+            return true;
+        };
+        now + Self::jitter_tolerance(min_gap) >= deadline
+    }
+
+    fn note_captured(&mut self, now: Instant, min_gap: Duration) {
+        let next_due = if min_gap == self.last_gap
+            && let Some(prev_due) = self.next_due
+            && now <= prev_due + min_gap
+        {
+            prev_due + min_gap
+        } else {
+            now + min_gap
+        };
         self.last_captured = Some(now);
+        self.last_gap = min_gap;
+        self.next_due = Some(next_due);
     }
 }
 
@@ -529,6 +627,7 @@ struct Capture {
     window: isize,
     latest: LatestFrame,
     gpu_fallback: GpuFallbackState,
+    pace_ctrl: CapturePace,
     multithread_device: Option<ID3D11Device>,
     pace: PaceGuard,
 }
@@ -539,11 +638,12 @@ impl GraphicsCaptureApiHandler for Capture {
         isize,
         LatestFrame,
         GpuFallbackState,
+        CapturePace,
     );
     type Error = CaptureError;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        let (frames, window, latest, gpu_fallback) = ctx.flags;
+        let (frames, window, latest, gpu_fallback, pace_ctrl) = ctx.flags;
         // Clear any leftover resident frame and prior session fallback state.
         latest.clear();
         gpu_fallback.reset();
@@ -553,6 +653,7 @@ impl GraphicsCaptureApiHandler for Capture {
             window,
             latest,
             gpu_fallback,
+            pace_ctrl,
             multithread_device: None,
             pace: PaceGuard::default(),
         })
@@ -563,8 +664,23 @@ impl GraphicsCaptureApiHandler for Capture {
         frame: &mut Frame,
         _control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
+        if self.pace_ctrl.is_paused() {
+            return Ok(());
+        }
+
         let now = Instant::now();
-        if !self.pace.due(now, SOFTWARE_PACE_GUARD) {
+        let mut target_gap = self.pace_ctrl.target_interval();
+        let mut foreground: Option<bool> = None;
+        if target_gap >= BACKGROUND_INTERVAL {
+            let front = in_front(self.window);
+            foreground = Some(front);
+            if front {
+                // Game returned to the foreground: wake immediately to the active cap
+                // instead of waiting out the rest of the background interval.
+                target_gap = ACTIVE_INTERVAL;
+            }
+        }
+        if !self.pace.due(now, target_gap) {
             return Ok(());
         }
 
@@ -576,11 +692,11 @@ impl GraphicsCaptureApiHandler for Capture {
             return Ok(());
         }
         let origin = client.map(|(_, origin)| origin);
-        let front = in_front(self.window);
+        let front = foreground.unwrap_or_else(|| in_front(self.window));
 
         if !self.gpu_fallback.is_disabled() {
             // GPU-only client crop copy: zero diff_cs dispatch and zero Map(D3D11_MAP_READ)
-            // in the WGC callback so capture stays completely non-stalling at 60fps.
+            // in the WGC callback so capture stays completely non-stalling.
             let gpu_outcome: Result<Arc<GpuTex>, String> = (|| {
                 // SAFETY: `frame` is live for the duration of `on_frame_arrived` and holds a
                 // valid `ID3D11Texture2D` backed by `windows-capture`'s D3D11 device.
@@ -610,7 +726,7 @@ impl GraphicsCaptureApiHandler for Capture {
                     if let Some(FrameEvent::Gpu { frame: old, .. }) = replaced {
                         self.latest.recycle(old.into_inner());
                     }
-                    self.pace.note_captured(now);
+                    self.pace.note_captured(now, target_gap);
                     return Ok(());
                 }
                 Err(err) => {
@@ -631,7 +747,7 @@ impl GraphicsCaptureApiHandler for Capture {
                 origin,
                 in_front: front,
             }));
-            self.pace.note_captured(now);
+            self.pace.note_captured(now, target_gap);
         }
         Ok(())
     }
@@ -691,6 +807,7 @@ fn capture(
     frames: FrameSender<FrameEvent>,
     latest: LatestFrame,
     gpu_fallback: GpuFallbackState,
+    pace_ctrl: CapturePace,
 ) -> Result<CaptureControl<Capture, CaptureError>, String> {
     let settings = Settings::new(
         window,
@@ -700,7 +817,13 @@ fn capture(
         MinimumUpdateIntervalSettings::Custom(MIN_UPDATE_INTERVAL),
         DirtyRegionSettings::Default,
         ColorFormat::Rgba8,
-        (frames, window.as_raw_hwnd() as isize, latest, gpu_fallback),
+        (
+            frames,
+            window.as_raw_hwnd() as isize,
+            latest,
+            gpu_fallback,
+            pace_ctrl,
+        ),
     );
     Capture::start_free_threaded(settings).map_err(|err| err.to_string())
 }
@@ -732,13 +855,14 @@ fn run_at_full_speed() {
     }
 }
 
-/// Streams GPU-resident capture events of the game's window at up to 60fps while it is
-/// open; the window is looked for again whenever it is gone. What happens to the window is
-/// told through `tell`, and `latest` holds the GPU-resident frame for both `watch` and
-/// on-demand MCP screenshot readback.
+/// Streams GPU-resident capture events of the game's window at an adaptive <= 30fps cadence
+/// governed by `pace` while it is open; the window is looked for again whenever it is gone.
+/// What happens to the window is told through `tell`, and `latest` holds the GPU-resident
+/// frame for both `watch` and on-demand MCP screenshot readback.
 pub fn frames(
     latest: LatestFrame,
     gpu_fallback: GpuFallbackState,
+    pace: CapturePace,
     tell: impl Fn(Seen) + Send + 'static,
 ) -> FrameReceiver<FrameEvent> {
     let (sender, receiver) = frame_slot();
@@ -761,7 +885,13 @@ pub fn frames(
             if session.is_none()
                 && let Some(window) = game_window()
             {
-                match capture(window, sender.clone(), latest.clone(), gpu_fallback.clone()) {
+                match capture(
+                    window,
+                    sender.clone(),
+                    latest.clone(),
+                    gpu_fallback.clone(),
+                    pace.clone(),
+                ) {
                     Ok(control) => {
                         session = Some((window, control));
                         failed = false;
@@ -784,13 +914,16 @@ pub fn frames(
 #[cfg(test)]
 mod tests {
     use std::{
-        sync::mpsc::RecvTimeoutError,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc::RecvTimeoutError,
+        },
         time::{Duration, Instant},
     };
 
-    use super::{
-        MIN_UPDATE_INTERVAL, PaceGuard, SOFTWARE_PACE_GUARD, client_rgb, frame_slot, is_game,
-    };
+    use super::{CapturePace, MIN_UPDATE_INTERVAL, PaceGuard, client_rgb, frame_slot, is_game};
+    use crate::watch::{ACTIVE_INTERVAL, BACKGROUND_INTERVAL, OTHER_INTERVAL, STATIC_INTERVAL};
 
     #[test]
     fn the_game_is_known_by_its_exe_name() {
@@ -832,6 +965,12 @@ mod tests {
             Err(RecvTimeoutError::Timeout)
         );
 
+        // `try_take` drains a pending frame without blocking and returns `None` when empty.
+        assert_eq!(rx.try_take(), None);
+        assert_eq!(tx.push(9), None);
+        assert_eq!(rx.try_take(), Some(9));
+        assert_eq!(rx.try_take(), None);
+
         // Clearing pending frame drops stale work (e.g. on window close) and leaves slot empty.
         assert_eq!(tx.push(4), None);
         assert_eq!(tx.clear_pending(), Some(4));
@@ -853,39 +992,108 @@ mod tests {
     }
 
     #[test]
-    fn cadence_never_beat_drops_60hz_vsync_or_burns_window_on_skipped_frames() {
+    fn cadence_caps_active_rate_to_30fps_without_beat_dropping_or_burning_skipped_frames() {
         assert!(
-            SOFTWARE_PACE_GUARD < MIN_UPDATE_INTERVAL,
-            "software guard must stay strictly below WGC MinimumUpdateInterval"
+            MIN_UPDATE_INTERVAL < ACTIVE_INTERVAL,
+            "WGC MinimumUpdateInterval must stay below active interval to leave jitter headroom"
         );
         assert!(
-            MIN_UPDATE_INTERVAL <= Duration::from_millis(13),
-            "WGC MinimumUpdateInterval must leave jitter headroom below 16.67 ms 60Hz VSync"
+            MIN_UPDATE_INTERVAL >= Duration::from_millis(25)
+                && MIN_UPDATE_INTERVAL <= Duration::from_millis(30),
+            "WGC MinimumUpdateInterval should sit in 25..=30ms so odd 60Hz VSync frames skip cleanly"
         );
-        let start = Instant::now();
-        let mut pace = PaceGuard::default();
-        // Simulated 60Hz VSync arrivals with realistic +/-2.5ms OS timer jitter.
-        let arrivals_ms = [0u64, 14, 33, 48, 66, 81, 100, 115, 133];
-        for &ms in &arrivals_ms {
-            let now = start + Duration::from_millis(ms);
-            assert!(
-                pace.due(now, SOFTWARE_PACE_GUARD),
-                "60Hz frame at {ms}ms must never beat-drop"
-            );
-            pace.note_captured(now);
-        }
 
-        // A frame that fails/skips before publishing does not call `note_captured`, so the
-        // very next arrival is still accepted without burning a pace window.
-        let next = start + Duration::from_millis(150);
-        assert!(pace.due(next, SOFTWARE_PACE_GUARD));
-        // Skip without calling `note_captured` -> 2ms later is still due.
-        let retry = start + Duration::from_millis(152);
-        assert!(pace.due(retry, SOFTWARE_PACE_GUARD));
-        pace.note_captured(retry);
-        // High-refresh burst 5ms later is capped.
-        let burst = start + Duration::from_millis(157);
-        assert!(!pace.due(burst, SOFTWARE_PACE_GUARD));
+        // 1. High-refresh (1000Hz) synthetic arrivals over 10s stay strictly <= 30fps.
+        let start = Instant::now();
+        let mut high_hz = PaceGuard::default();
+        let mut accepted = 0u64;
+        for ms in 0..10_000u64 {
+            let now = start + Duration::from_millis(ms);
+            if high_hz.due(now, ACTIVE_INTERVAL) {
+                high_hz.note_captured(now, ACTIVE_INTERVAL);
+                accepted += 1;
+            }
+        }
+        assert!(
+            accepted <= 300,
+            "10s throughput {accepted} frames exceeded 30fps cap"
+        );
+        assert!(
+            accepted >= 280,
+            "10s throughput {accepted} frames dropped unexpectedly below 28fps"
+        );
+
+        // 2. Every-second 60Hz VSync arrivals (~33.33ms with +/-2ms OS jitter) over 3s
+        //    hold ~29fps without beat-dropping to 15fps (45 frames).
+        let mut pace = PaceGuard::default();
+        let mut accepted_30hz = 0u64;
+        for i in 0..90u64 {
+            let nominal_ms = (i * 1000) / 30;
+            let jittered_ms = match i % 3 {
+                1 => nominal_ms.saturating_sub(2),
+                2 => nominal_ms + 1,
+                _ => nominal_ms,
+            };
+            let now = start + Duration::from_millis(jittered_ms);
+            if pace.due(now, ACTIVE_INTERVAL) {
+                pace.note_captured(now, ACTIVE_INTERVAL);
+                accepted_30hz += 1;
+            }
+        }
+        assert!(
+            (84..=90).contains(&accepted_30hz),
+            "3s of jittery 30Hz arrivals accepted {accepted_30hz} frames (expected ~29fps, no 15fps beat-drop)"
+        );
+
+        // 3. A frame that fails/skips before publishing does not call `note_captured`, so the
+        //    very next arrival is still accepted without burning a pace window.
+        let next = start + Duration::from_millis(3_100);
+        assert!(pace.due(next, ACTIVE_INTERVAL));
+        let retry = start + Duration::from_millis(3_102);
+        assert!(pace.due(retry, ACTIVE_INTERVAL));
+        pace.note_captured(retry, ACTIVE_INTERVAL);
+        // Immediate burst 10ms later is rejected.
+        assert!(!pace.due(start + Duration::from_millis(3_112), ACTIVE_INTERVAL));
+
+        // 4. Slow throttled rate wakes immediately when target interval drops back to active.
+        let mut wake = PaceGuard::default();
+        wake.note_captured(start, OTHER_INTERVAL);
+        // Still throttled at 50ms under OTHER_INTERVAL (180ms).
+        assert!(!wake.due(start + Duration::from_millis(50), OTHER_INTERVAL));
+        // Switching target back to ACTIVE_INTERVAL makes 34ms immediately due.
+        assert!(wake.due(start + Duration::from_millis(34), ACTIVE_INTERVAL));
+        // Switching from ACTIVE_INTERVAL to STATIC_INTERVAL throttles immediately.
+        wake.note_captured(start + Duration::from_millis(34), ACTIVE_INTERVAL);
+        assert!(!wake.due(start + Duration::from_millis(70), STATIC_INTERVAL));
+        assert!(wake.due(start + Duration::from_millis(184), STATIC_INTERVAL));
+    }
+
+    #[test]
+    fn capture_pace_clamps_active_floor_and_tracks_paused_flag() {
+        let paused = Arc::new(AtomicBool::new(false));
+        let pace = CapturePace::new(Arc::clone(&paused), Duration::from_millis(5));
+        assert_eq!(
+            pace.target_interval(),
+            ACTIVE_INTERVAL,
+            "initial interval below active cap must clamp to ACTIVE_INTERVAL"
+        );
+        assert!(!pace.is_paused());
+
+        pace.set_target_interval(STATIC_INTERVAL);
+        assert_eq!(pace.target_interval(), STATIC_INTERVAL);
+        pace.set_target_interval(BACKGROUND_INTERVAL);
+        assert_eq!(pace.target_interval(), BACKGROUND_INTERVAL);
+        pace.set_target_interval(Duration::from_millis(1));
+        assert_eq!(
+            pace.target_interval(),
+            ACTIVE_INTERVAL,
+            "dynamic updates below active cap must clamp to ACTIVE_INTERVAL"
+        );
+
+        paused.store(true, Ordering::Relaxed);
+        assert!(pace.is_paused());
+        paused.store(false, Ordering::Relaxed);
+        assert!(!pace.is_paused());
     }
 
     #[test]
