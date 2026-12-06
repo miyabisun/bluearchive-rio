@@ -282,7 +282,7 @@ fn run_memory_bench() {
         // Overlay window show / hide + 120 distinct student icon cache pressure
         let students = bluearchive_rio::students();
         if let Some(mut win) = overlay::Overlay::new() {
-            win.show(&marks, (0, 0), (2370, 1333));
+            win.show(&marks, (-32000, -32000), (2370, 1333));
             mem::report("9a. After Overlay::show (2370x1333)");
             win.hide();
             mem::report("9b. After Overlay::hide()");
@@ -298,7 +298,7 @@ fn run_memory_bench() {
                         side: 116.0,
                     })
                     .collect();
-                win.show(&batch, (0, 0), (2370, 1333));
+                win.show(&batch, (-32000, -32000), (2370, 1333));
             }
             let (ic, wd, dg) = overlay::cache_bytes();
             println!(
@@ -309,12 +309,14 @@ fn run_memory_bench() {
             );
             mem::report("9c. After Overlay 120-student stress");
             win.hide();
-            mem::report("9d. After final Overlay::hide()");
+            mem::report("9d. After Overlay::hide() (warm)");
+            win.release_buffers();
+            mem::report("9e. After Overlay::release_buffers()");
         }
         gpu.trim_scratch();
-        mem::report("9e. After gpu.trim_scratch() (paused/idle)");
+        mem::report("9f. After gpu.trim_scratch() (paused/idle)");
         drop(gpu);
-        mem::report("9f. After drop(gpu) (game closed)");
+        mem::report("9g. After drop(gpu) (game closed)");
     }
     drop(reader);
 }
@@ -557,9 +559,24 @@ fn main() {
         std::hint::black_box(img);
     });
     let mut surface = overlay::Surface::new(2370, 1333);
-    bench("overlay::Surface (8 marks, dirty)", 3, 100, || {
+    bench("overlay::Surface (8 marks, GPU D2D)", 3, 100, || {
         std::hint::black_box(surface.render(&marks));
     });
+    #[cfg(windows)]
+    if let Some(mut live_overlay) = overlay::Overlay::new() {
+        let mut marks_alt = marks.clone();
+        if let Some(Mark::Pick(area, shape)) = marks_alt.get_mut(4) {
+            *area = (area.0 + 4.0, area.1, area.2 + 4.0, area.3);
+            let _ = shape;
+        }
+        let mut toggle = false;
+        bench("overlay::Overlay::show (8m+Present)", 5, 100, || {
+            toggle = !toggle;
+            let frame = if toggle { &marks } else { &marks_alt };
+            live_overlay.show(frame, (-32000, -32000), (2370, 1333));
+        });
+        live_overlay.release_buffers();
+    }
     let swap_marks = vec![
         Mark::Swap(
             (367.5, 287.0, 762.0, 1059.0),
@@ -575,7 +592,7 @@ fn main() {
         let img = overlay::draw(&swap_marks, 2370, 1333);
         std::hint::black_box(img);
     });
-    bench("overlay::Surface (swap, dirty)", 3, 100, || {
+    bench("overlay::Surface (swap, GPU D2D)", 3, 100, || {
         std::hint::black_box(surface.render(&swap_marks));
     });
 

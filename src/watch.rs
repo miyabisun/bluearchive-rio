@@ -848,6 +848,9 @@ fn run(
                     if let Some(mut engine) = gpu.take() {
                         engine.clear_frame();
                     }
+                    if let Some(overlay) = &mut overlay {
+                        overlay.release_buffers();
+                    }
                     live.note_window_gone();
                     None
                 }
@@ -865,6 +868,9 @@ fn run(
                     overlay.hide();
                 }
                 if idle_trim.should_trim_on_idle() {
+                    if let Some(overlay) = &mut overlay {
+                        overlay.release_buffers();
+                    }
                     if let Some(engine) = &mut gpu {
                         engine.trim_scratch();
                     }
@@ -886,6 +892,9 @@ fn run(
                     overlay.hide();
                 }
                 if idle_trim.should_trim_on_idle() {
+                    if let Some(overlay) = &mut overlay {
+                        overlay.release_buffers();
+                    }
                     if let Some(engine) = &mut gpu {
                         engine.trim_scratch();
                     }

@@ -1,22 +1,18 @@
 //! The marks of `guide` drawn over the game in a Tactical HUD style: 10-degree slanted
-//! rounded parallelograms matching Blue Archive's character cards and tabs, anti-aliased
-//! SDF strokes with soft outer glow and dark contrast backing, dark-glass slanted word
-//! plates with role-colored accent bars, and glowing tactical arrows. Shown in a click-
-//! through layered window over the game (`Overlay`, on Windows).
+//! rounded parallelograms matching Blue Archive's character cards and tabs, hardware
+//! anti-aliased strokes with soft outer glow and dark contrast backing, dark-glass slanted
+//! word plates with role-colored accent bars, and glowing tactical arrows.
+//!
+//! On Windows, both the live click-through topmost window (`Overlay`) and offscreen
+//! rendering (`draw`, `Surface`) share a single GPU Direct2D + DirectWrite renderer. The
+//! live window uses DirectComposition + a premultiplied-alpha DXGI Flip-Sequential
+//! SwapChain (`WS_EX_NOREDIRECTIONBITMAP`, zero GDI redirection surface or CPU DIB).
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, LazyLock, Mutex, PoisonError},
-};
-
-use image::{
-    GrayImage, Rgba, RgbaImage,
-    imageops::{self, FilterType},
-};
+use image::{Rgba, RgbaImage};
 
 use crate::{
-    guide::{Mark, SEEK_SIDE, Shape, Way, Words},
-    history::{Area, scale, spot},
+    guide::{Mark, Shape, Words},
+    history::{Area, spot},
 };
 
 /// Horizontal shear matching Blue Archive's slanted cards and tabs (`tan(10 deg)`):
@@ -46,6 +42,7 @@ const PLATE_GLOW_RADIUS: f32 = 10.0;
 const PLATE_PAD_X: f32 = 0.44;
 const PLATE_BAR_HALF: f32 = 4.0;
 const PLATE_BAR_INSET: f32 = 10.0;
+const ROWS_TALL: f32 = 30.0;
 
 /// Swap arrow dimensions above two striker columns, on the measured screen.
 const SWAP_OVER: f32 = 24.0;
@@ -53,272 +50,53 @@ const SWAP_HEAD_LONG: f32 = 40.0;
 const SWAP_HEAD_HALF: f32 = 22.0;
 const SWAP_SHAFT_RADIUS: f32 = 5.5;
 
-/// The words' pictures (`data/words`, drawn by `make_refs`), in the order of `Words::ALL`.
-const WORDS: [&[u8]; 9] = [
-    include_bytes!("../data/words/reading.png"),
-    include_bytes!("../data/words/kept.png"),
-    include_bytes!("../data/words/known.png"),
-    include_bytes!("../data/words/read.png"),
-    include_bytes!("../data/words/unread.png"),
-    include_bytes!("../data/words/reopen.png"),
-    include_bytes!("../data/words/swap.png"),
-    include_bytes!("../data/words/change.png"),
-    include_bytes!("../data/words/fits.png"),
-];
+/// Bounded LRU cap for cached student portrait textures (at most ~10 student icons appear
+/// on a single frame).
+const MAX_ICON_CACHE: usize = 24;
 
-/// The digits and unit for the row distance badge (`data/words`, drawn by `make_refs`).
-const DIGITS: [&[u8]; 10] = [
-    include_bytes!("../data/words/digit-0.png"),
-    include_bytes!("../data/words/digit-1.png"),
-    include_bytes!("../data/words/digit-2.png"),
-    include_bytes!("../data/words/digit-3.png"),
-    include_bytes!("../data/words/digit-4.png"),
-    include_bytes!("../data/words/digit-5.png"),
-    include_bytes!("../data/words/digit-6.png"),
-    include_bytes!("../data/words/digit-7.png"),
-    include_bytes!("../data/words/digit-8.png"),
-    include_bytes!("../data/words/digit-9.png"),
-];
-const ROWS_UNIT: &[u8] = include_bytes!("../data/words/rows.png");
-const ROWS_TALL: f32 = 30.0;
-
-/// Precomputed lookup table for `(1.0 - t).powf(2.1)` across `t in [0, 1]`.
-static GLOW_LUT: LazyLock<[f32; 257]> = LazyLock::new(|| {
-    std::array::from_fn(|i| {
-        let t = i as f32 / 256.0;
-        (1.0 - t).max(0.0).powf(2.1)
-    })
-});
-
+/// Smooth outer-glow attenuation matching `(1.0 - t).powf(2.1)`.
 #[inline]
 fn glow_falloff(t: f32) -> f32 {
-    let scaled = (t * 256.0).clamp(0.0, 256.0);
-    let idx = scaled as usize;
-    if idx >= 256 {
-        return 0.0;
-    }
-    let frac = scaled - idx as f32;
-    let a = GLOW_LUT[idx];
-    let b = GLOW_LUT[idx + 1];
-    a + (b - a) * frac
+    (1.0 - t.clamp(0.0, 1.0)).max(0.0).powf(2.1)
 }
 
-/// Decoded static PNG masks (9 words, 10 digits, 1 rows unit) loaded once.
-struct DecodedAssets {
-    words: [Option<GrayImage>; 9],
-    digits: [Option<GrayImage>; 10],
-    rows_unit: Option<GrayImage>,
-}
-
-static DECODED_ASSETS: LazyLock<DecodedAssets> = LazyLock::new(|| {
-    let load = |bytes: &[u8]| image::load_from_memory(bytes).ok().map(|i| i.to_luma8());
-    DecodedAssets {
-        words: WORDS.map(load),
-        digits: DIGITS.map(load),
-        rows_unit: load(ROWS_UNIT),
-    }
-});
-
-/// Cached portrait already composited over `ICON_GROUND` in premultiplied BGRA8.
-/// Keeping only one pixel format halves icon cache memory; `PremulBgraTarget` copies
-/// interior spans directly and scales premultiplied alpha along anti-aliased edges.
-struct CachedIcon {
-    side: u32,
-    bgra: Box<[[u8; 4]]>,
-}
-
-/// Bounded LRU caps for overlay asset caches (at most ~10 student icons appear on one
-/// frame, and only 9 HUD words + 11 digit/unit glyphs exist).
-const MAX_ICON_CACHE: usize = 24;
-const MAX_WORD_CACHE: usize = 12;
-const MAX_DIGIT_CACHE: usize = 16;
-
-struct LruEntry<V> {
-    tick: u64,
-    value: Arc<V>,
-}
-
-/// Cache for decoded/resized student portraits and resized HUD word/digit masks.
-#[derive(Default)]
-struct AssetCache {
-    tick: u64,
-    icons: HashMap<(i64, u32), LruEntry<CachedIcon>>,
-    words: HashMap<(usize, u32, u32), LruEntry<GrayImage>>,
-    digits: HashMap<(usize, u32, u32), LruEntry<GrayImage>>,
-}
-
-impl AssetCache {
-    fn next_tick(&mut self) -> u64 {
-        self.tick = self.tick.wrapping_add(1);
-        self.tick
-    }
-
-    fn get<K: Eq + std::hash::Hash, V>(
-        tick: &mut u64,
-        map: &mut HashMap<K, LruEntry<V>>,
-        key: &K,
-    ) -> Option<Arc<V>> {
-        let entry = map.get_mut(key)?;
-        *tick = tick.wrapping_add(1);
-        entry.tick = *tick;
-        Some(Arc::clone(&entry.value))
-    }
-
-    fn insert<K: Eq + std::hash::Hash + Copy, V>(
-        tick: &mut u64,
-        map: &mut HashMap<K, LruEntry<V>>,
-        key: K,
-        value: Arc<V>,
-        limit: usize,
-    ) {
-        if !map.contains_key(&key)
-            && map.len() >= limit
-            && let Some(oldest) = map.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| *k)
-        {
-            map.remove(&oldest);
-        }
-        *tick = tick.wrapping_add(1);
-        map.insert(key, LruEntry { tick: *tick, value });
-    }
-
-    fn clear(&mut self) {
-        self.icons.clear();
-        self.icons.shrink_to_fit();
-        self.words.clear();
-        self.words.shrink_to_fit();
-        self.digits.clear();
-        self.digits.shrink_to_fit();
+/// Role accent colour paired with each Tactical HUD status phrase.
+fn role_accent(words: Words) -> Rgba<u8> {
+    match words {
+        Words::Reading | Words::Reopen => NEUTRAL,
+        Words::Kept | Words::Read | Words::Fits => DONE,
+        Words::Known => BEFORE,
+        Words::Unread | Words::Swap | Words::Change => PICK,
     }
 }
 
-static ASSET_CACHE: LazyLock<Mutex<AssetCache>> = LazyLock::new(Mutex::default);
-
-/// Clears the decoded overlay asset caches (called when the overlay hides).
-pub fn clear_cache() {
-    let mut cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    cache.clear();
+/// Pixel-space geometry of a slanted or upright rounded box.
+#[derive(Clone, Copy)]
+struct BoxSpec {
+    cx: f32,
+    cy: f32,
+    hw: f32,
+    hy: f32,
+    r: f32,
+    slant: f32,
 }
 
-/// Approximate heap bytes currently held by overlay decoded caches (icons, words, digits).
-pub fn cache_bytes() -> (usize, usize, usize) {
-    let cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    let icons: usize = cache.icons.values().map(|e| e.value.bgra.len() * 4).sum();
-    let words: usize = cache
-        .words
-        .values()
-        .map(|e| e.value.as_raw().capacity())
-        .sum();
-    let digits: usize = cache
-        .digits
-        .values()
-        .map(|e| e.value.as_raw().capacity())
-        .sum();
-    (icons, words, digits)
-}
-
-fn cached_icon(student: i64, side: u32) -> Option<Arc<CachedIcon>> {
-    {
-        let mut cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        let AssetCache { tick, icons, .. } = &mut *cache;
-        if let Some(img) = AssetCache::get(tick, icons, &(student, side)) {
-            return Some(img);
-        }
-    }
-    let bytes = crate::icon(student)?;
-    let icon = image::load_from_memory(bytes).ok()?.to_rgba8();
-    let resized = imageops::resize(&icon, side, side, FilterType::Lanczos3);
-    let n = (side as usize) * (side as usize);
-    let mut bgra = Vec::with_capacity(n);
-    for px in resized.as_raw().as_chunks::<4>().0 {
-        let mut composed = ICON_GROUND.0;
-        blend_straight(&mut composed, Rgba(*px));
-        bgra.push(to_premul_bgra(Rgba(composed)));
-    }
-    let entry = Arc::new(CachedIcon {
-        side,
-        bgra: bgra.into_boxed_slice(),
-    });
-    let mut cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    let _ = cache.next_tick();
-    let AssetCache { tick, icons, .. } = &mut *cache;
-    AssetCache::insert(
-        tick,
-        icons,
-        (student, side),
-        Arc::clone(&entry),
-        MAX_ICON_CACHE,
-    );
-    Some(entry)
-}
-
-fn cached_word(index: usize, wide: u32, high: u32) -> Option<Arc<GrayImage>> {
-    {
-        let mut cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        let AssetCache { tick, words, .. } = &mut *cache;
-        if let Some(img) = AssetCache::get(tick, words, &(index, wide, high)) {
-            return Some(img);
-        }
-    }
-    let base = DECODED_ASSETS.words[index].as_ref()?;
-    let resized = Arc::new(imageops::resize(base, wide, high, FilterType::Triangle));
-    let mut cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    let AssetCache { tick, words, .. } = &mut *cache;
-    AssetCache::insert(
-        tick,
-        words,
-        (index, wide, high),
-        Arc::clone(&resized),
-        MAX_WORD_CACHE,
-    );
-    Some(resized)
-}
-
-/// `index` 0..10 for digits '0'..='9', `10` for `ROWS_UNIT`.
-fn cached_digit(index: usize, wide: u32, high: u32) -> Option<Arc<GrayImage>> {
-    {
-        let mut cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        let AssetCache { tick, digits, .. } = &mut *cache;
-        if let Some(img) = AssetCache::get(tick, digits, &(index, wide, high)) {
-            return Some(img);
-        }
-    }
-    let base = if index < 10 {
-        DECODED_ASSETS.digits[index].as_ref()?
-    } else {
-        DECODED_ASSETS.rows_unit.as_ref()?
-    };
-    let resized = Arc::new(imageops::resize(base, wide, high, FilterType::Triangle));
-    let mut cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    let AssetCache { tick, digits, .. } = &mut *cache;
-    AssetCache::insert(
-        tick,
-        digits,
-        (index, wide, high),
-        Arc::clone(&resized),
-        MAX_DIGIT_CACHE,
-    );
-    Some(resized)
-}
-
-/// Inclusive-start, exclusive-end pixel bounding box touched by rendered marks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DirtyRect {
-    pub x0: u32,
-    pub y0: u32,
-    pub x1: u32,
-    pub y1: u32,
-}
-
-impl DirtyRect {
-    fn union(a: Option<Self>, b: Option<Self>) -> Option<Self> {
-        match (a, b) {
-            (Some(a), Some(b)) => Some(Self {
-                x0: a.x0.min(b.x0),
-                y0: a.y0.min(b.y0),
-                x1: a.x1.max(b.x1),
-                y1: a.y1.max(b.y1),
-            }),
-            (a, b) => a.or(b),
+impl BoxSpec {
+    fn from_area(dims: (u32, u32), s: f32, (left, top, right, bottom): Area, shape: Shape) -> Self {
+        let (x0, y0) = spot(dims, s, (left, top));
+        let (x1, y1) = spot(dims, s, (right, bottom));
+        let (hw, hy) = (((x1 - x0) / 2.0).max(1.0), ((y1 - y0) / 2.0).max(1.0));
+        let (slant, r) = match shape {
+            Shape::Slanted => (SLANT, (hy * 0.24).clamp(5.0 * s, 12.0 * s)),
+            Shape::Rounded => (0.0, (hw.min(hy) * 0.16).clamp(8.0 * s, 16.0 * s)),
+        };
+        Self {
+            cx: (x0 + x1) / 2.0,
+            cy: (y0 + y1) / 2.0,
+            hw,
+            hy,
+            r,
+            slant,
         }
     }
 }
@@ -327,29 +105,6 @@ impl DirtyRect {
 #[inline]
 fn div255(v: u32) -> u8 {
     ((v + 128 + ((v + 128) >> 8)) >> 8) as u8
-}
-
-/// Straight-alpha Porter-Duff "source over" pixel compositing with fast paths for
-/// transparent destinations and opaque sources.
-#[inline]
-fn blend_straight(dst: &mut [u8; 4], src: Rgba<u8>) {
-    let sa = src.0[3];
-    if sa == 0 {
-        return;
-    }
-    let da = dst[3];
-    if da == 0 || sa == 255 {
-        *dst = src.0;
-        return;
-    }
-    let sa_f = f32::from(sa);
-    let da_inv = f32::from(da) * (255.0 - sa_f) / 255.0;
-    let out_a = sa_f + da_inv;
-    let inv_out = 1.0 / out_a;
-    dst[0] = ((f32::from(src.0[0]) * sa_f + f32::from(dst[0]) * da_inv) * inv_out + 0.5) as u8;
-    dst[1] = ((f32::from(src.0[1]) * sa_f + f32::from(dst[1]) * da_inv) * inv_out + 0.5) as u8;
-    dst[2] = ((f32::from(src.0[2]) * sa_f + f32::from(dst[2]) * da_inv) * inv_out + 0.5) as u8;
-    dst[3] = (out_a + 0.5).min(255.0) as u8;
 }
 
 /// Premultiplies straight RGBA8 into `[b, g, r, a]`.
@@ -370,32 +125,7 @@ fn to_premul_bgra(c: Rgba<u8>) -> [u8; 4] {
     ]
 }
 
-/// Premultiplied BGRA8 source-over on two already-premultiplied `[b, g, r, a]` pixels.
-#[inline]
-fn over_premul_bgra(dst: &mut [u8; 4], src: [u8; 4]) {
-    let sa = u32::from(src[3]);
-    if sa == 0 {
-        return;
-    }
-    if dst[3] == 0 || sa == 255 {
-        *dst = src;
-        return;
-    }
-    let inv_sa = 255 - sa;
-    dst[0] = (u32::from(src[0]) + u32::from(div255(u32::from(dst[0]) * inv_sa))).min(255) as u8;
-    dst[1] = (u32::from(src[1]) + u32::from(div255(u32::from(dst[1]) * inv_sa))).min(255) as u8;
-    dst[2] = (u32::from(src[2]) + u32::from(div255(u32::from(dst[2]) * inv_sa))).min(255) as u8;
-    dst[3] = (sa + u32::from(div255(u32::from(dst[3]) * inv_sa))).min(255) as u8;
-}
-
-/// Premultiplied BGRA8 Porter-Duff "source over" from straight RGBA8 source.
-#[inline]
-fn blend_premul_bgra(dst: &mut [u8; 4], src: Rgba<u8>) {
-    over_premul_bgra(dst, to_premul_bgra(src));
-}
-
-/// Converts a premultiplied BGRA8 pixel back to straight RGBA8 (used only by the CPU
-/// `RgbaTarget` path in tests/CLI so `CachedIcon` does not store a second RGBA buffer).
+/// Converts a premultiplied BGRA8 pixel back to straight RGBA8.
 #[inline]
 fn from_premul_bgra(p: [u8; 4]) -> Rgba<u8> {
     let a = u32::from(p[3]);
@@ -409,1274 +139,123 @@ fn from_premul_bgra(p: [u8; 4]) -> Rgba<u8> {
     Rgba([un(p[2]), un(p[1]), un(p[0]), p[3]])
 }
 
-/// Scales a premultiplied BGRA8 pixel by coverage `factor in [0, 1]`.
-#[inline]
-fn scale_premul_bgra(p: [u8; 4], factor: f32) -> [u8; 4] {
-    let m = (factor.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-    [
-        div255(u32::from(p[0]) * m),
-        div255(u32::from(p[1]) * m),
-        div255(u32::from(p[2]) * m),
-        div255(u32::from(p[3]) * m),
-    ]
+/// Clears cached overlay GPU bitmaps and offscreen render targets.
+pub fn clear_cache() {
+    #[cfg(windows)]
+    d2d::clear_cache();
+    #[cfg(not(windows))]
+    cpu::clear_cache();
 }
 
-/// Abstract pixel target allowing the Tactical HUD rasterizer to draw directly into
-/// either an `RgbaImage` (`overlay::draw`) or a persistent Windows BGRA8 DIBSection
-/// (`Overlay::show`) with zero intermediate copies.
-trait PixelTarget {
-    fn dimensions(&self) -> (u32, u32);
-    fn mark_dirty(&mut self, rect: DirtyRect);
-    fn finish_mark(&mut self);
-    fn row_mut(&mut self, y: u32) -> &mut [[u8; 4]];
-    fn blend_px(dst: &mut [u8; 4], src: Rgba<u8>);
-    fn blend_premul_px(dst: &mut [u8; 4], src_bgra: [u8; 4], src_straight: Rgba<u8>);
-    fn blend_premul_only(dst: &mut [u8; 4], src_bgra: [u8; 4]);
-    fn blend_premul_masked(dst: &mut [u8; 4], src_bgra: [u8; 4], mask: f32);
-}
-
-struct RgbaTarget<'a> {
-    width: u32,
-    height: u32,
-    raw: &'a mut [u8],
-}
-
-impl PixelTarget for RgbaTarget<'_> {
-    #[inline]
-    fn dimensions(&self) -> (u32, u32) {
-        (self.width, self.height)
+/// Approximate bytes currently held by overlay decoded/GPU caches `(icons, words, digits)`.
+pub fn cache_bytes() -> (usize, usize, usize) {
+    #[cfg(windows)]
+    {
+        d2d::cache_bytes()
     }
-
-    #[inline]
-    fn mark_dirty(&mut self, _rect: DirtyRect) {}
-
-    #[inline]
-    fn finish_mark(&mut self) {}
-
-    #[inline]
-    fn row_mut(&mut self, y: u32) -> &mut [[u8; 4]] {
-        let w = self.width as usize;
-        let off = y as usize * w * 4;
-        self.raw[off..off + w * 4].as_chunks_mut::<4>().0
-    }
-
-    #[inline]
-    fn blend_px(dst: &mut [u8; 4], src: Rgba<u8>) {
-        blend_straight(dst, src);
-    }
-
-    #[inline]
-    fn blend_premul_px(dst: &mut [u8; 4], _src_bgra: [u8; 4], src_straight: Rgba<u8>) {
-        blend_straight(dst, src_straight);
-    }
-
-    #[inline]
-    fn blend_premul_only(dst: &mut [u8; 4], src_bgra: [u8; 4]) {
-        blend_straight(dst, from_premul_bgra(src_bgra));
-    }
-
-    #[inline]
-    fn blend_premul_masked(dst: &mut [u8; 4], src_bgra: [u8; 4], mask: f32) {
-        blend_straight(dst, with_alpha(from_premul_bgra(src_bgra), mask));
-    }
-}
-
-struct PremulBgraTarget<'a> {
-    width: u32,
-    height: u32,
-    raw: &'a mut [u8],
-    current_mark: Option<DirtyRect>,
-    dirty: Vec<DirtyRect>,
-}
-
-impl PremulBgraTarget<'_> {
-    fn dirty_union(&self) -> Option<DirtyRect> {
-        self.dirty
-            .iter()
-            .copied()
-            .fold(None, |acc, r| DirtyRect::union(acc, Some(r)))
-    }
-}
-
-impl PixelTarget for PremulBgraTarget<'_> {
-    #[inline]
-    fn dimensions(&self) -> (u32, u32) {
-        (self.width, self.height)
-    }
-
-    #[inline]
-    fn mark_dirty(&mut self, rect: DirtyRect) {
-        if rect.x0 < rect.x1 && rect.y0 < rect.y1 {
-            self.current_mark = DirtyRect::union(self.current_mark, Some(rect));
-        }
-    }
-
-    #[inline]
-    fn finish_mark(&mut self) {
-        if let Some(rect) = self.current_mark.take() {
-            self.dirty.push(rect);
-        }
-    }
-
-    #[inline]
-    fn row_mut(&mut self, y: u32) -> &mut [[u8; 4]] {
-        let w = self.width as usize;
-        let off = y as usize * w * 4;
-        self.raw[off..off + w * 4].as_chunks_mut::<4>().0
-    }
-
-    #[inline]
-    fn blend_px(dst: &mut [u8; 4], src: Rgba<u8>) {
-        blend_premul_bgra(dst, src);
-    }
-
-    #[inline]
-    fn blend_premul_px(dst: &mut [u8; 4], src_bgra: [u8; 4], _src_straight: Rgba<u8>) {
-        over_premul_bgra(dst, src_bgra);
-    }
-
-    #[inline]
-    fn blend_premul_only(dst: &mut [u8; 4], src_bgra: [u8; 4]) {
-        over_premul_bgra(dst, src_bgra);
-    }
-
-    #[inline]
-    fn blend_premul_masked(dst: &mut [u8; 4], src_bgra: [u8; 4], mask: f32) {
-        over_premul_bgra(dst, scale_premul_bgra(src_bgra, mask));
-    }
-}
-
-/// Clears only `rects` inside a `width`-wide 32-bit pixel buffer.
-fn clear_rects_bgra(raw: &mut [u8], width: u32, height: u32, rects: &[DirtyRect]) {
-    let stride = width as usize * 4;
-    for &rect in rects {
-        let x0 = rect.x0.min(width) as usize;
-        let x1 = rect.x1.min(width) as usize;
-        let y0 = rect.y0.min(height) as usize;
-        let y1 = rect.y1.min(height) as usize;
-        if x0 >= x1 || y0 >= y1 {
-            continue;
-        }
-        let row_len = (x1 - x0) * 4;
-        for y in y0..y1 {
-            let off = y * stride + x0 * 4;
-            raw[off..off + row_len].fill(0);
-        }
-    }
-}
-
-/// Reusable premultiplied BGRA8 overlay surface with per-mark dirty-rectangle clearing,
-/// matching the exact persistent DIBSection rendering path used by `Overlay` on Windows.
-pub struct Surface {
-    width: u32,
-    height: u32,
-    pixels: Vec<u8>,
-    prev_dirty: Vec<DirtyRect>,
-}
-
-impl Surface {
-    pub fn new(width: u32, height: u32) -> Self {
-        Self {
-            width,
-            height,
-            pixels: vec![0u8; width as usize * height as usize * 4],
-            prev_dirty: Vec::new(),
-        }
-    }
-
-    /// Clears only the previous frame's per-mark dirty regions and renders `marks`
-    /// directly in premultiplied BGRA8, returning the union dirty rectangle to upload.
-    pub fn render(&mut self, marks: &[Mark]) -> Option<DirtyRect> {
-        let prev_union = self
-            .prev_dirty
-            .iter()
-            .copied()
-            .fold(None, |acc, r| DirtyRect::union(acc, Some(r)));
-        clear_rects_bgra(&mut self.pixels, self.width, self.height, &self.prev_dirty);
-        let mut target = PremulBgraTarget {
-            width: self.width,
-            height: self.height,
-            raw: &mut self.pixels,
-            current_mark: None,
-            dirty: Vec::with_capacity(marks.len()),
-        };
-        draw_into(marks, &mut target);
-        let new_union = target.dirty_union();
-        self.prev_dirty = target.dirty;
-        DirtyRect::union(prev_union, new_union)
-    }
-}
-
-#[inline]
-fn with_alpha(colour: Rgba<u8>, factor: f32) -> Rgba<u8> {
-    Rgba([
-        colour.0[0],
-        colour.0[1],
-        colour.0[2],
-        (f32::from(colour.0[3]) * factor.clamp(0.0, 1.0)).round() as u8,
-    ])
-}
-
-#[inline]
-fn stroke_cov(d: f32, inner_d: f32, outer_d: f32) -> f32 {
-    let outer = (0.5 - (d - outer_d)).clamp(0.0, 1.0);
-    let inner = (0.5 - (d - inner_d)).clamp(0.0, 1.0);
-    (outer - inner).clamp(0.0, 1.0)
-}
-
-/// Signed distance to a line segment `a`..`b`.
-#[inline]
-fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let (pax, pay) = (px - ax, py - ay);
-    let (bax, bay) = (bx - ax, by - ay);
-    let denom = bax * bax + bay * bay;
-    let h = if denom > 1e-6 {
-        ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let (dx, dy) = (pax - bax * h, pay - bay * h);
-    (dx * dx + dy * dy).sqrt()
-}
-
-/// Signed distance to a triangle (negative inside, positive outside).
-#[inline]
-fn sd_triangle(px: f32, py: f32, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32)) -> f32 {
-    let (e0x, e0y) = (p1.0 - p0.0, p1.1 - p0.1);
-    let (e1x, e1y) = (p2.0 - p1.0, p2.1 - p1.1);
-    let (e2x, e2y) = (p0.0 - p2.0, p0.1 - p2.1);
-    let (v0x, v0y) = (px - p0.0, py - p0.1);
-    let (v1x, v1y) = (px - p1.0, py - p1.1);
-    let (v2x, v2y) = (px - p2.0, py - p2.1);
-    let proj = |vx: f32, vy: f32, ex: f32, ey: f32| {
-        let h = ((vx * ex + vy * ey) / (ex * ex + ey * ey).max(1e-6)).clamp(0.0, 1.0);
-        let (dx, dy) = (vx - ex * h, vy - ey * h);
-        dx * dx + dy * dy
-    };
-    let s = (e0x * e2y - e0y * e2x).signum();
-    let d0 = (proj(v0x, v0y, e0x, e0y), s * (v0x * e0y - v0y * e0x));
-    let d1 = (proj(v1x, v1y, e1x, e1y), s * (v1x * e1y - v1y * e1x));
-    let d2 = (proj(v2x, v2y, e2x, e2y), s * (v2x * e2y - v2y * e2x));
-    -d0.0.min(d1.0).min(d2.0).sqrt() * d0.1.min(d1.1).min(d2.1).signum()
-}
-
-/// Pixel-space geometry of a slanted or upright rounded box.
-#[derive(Clone, Copy)]
-struct BoxSpec {
-    cx: f32,
-    cy: f32,
-    hw: f32,
-    hy: f32,
-    r: f32,
-    slant: f32,
-}
-
-impl BoxSpec {
-    fn bounds(&self, pad: f32, width: u32, height: u32) -> (u32, u32, u32, u32) {
-        let pad_x = pad + self.slant.abs() * self.hy + 2.0;
-        let pad_y = pad + 2.0;
-        let x0 = (self.cx - self.hw - pad_x).floor().max(0.0) as u32;
-        let y0 = (self.cy - self.hy - pad_y).floor().max(0.0) as u32;
-        let x1 = (self.cx + self.hw + pad_x).ceil().min(width as f32) as u32;
-        let y1 = (self.cy + self.hy + pad_y).ceil().min(height as f32) as u32;
-        (x0, y0, x1, y1)
-    }
-
-    /// Signed distance from `(px, py)` to this rounded parallelogram (0 slant = upright rect).
-    /// Avoids `sqrt()` for all straight-edge and interior pixels (only the 4 rounded corner
-    /// quadrants evaluate `sqrt`).
-    #[inline]
-    fn sd_fast(&self, px: f32, py: f32, r: f32, inv_hypot: f32) -> f32 {
-        let dx = px - self.cx;
-        let dy = py - self.cy;
-        let ux = dx + self.slant * dy;
-        let qx = ux.abs() - (self.hw - r);
-        let qy = dy.abs() - (self.hy - r);
-        let d = if qx > 0.0 && qy > 0.0 {
-            (qx * qx + qy * qy).sqrt() - r
-        } else {
-            qx.max(qy) - r
-        };
-        // Compensate horizontal shear on slanted side edges so stroke thickness stays uniform.
-        if qx > qy && self.slant != 0.0 {
-            d * inv_hypot
-        } else {
-            d
-        }
-    }
-
-    #[inline]
-    fn precompute(&self) -> (f32, f32, f32) {
-        let r = self.r.min(self.hw).min(self.hy).max(0.0);
-        let hypot = (1.0 + self.slant * self.slant).sqrt();
-        (r, hypot, 1.0 / hypot)
-    }
-
-    /// Horizontal range `[skip_x0, skip_x1)` on scanline `y` guaranteed to satisfy
-    /// `sd(x + 0.5, y + 0.5) < -margin`, allowing ring/stroke passes to skip empty interiors.
-    #[inline]
-    fn inner_skip(&self, y: u32, margin: f32, r: f32, hypot: f32, x0: u32, x1: u32) -> (u32, u32) {
-        let dy = (y as f32 + 0.5) - self.cy;
-        if dy.abs() >= self.hy - r - margin {
-            return (x1, x1);
-        }
-        let inner_hx = self.hw - r - margin * hypot;
-        if inner_hx <= 1.0 {
-            return (x1, x1);
-        }
-        let mid_x = self.cx - self.slant * dy;
-        let sx0 = ((mid_x - inner_hx).ceil() as i32).clamp(x0 as i32, x1 as i32) as u32;
-        let sx1 = ((mid_x + inner_hx - 1.0).floor() as i32).clamp(sx0 as i32, x1 as i32) as u32;
-        (sx0, sx1)
-    }
-}
-
-struct Canvas<'a, T: PixelTarget> {
-    target: &'a mut T,
-    scale: f32,
-}
-
-impl<T: PixelTarget> Canvas<'_, T> {
-    #[inline]
-    fn pt(&self, point: (f32, f32)) -> (f32, f32) {
-        spot(self.target.dimensions(), self.scale, point)
-    }
-
-    /// Converts a measured `Area` and `Shape` into a pixel-space `BoxSpec`.
-    fn box_of(&self, (left, top, right, bottom): Area, shape: Shape) -> BoxSpec {
-        let (x0, y0) = self.pt((left, top));
-        let (x1, y1) = self.pt((right, bottom));
-        let (hw, hy) = (((x1 - x0) / 2.0).max(1.0), ((y1 - y0) / 2.0).max(1.0));
-        let (slant, r) = match shape {
-            Shape::Slanted => (
-                SLANT,
-                (hy * 0.24).clamp(5.0 * self.scale, 12.0 * self.scale),
-            ),
-            Shape::Rounded => (
-                0.0,
-                (hw.min(hy) * 0.16).clamp(8.0 * self.scale, 16.0 * self.scale),
-            ),
-        };
-        BoxSpec {
-            cx: (x0 + x1) / 2.0,
-            cy: (y0 + y1) / 2.0,
-            hw,
-            hy,
-            r,
-            slant,
-        }
-    }
-
-    fn fill_box(&mut self, spec: BoxSpec, colour: Rgba<u8>) {
-        let (w, h) = self.target.dimensions();
-        let (x0, y0, x1, y1) = spec.bounds(1.5, w, h);
-        self.target.mark_dirty(DirtyRect { x0, y0, x1, y1 });
-        let (r, hypot, inv_hypot) = spec.precompute();
-        let premul = to_premul_bgra(colour);
-        for y in y0..y1 {
-            let py = y as f32 + 0.5;
-            let (sx0, sx1) = spec.inner_skip(y, 1.5, r, hypot, x0, x1);
-            let row = self.target.row_mut(y);
-            for x in x0..sx0 {
-                let cov = (0.5 - spec.sd_fast(x as f32 + 0.5, py, r, inv_hypot)).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    T::blend_px(&mut row[x as usize], with_alpha(colour, cov));
-                }
-            }
-            for px in &mut row[sx0 as usize..sx1 as usize] {
-                T::blend_premul_px(px, premul, colour);
-            }
-            for x in sx1..x1 {
-                let cov = (0.5 - spec.sd_fast(x as f32 + 0.5, py, r, inv_hypot)).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    T::blend_px(&mut row[x as usize], with_alpha(colour, cov));
-                }
-            }
-        }
-    }
-
-    /// Draws an anti-aliased stroke spanning `[inner_d, outer_d]` relative to the box contour.
-    fn stroke_box(&mut self, spec: BoxSpec, inner_d: f32, outer_d: f32, colour: Rgba<u8>) {
-        let (w, h) = self.target.dimensions();
-        let (x0, y0, x1, y1) = spec.bounds(outer_d.max(0.0) + 2.0, w, h);
-        self.target.mark_dirty(DirtyRect { x0, y0, x1, y1 });
-        let (r, hypot, inv_hypot) = spec.precompute();
-        let skip_margin = (-inner_d).max(0.0) + 1.5;
-        let d_min = inner_d - 0.5;
-        let d_max = outer_d + 0.5;
-        for y in y0..y1 {
-            let py = y as f32 + 0.5;
-            let (sx0, sx1) = spec.inner_skip(y, skip_margin, r, hypot, x0, x1);
-            let row = self.target.row_mut(y);
-            for x in x0..sx0 {
-                let d = spec.sd_fast(x as f32 + 0.5, py, r, inv_hypot);
-                if d > d_min && d < d_max {
-                    let cov = stroke_cov(d, inner_d, outer_d);
-                    if cov > 0.0 {
-                        T::blend_px(&mut row[x as usize], with_alpha(colour, cov));
-                    }
-                }
-            }
-            for x in sx1..x1 {
-                let d = spec.sd_fast(x as f32 + 0.5, py, r, inv_hypot);
-                if d > d_min && d < d_max {
-                    let cov = stroke_cov(d, inner_d, outer_d);
-                    if cov > 0.0 {
-                        T::blend_px(&mut row[x as usize], with_alpha(colour, cov));
-                    }
-                }
-            }
-        }
-    }
-
-    /// Tactical HUD frame in a single fused SDF pass backed by a precomputed 1D distance
-    /// LUT (soft outer glow, dark contrast backing, vivid role stroke, and white core).
-    /// When `interior_fill` is `Some(fill)`, fills the box interior (`d <= inner_clip`) in
-    /// the same pass with zero extra SDF evaluations.
-    fn frame_box_with_fill(
-        &mut self,
-        spec: BoxSpec,
-        colour: Rgba<u8>,
-        thick: f32,
-        interior_fill: Option<Rgba<u8>>,
-    ) {
-        const LUT_N: usize = 256;
-        let t = (thick * self.scale).max(2.0);
-        let glow = (GLOW_RADIUS * self.scale).max(4.0);
-        let rim = (1.5 * self.scale).max(1.0);
-        let inner_clip = -t - rim;
-        let outer_colour = 0.5 * self.scale;
-        let core_in = -t * 0.45;
-        let core_out = -t * 0.15;
-
-        let d_min = inner_clip - 0.75;
-        let d_max = glow + 0.25;
-        let span = d_max - d_min;
-        let inv_span = (LUT_N - 1) as f32 / span;
-        let mut lut_straight = [Rgba([0u8, 0, 0, 0]); LUT_N];
-        let mut lut_bgra = [[0u8; 4]; LUT_N];
-        for i in 0..LUT_N {
-            let d = d_min + (i as f32) * (span / (LUT_N - 1) as f32);
-            let mut acc = [0u8; 4];
-            if let Some(fill) = interior_fill {
-                let fcov = (0.5 - d).clamp(0.0, 1.0);
-                if fcov > 0.0 {
-                    blend_straight(&mut acc, with_alpha(fill, fcov));
-                }
-            }
-            if d >= inner_clip {
-                let ad = d.abs();
-                if ad < glow {
-                    let g = glow_falloff(ad / glow) * 0.50;
-                    if g > 0.002 {
-                        blend_straight(&mut acc, with_alpha(colour, g));
-                    }
-                }
-            }
-            let back_cov = stroke_cov(d, inner_clip, rim);
-            if back_cov > 0.0 {
-                blend_straight(&mut acc, with_alpha(BACKING, back_cov));
-            }
-            let col_cov = stroke_cov(d, -t, outer_colour);
-            if col_cov > 0.0 {
-                blend_straight(&mut acc, with_alpha(colour, col_cov));
-            }
-            let core_cov = stroke_cov(d, core_in, core_out);
-            if core_cov > 0.0 {
-                blend_straight(&mut acc, with_alpha(WHITE_CORE, core_cov));
-            }
-            lut_straight[i] = Rgba(acc);
-            lut_bgra[i] = to_premul_bgra(Rgba(acc));
-        }
-
-        let (w, h) = self.target.dimensions();
-        let (x0, y0, x1, y1) = spec.bounds(glow + 2.0, w, h);
-        self.target.mark_dirty(DirtyRect { x0, y0, x1, y1 });
-        let (r, hypot, inv_hypot) = spec.precompute();
-        let skip_margin = (-d_min) + 0.5;
-        let fill_bgra = interior_fill.map(to_premul_bgra);
-
-        for y in y0..y1 {
-            let py = y as f32 + 0.5;
-            let (sx0, sx1) = spec.inner_skip(y, skip_margin, r, hypot, x0, x1);
-            let row = self.target.row_mut(y);
-            for x in x0..sx0 {
-                let d = spec.sd_fast(x as f32 + 0.5, py, r, inv_hypot);
-                if d <= d_min {
-                    if let (Some(fill), Some(bgra)) = (interior_fill, fill_bgra) {
-                        T::blend_premul_px(&mut row[x as usize], bgra, fill);
-                    }
-                } else if d < d_max {
-                    let idx = ((d - d_min) * inv_span + 0.5) as usize;
-                    T::blend_premul_px(&mut row[x as usize], lut_bgra[idx], lut_straight[idx]);
-                }
-            }
-            if let (Some(fill), Some(bgra)) = (interior_fill, fill_bgra) {
-                for px in &mut row[sx0 as usize..sx1 as usize] {
-                    T::blend_premul_px(px, bgra, fill);
-                }
-            }
-            for x in sx1..x1 {
-                let d = spec.sd_fast(x as f32 + 0.5, py, r, inv_hypot);
-                if d <= d_min {
-                    if let (Some(fill), Some(bgra)) = (interior_fill, fill_bgra) {
-                        T::blend_premul_px(&mut row[x as usize], bgra, fill);
-                    }
-                } else if d < d_max {
-                    let idx = ((d - d_min) * inv_span + 0.5) as usize;
-                    T::blend_premul_px(&mut row[x as usize], lut_bgra[idx], lut_straight[idx]);
-                }
-            }
-        }
-    }
-
-    fn frame_box(&mut self, spec: BoxSpec, colour: Rgba<u8>, thick: f32) {
-        self.frame_box_with_fill(spec, colour, thick, None);
-    }
-
-    /// Fused single-pass dark-glass plate with outer glow and crisp border stroke,
-    /// using a 1D distance LUT for the border/glow and direct span fill for the interior.
-    fn plate_box(&mut self, spec: BoxSpec, glow_radius: f32, fill: Rgba<u8>, stroke: Rgba<u8>) {
-        const LUT_N: usize = 256;
-        let inner_clip = -2.0 * self.scale;
-        let stroke_in = -2.2 * self.scale;
-        let stroke_out = 0.3 * self.scale;
-        let d_min = stroke_in.min(inner_clip) - 0.75;
-        let d_max = glow_radius + 0.25;
-        let span = d_max - d_min;
-        let inv_span = (LUT_N - 1) as f32 / span;
-        let mut lut_straight = [Rgba([0u8, 0, 0, 0]); LUT_N];
-        let mut lut_bgra = [[0u8; 4]; LUT_N];
-        for i in 0..LUT_N {
-            let d = d_min + (i as f32) * (span / (LUT_N - 1) as f32);
-            let mut acc = [0u8; 4];
-            if d >= inner_clip {
-                let ad = d.abs();
-                if ad < glow_radius {
-                    let g = glow_falloff(ad / glow_radius) * 0.38;
-                    if g > 0.002 {
-                        blend_straight(&mut acc, with_alpha(stroke, g));
-                    }
-                }
-            }
-            let fill_cov = (0.5 - d).clamp(0.0, 1.0);
-            if fill_cov > 0.0 {
-                blend_straight(&mut acc, with_alpha(fill, fill_cov));
-            }
-            let scov = stroke_cov(d, stroke_in, stroke_out);
-            if scov > 0.0 {
-                blend_straight(&mut acc, with_alpha(stroke, scov));
-            }
-            lut_straight[i] = Rgba(acc);
-            lut_bgra[i] = to_premul_bgra(Rgba(acc));
-        }
-
-        let (w, h) = self.target.dimensions();
-        let (x0, y0, x1, y1) = spec.bounds(glow_radius + 2.0, w, h);
-        self.target.mark_dirty(DirtyRect { x0, y0, x1, y1 });
-        let (r, hypot, inv_hypot) = spec.precompute();
-        let skip_margin = (-d_min) + 0.5;
-        let fill_bgra = to_premul_bgra(fill);
-
-        for y in y0..y1 {
-            let py = y as f32 + 0.5;
-            let (sx0, sx1) = spec.inner_skip(y, skip_margin, r, hypot, x0, x1);
-            let row = self.target.row_mut(y);
-            for x in x0..sx0 {
-                let d = spec.sd_fast(x as f32 + 0.5, py, r, inv_hypot);
-                if d <= d_min {
-                    T::blend_premul_px(&mut row[x as usize], fill_bgra, fill);
-                } else if d < d_max {
-                    let idx = ((d - d_min) * inv_span + 0.5) as usize;
-                    T::blend_premul_px(&mut row[x as usize], lut_bgra[idx], lut_straight[idx]);
-                }
-            }
-            for px in &mut row[sx0 as usize..sx1 as usize] {
-                T::blend_premul_px(px, fill_bgra, fill);
-            }
-            for x in sx1..x1 {
-                let d = spec.sd_fast(x as f32 + 0.5, py, r, inv_hypot);
-                if d <= d_min {
-                    T::blend_premul_px(&mut row[x as usize], fill_bgra, fill);
-                } else if d < d_max {
-                    let idx = ((d - d_min) * inv_span + 0.5) as usize;
-                    T::blend_premul_px(&mut row[x as usize], lut_bgra[idx], lut_straight[idx]);
-                }
-            }
-        }
-    }
-
-    /// Student portrait clipped cleanly inside a slanted rounded box using pre-composited
-    /// cached portrait textures.
-    fn clipped_icon(&mut self, student: i64, spec: BoxSpec) {
-        let side = ((spec.hw + spec.slant.abs() * spec.hy) * 2.0)
-            .max(spec.hy * 2.0)
-            .ceil()
-            .max(1.0) as u32;
-        let Some(icon) = cached_icon(student, side) else {
-            self.fill_box(spec, ICON_GROUND);
-            return;
-        };
-        let ox = (spec.cx - side as f32 / 2.0).round() as i32;
-        let oy = (spec.cy - side as f32 / 2.0).round() as i32;
-        let (w, h) = self.target.dimensions();
-        let (bx0, by0, bx1, by1) = spec.bounds(1.5, w, h);
-        self.target.mark_dirty(DirtyRect {
-            x0: bx0,
-            y0: by0,
-            x1: bx1,
-            y1: by1,
-        });
-        let (r, hypot, inv_hypot) = spec.precompute();
-        let stride = icon.side as usize;
-        let ground_bgra = to_premul_bgra(ICON_GROUND);
-
-        for py in by0..by1 {
-            let sy = py as i32 - oy;
-            let row_off = if sy >= 0 && (sy as u32) < side {
-                Some(sy as usize * stride)
-            } else {
-                None
-            };
-            let py_f = py as f32 + 0.5;
-            let (sx0, sx1) = spec.inner_skip(py, 1.5, r, hypot, bx0, bx1);
-            let row = self.target.row_mut(py);
-            for px in bx0..sx0 {
-                let mask =
-                    (0.5 - spec.sd_fast(px as f32 + 0.5, py_f, r, inv_hypot)).clamp(0.0, 1.0);
-                if mask > 0.0 {
-                    let bgra = match row_off {
-                        Some(ro) => {
-                            let sx = px as i32 - ox;
-                            if sx >= 0 && (sx as u32) < side {
-                                icon.bgra[ro + sx as usize]
-                            } else {
-                                ground_bgra
-                            }
-                        }
-                        None => ground_bgra,
-                    };
-                    T::blend_premul_masked(&mut row[px as usize], bgra, mask);
-                }
-            }
-            if let Some(ro) = row_off {
-                let copy_x0 = (ox.max(sx0 as i32)).min(sx1 as i32) as u32;
-                let copy_x1 = ((ox + side as i32).max(copy_x0 as i32)).min(sx1 as i32) as u32;
-                for px in sx0..copy_x0 {
-                    T::blend_premul_px(&mut row[px as usize], ground_bgra, ICON_GROUND);
-                }
-                let src_start = ro + (copy_x0 as i32 - ox) as usize;
-                for (dst_px, &bgra) in row[copy_x0 as usize..copy_x1 as usize]
-                    .iter_mut()
-                    .zip(&icon.bgra[src_start..])
-                {
-                    T::blend_premul_only(dst_px, bgra);
-                }
-                for px in copy_x1..sx1 {
-                    T::blend_premul_px(&mut row[px as usize], ground_bgra, ICON_GROUND);
-                }
-            } else {
-                for px in &mut row[sx0 as usize..sx1 as usize] {
-                    T::blend_premul_px(px, ground_bgra, ICON_GROUND);
-                }
-            }
-            for px in sx1..bx1 {
-                let mask =
-                    (0.5 - spec.sd_fast(px as f32 + 0.5, py_f, r, inv_hypot)).clamp(0.0, 1.0);
-                if mask > 0.0 {
-                    let bgra = match row_off {
-                        Some(ro) => {
-                            let sx = px as i32 - ox;
-                            if sx >= 0 && (sx as u32) < side {
-                                icon.bgra[ro + sx as usize]
-                            } else {
-                                ground_bgra
-                            }
-                        }
-                        None => ground_bgra,
-                    };
-                    T::blend_premul_masked(&mut row[px as usize], bgra, mask);
-                }
-            }
-        }
-    }
-
-    fn segment(&mut self, a: (f32, f32), b: (f32, f32), radius: f32, colour: Rgba<u8>) {
-        let (w, h) = self.target.dimensions();
-        let pad = radius + 2.0;
-        let x0 = (a.0.min(b.0) - pad).floor().max(0.0) as u32;
-        let y0 = (a.1.min(b.1) - pad).floor().max(0.0) as u32;
-        let x1 = (a.0.max(b.0) + pad).ceil().min(w as f32) as u32;
-        let y1 = (a.1.max(b.1) + pad).ceil().min(h as f32) as u32;
-        self.target.mark_dirty(DirtyRect { x0, y0, x1, y1 });
-        // Fast path for axis-aligned horizontal segments (swap shaft & corner arms):
-        // interior columns have constant `|py - a.1|` with zero `sqrt()`.
-        if (a.1 - b.1).abs() < 1e-4 {
-            let (lx, rx) = (a.0.min(b.0), a.0.max(b.0));
-            let mid_x0 = (lx.ceil() as i32).clamp(x0 as i32, x1 as i32) as u32;
-            let mid_x1 = (rx.floor() as i32).clamp(mid_x0 as i32, x1 as i32) as u32;
-            for y in y0..y1 {
-                let py = y as f32 + 0.5;
-                let dy = (py - a.1).abs();
-                let cov_mid = (0.5 - (dy - radius)).clamp(0.0, 1.0);
-                let row = self.target.row_mut(y);
-                for x in x0..mid_x0 {
-                    let d = sd_segment(x as f32 + 0.5, py, a.0, a.1, b.0, b.1) - radius;
-                    let cov = (0.5 - d).clamp(0.0, 1.0);
-                    if cov > 0.0 {
-                        T::blend_px(&mut row[x as usize], with_alpha(colour, cov));
-                    }
-                }
-                if cov_mid > 0.0 {
-                    let c = with_alpha(colour, cov_mid);
-                    let p = to_premul_bgra(c);
-                    for px in &mut row[mid_x0 as usize..mid_x1 as usize] {
-                        T::blend_premul_px(px, p, c);
-                    }
-                }
-                for x in mid_x1..x1 {
-                    let d = sd_segment(x as f32 + 0.5, py, a.0, a.1, b.0, b.1) - radius;
-                    let cov = (0.5 - d).clamp(0.0, 1.0);
-                    if cov > 0.0 {
-                        T::blend_px(&mut row[x as usize], with_alpha(colour, cov));
-                    }
-                }
-            }
-            return;
-        }
-        let max_d_sq = (radius + 0.75) * (radius + 0.75);
-        let (bax, bay) = (b.0 - a.0, b.1 - a.1);
-        let inv_denom = 1.0 / (bax * bax + bay * bay).max(1e-6);
-        for y in y0..y1 {
-            let py = y as f32 + 0.5;
-            let pay = py - a.1;
-            let row = self.target.row_mut(y);
-            for x in x0..x1 {
-                let pax = (x as f32 + 0.5) - a.0;
-                let h = ((pax * bax + pay * bay) * inv_denom).clamp(0.0, 1.0);
-                let (dx, dy) = (pax - bax * h, pay - bay * h);
-                let d_sq = dx * dx + dy * dy;
-                if d_sq < max_d_sq {
-                    let cov = (0.5 - (d_sq.sqrt() - radius)).clamp(0.0, 1.0);
-                    if cov > 0.0 {
-                        T::blend_px(&mut row[x as usize], with_alpha(colour, cov));
-                    }
-                }
-            }
-        }
-    }
-
-    fn triangle(
-        &mut self,
-        p0: (f32, f32),
-        p1: (f32, f32),
-        p2: (f32, f32),
-        round: f32,
-        outline: Option<(f32, Rgba<u8>)>,
-        fill: Rgba<u8>,
-    ) {
-        let (w, h) = self.target.dimensions();
-        let pad = round + outline.map_or(0.0, |(o, _)| o) + 3.0;
-        let x0 = (p0.0.min(p1.0).min(p2.0) - pad).floor().max(0.0) as u32;
-        let y0 = (p0.1.min(p1.1).min(p2.1) - pad).floor().max(0.0) as u32;
-        let x1 = (p0.0.max(p1.0).max(p2.0) + pad).ceil().min(w as f32) as u32;
-        let y1 = (p0.1.max(p1.1).max(p2.1) + pad).ceil().min(h as f32) as u32;
-        self.target.mark_dirty(DirtyRect { x0, y0, x1, y1 });
-        for y in y0..y1 {
-            let py = y as f32 + 0.5;
-            let row = self.target.row_mut(y);
-            for x in x0..x1 {
-                let d = sd_triangle(x as f32 + 0.5, py, p0, p1, p2) - round;
-                if let Some((ow, oc)) = outline {
-                    let ocov = (0.5 - (d - ow)).clamp(0.0, 1.0);
-                    if ocov > 0.0 {
-                        T::blend_px(&mut row[x as usize], with_alpha(oc, ocov));
-                    }
-                }
-                let fcov = (0.5 - d).clamp(0.0, 1.0);
-                if fcov > 0.0 {
-                    T::blend_px(&mut row[x as usize], with_alpha(fill, fcov));
-                }
-            }
-        }
-    }
-
-    /// Guessed hidden student: portrait clipped inside a 10-degree slanted card with a
-    /// glowing gold Tactical HUD frame.
-    fn guess(&mut self, student: i64, middle: (f32, f32), side: f32) {
-        let (cx, cy) = self.pt(middle);
-        let (hw, hy) = (side * 0.53 * self.scale, side * 0.50 * self.scale);
-        let r = (side * 0.08 * self.scale).max(4.0 * self.scale);
-        let inset = 2.0 * self.scale;
-        let inner = BoxSpec {
-            cx,
-            cy,
-            hw: (hw - inset).max(1.0),
-            hy: (hy - inset).max(1.0),
-            r: (r - 1.5 * self.scale).max(2.0),
-            slant: SLANT,
-        };
-        let outer = BoxSpec {
-            cx,
-            cy,
-            hw,
-            hy,
-            r,
-            slant: SLANT,
-        };
-        self.clipped_icon(student, inner);
-        self.frame_box(outer, GUESS, FRAME);
-    }
-
-    /// Card or figure to drop: crimson-tinted dark veil clipped to the contour, glowing
-    /// tactical `X` at its centre, and a glowing red Tactical HUD frame.
-    fn drop_area(&mut self, area: Area, shape: Shape) {
-        let spec = self.box_of(area, shape);
-        self.frame_box_with_fill(spec, DROP, FRAME, Some(VEIL));
-        let cross = (spec.hw.min(spec.hy) * 0.36).min(32.0 * self.scale);
-        let glow_r = (6.5 * self.scale).max(2.5);
-        let core_r = (2.8 * self.scale).max(1.5);
-        let (cx, cy) = (spec.cx, spec.cy);
-        let glow_col = with_alpha(DROP, 0.38);
-        // Single fused pass for both diagonals (glow + core) using squared-distance culling.
-        let (w, h) = self.target.dimensions();
-        let pad = glow_r + 2.0;
-        let x0 = (cx - cross - pad).floor().max(0.0) as u32;
-        let y0 = (cy - cross - pad).floor().max(0.0) as u32;
-        let x1 = (cx + cross + pad).ceil().min(w as f32) as u32;
-        let y1 = (cy + cross + pad).ceil().min(h as f32) as u32;
-        self.target.mark_dirty(DirtyRect { x0, y0, x1, y1 });
-        let max_sq = (glow_r + 0.75) * (glow_r + 0.75);
-        let half_len = cross * 2.0;
-        let inv_denom = 1.0 / (2.0 * half_len * half_len).max(1e-6);
-        let (ax0, ay0) = (cx - cross, cy - cross);
-        let (ax1, ay1) = (cx + cross, cy - cross);
-        for y in y0..y1 {
-            let py = y as f32 + 0.5;
-            let pay0 = py - ay0;
-            let pay1 = py - ay1;
-            let row = self.target.row_mut(y);
-            for x in x0..x1 {
-                let px = x as f32 + 0.5;
-                let pax0 = px - ax0;
-                let h0 = ((pax0 * half_len + pay0 * half_len) * inv_denom).clamp(0.0, 1.0);
-                let (dx0, dy0) = (pax0 - half_len * h0, pay0 - half_len * h0);
-                let sq0 = dx0 * dx0 + dy0 * dy0;
-
-                let pax1 = px - ax1;
-                let h1 = ((-pax1 * half_len + pay1 * half_len) * inv_denom).clamp(0.0, 1.0);
-                let (dx1, dy1) = (pax1 + half_len * h1, pay1 - half_len * h1);
-                let sq1 = dx1 * dx1 + dy1 * dy1;
-
-                if sq0 >= max_sq && sq1 >= max_sq {
-                    continue;
-                }
-                let dst = &mut row[x as usize];
-                let d0 = if sq0 < max_sq { sq0.sqrt() } else { f32::MAX };
-                let d1 = if sq1 < max_sq { sq1.sqrt() } else { f32::MAX };
-                if d0 < glow_r + 0.5 {
-                    let cov = (0.5 - (d0 - glow_r)).clamp(0.0, 1.0);
-                    if cov > 0.0 {
-                        T::blend_px(dst, with_alpha(glow_col, cov));
-                    }
-                }
-                if d1 < glow_r + 0.5 {
-                    let cov = (0.5 - (d1 - glow_r)).clamp(0.0, 1.0);
-                    if cov > 0.0 {
-                        T::blend_px(dst, with_alpha(glow_col, cov));
-                    }
-                }
-                if d0 < core_r + 0.5 {
-                    let cov = (0.5 - (d0 - core_r)).clamp(0.0, 1.0);
-                    if cov > 0.0 {
-                        T::blend_px(dst, with_alpha(DROP_CROSS, cov));
-                    }
-                }
-                if d1 < core_r + 0.5 {
-                    let cov = (0.5 - (d1 - core_r)).clamp(0.0, 1.0);
-                    if cov > 0.0 {
-                        T::blend_px(dst, with_alpha(DROP_CROSS, cov));
-                    }
-                }
-            }
-        }
-    }
-
-    /// Off-screen student scroll guide: slanted dark HUD card, clipped portrait, and
-    /// glowing pink double-chevron arrows pointing up and/or down.
-    fn seek(&mut self, student: i64, way: Way, middle: (f32, f32), has_rows: bool) {
-        let (up, down) = (way != Way::Down, way != Way::Up);
-        let icon_y = middle.1 - if has_rows { 6.0 } else { 0.0 };
-        let top = middle.1 - if up { 100.0 } else { 60.0 };
-        let bottom = middle.1 + if down { 102.0 } else { 60.0 };
-        let (cx, panel_cy) = self.pt((middle.0, (top + bottom) / 2.0));
-        let panel = BoxSpec {
-            cx,
-            cy: panel_cy,
-            hw: (SEEK_SIDE / 2.0 + 20.0) * self.scale,
-            hy: (bottom - top) / 2.0 * self.scale,
-            r: 12.0 * self.scale,
-            slant: SLANT * 0.65,
-        };
-        self.frame_box_with_fill(panel, PICK, 4.5, Some(GLASS));
-
-        let (_, icon_cy) = self.pt((middle.0, icon_y));
-        let portrait = BoxSpec {
-            cx,
-            cy: icon_cy,
-            hw: (SEEK_SIDE / 2.0) * self.scale,
-            hy: (SEEK_SIDE / 2.0 - 2.0) * self.scale,
-            r: 8.0 * self.scale,
-            slant: SLANT,
-        };
-        self.clipped_icon(student, portrait);
-        self.stroke_box(
-            portrait,
-            -2.0 * self.scale,
-            0.5 * self.scale,
-            Rgba([255, 255, 255, 195]),
-        );
-
-        let draw_chevron = |canvas: &mut Self, measured_y: f32, dir: f32| {
-            let (_, ay) = canvas.pt((middle.0, measured_y));
-            let w = 20.0 * canvas.scale;
-            let h = 10.5 * canvas.scale * dir;
-            let glow_r = (5.5 * canvas.scale).max(2.0);
-            let core_r = (3.0 * canvas.scale).max(1.4);
-            let sub_r = (2.2 * canvas.scale).max(1.1);
-            let tip = (cx, ay + h * 0.5);
-            canvas.segment((cx - w, ay - h), tip, glow_r, with_alpha(PICK, 0.35));
-            canvas.segment((cx + w, ay - h), tip, glow_r, with_alpha(PICK, 0.35));
-            canvas.segment((cx - w, ay - h), tip, core_r, PICK);
-            canvas.segment((cx + w, ay - h), tip, core_r, PICK);
-            let ay2 = ay + 11.5 * canvas.scale * dir;
-            let tip2 = (cx, ay2 + h * 0.36);
-            canvas.segment(
-                (cx - w * 0.72, ay2 - h * 0.72),
-                tip2,
-                sub_r,
-                with_alpha(PICK, 0.70),
-            );
-            canvas.segment(
-                (cx + w * 0.72, ay2 - h * 0.72),
-                tip2,
-                sub_r,
-                with_alpha(PICK, 0.70),
-            );
-        };
-        if up {
-            draw_chevron(self, icon_y - 68.0, -1.0);
-        }
-        if down {
-            draw_chevron(self, icon_y + if has_rows { 76.0 } else { 68.0 }, 1.0);
-        }
-    }
-
-    /// Row count badge at the foot of a sought student's portrait: dark slanted HUD pill
-    /// rimmed in pink with white letters.
-    fn rows(&mut self, rows: u8, middle: (f32, f32)) {
-        let digits = rows.to_string();
-        let mut letters: Vec<Arc<GrayImage>> = Vec::with_capacity(digits.len() + 1);
-        for index in digits
-            .bytes()
-            .map(|digit| usize::from(digit - b'0'))
-            .chain([10])
-        {
-            let base = if index < 10 {
-                DECODED_ASSETS.digits[index].as_ref()
-            } else {
-                DECODED_ASSETS.rows_unit.as_ref()
-            };
-            let Some(picture) = base else {
-                return;
-            };
-            let drawn = ROWS_TALL * self.scale / picture.height() as f32;
-            let wide = (picture.width() as f32 * drawn).round().max(1.0) as u32;
-            let high = (picture.height() as f32 * drawn).round().max(1.0) as u32;
-            let Some(resized) = cached_digit(index, wide, high) else {
-                return;
-            };
-            letters.push(resized);
-        }
-        let total_w: u32 = letters.iter().map(|g| g.width()).sum();
-        let (cx, cy) = self.pt((middle.0, middle.1 + 38.0));
-        let hw = (total_w as f32 / 2.0 + 13.0 * self.scale).max(38.0 * self.scale);
-        let hy = (ROWS_TALL / 2.0 + 3.0) * self.scale;
-        let pill = BoxSpec {
-            cx,
-            cy,
-            hw,
-            hy,
-            r: 7.0 * self.scale,
-            slant: SLANT,
-        };
-        self.fill_box(pill, Rgba([20, 26, 46, 245]));
-        self.stroke_box(pill, -1.8 * self.scale, 0.2 * self.scale, PICK);
-        let mut left = (cx - total_w as f32 / 2.0).round().max(0.0) as u32;
-        let top = (cy - (ROWS_TALL * self.scale) / 2.0).round().max(0.0) as u32;
-        for glyph in &letters {
-            self.ink(glyph, left, top);
-            left += glyph.width();
-        }
-    }
-
-    /// Words as a scaled grayscale alpha mask paired with their Tactical HUD role accent.
-    fn written(&self, words: Words, tall: f32) -> Option<(Arc<GrayImage>, Rgba<u8>)> {
-        let (index, accent) = match words {
-            Words::Reading => (0, NEUTRAL),
-            Words::Kept => (1, DONE),
-            Words::Known => (2, BEFORE),
-            Words::Read => (3, DONE),
-            Words::Unread => (4, PICK),
-            Words::Reopen => (5, NEUTRAL),
-            Words::Swap => (6, PICK),
-            Words::Change => (7, PICK),
-            Words::Fits => (8, DONE),
-        };
-        let base = DECODED_ASSETS.words[index].as_ref()?;
-        let text_h = tall * 0.78 * self.scale;
-        let drawn = text_h / base.height() as f32;
-        let (wide, high) = (
-            (base.width() as f32 * drawn).round().max(1.0) as u32,
-            (base.height() as f32 * drawn).round().max(1.0) as u32,
-        );
-        Some((cached_word(index, wide, high)?, accent))
-    }
-
-    /// Dark-glass slanted Tactical HUD plate with a glowing role-coloured border, a left
-    /// slanted accent bar, and crisp white text.
-    fn say(&mut self, words: Words, at: (f32, f32), tall: f32, about: bool) {
-        let Some((letters, accent)) = self.written(words, tall) else {
-            return;
-        };
-        let (text_w, text_h) = (letters.width() as f32, letters.height() as f32);
-        let pad_x = tall * PLATE_PAD_X * self.scale;
-        let bar_shift = 10.0 * self.scale;
-        let plate_w = text_w + pad_x * 2.0 + bar_shift;
-        let hw = plate_w / 2.0;
-        let hy = tall * self.scale / 2.0;
-        let (ax, cy) = self.pt(at);
-        // For left-anchored labels, shift past the bottom-left slant overhang so nothing
-        // bleeds to the left of `at.0`.
-        let cx = if about {
-            ax
-        } else {
-            ax + hw + SLANT * hy + 1.0
-        };
-        let plate = BoxSpec {
-            cx,
-            cy,
-            hw,
-            hy,
-            r: (8.0 * self.scale).max(4.0),
-            slant: SLANT,
-        };
-        self.plate_box(
-            plate,
-            (PLATE_GLOW_RADIUS * self.scale).max(3.0),
-            GLASS,
-            accent,
-        );
-
-        let bar = BoxSpec {
-            cx: cx - hw + PLATE_BAR_INSET * self.scale,
-            cy,
-            hw: (PLATE_BAR_HALF * self.scale).max(1.5),
-            hy: (hy - 7.0 * self.scale).max(2.0),
-            r: (2.0 * self.scale).max(1.0),
-            slant: SLANT,
-        };
-        self.fill_box(bar, accent);
-
-        let left = (cx - text_w / 2.0 + bar_shift * 0.5).round().max(0.0) as u32;
-        let top = (cy - text_h / 2.0).round().max(0.0) as u32;
-        self.ink(&letters, left, top);
-    }
-
-    /// Two strikers to swap by dragging: glowing Tactical HUD frame around each name plate,
-    /// subtle glowing upper corner brackets over the figure zone, and a luminous horizontal
-    /// double-headed arrow connecting their centres above.
-    fn swap(&mut self, left: Area, right: Area) {
-        for area in [left, right] {
-            // Frame the bottom name plate band (~19.8% of the column height) so the 3D
-            // figure above stays unobstructed.
-            let col_h = area.3 - area.1;
-            let plate_top = area.3 - (col_h * 0.198).min(col_h);
-            let plate = self.box_of((area.0, plate_top, area.2, area.3), Shape::Rounded);
-            self.frame_box(plate, PICK, 5.0);
-
-            // Subtle glowing upper corner L-brackets marking the drag zone.
-            let top = area.1 + (col_h * 0.065).min(50.0);
-            let inset = 14.0;
-            let arm = 50.0 * self.scale;
-            let glow_r = (6.0 * self.scale).max(2.5);
-            let core_r = (2.8 * self.scale).max(1.4);
-            for (measured_x, dir) in [(area.0 + inset, 1.0_f32), (area.2 - inset, -1.0_f32)] {
-                let corner = self.pt((measured_x, top));
-                let horiz = (corner.0 + dir * arm, corner.1);
-                let vert = (corner.0, corner.1 + arm);
-                self.segment(corner, horiz, glow_r, with_alpha(PICK, 0.32));
-                self.segment(corner, vert, glow_r, with_alpha(PICK, 0.32));
-                self.segment(corner, horiz, core_r, PICK);
-                self.segment(corner, vert, core_r, PICK);
-            }
-        }
-
-        let from = (left.0 + left.2) / 2.0;
-        let to = (right.0 + right.2) / 2.0;
-        let y_measured = left.1.min(right.1) - SWAP_OVER;
-        let (x0, y) = self.pt((from, y_measured));
-        let (x1, _) = self.pt((to, y_measured));
-        let head_l = SWAP_HEAD_LONG * self.scale;
-        let head_h = SWAP_HEAD_HALF * self.scale;
-        let tip_pad = 4.0 * self.scale;
-        let shaft_l = x0 + head_l - 4.0 * self.scale;
-        let shaft_r = x1 - head_l + 4.0 * self.scale;
-        if shaft_r > shaft_l {
-            self.segment(
-                (shaft_l, y),
-                (shaft_r, y),
-                (12.0 * self.scale).max(3.0),
-                with_alpha(PICK, 0.30),
-            );
-            self.segment(
-                (shaft_l, y),
-                (shaft_r, y),
-                (SWAP_SHAFT_RADIUS * self.scale).max(2.0),
-                PICK,
-            );
-            self.segment(
-                (shaft_l + 4.0 * self.scale, y),
-                (shaft_r - 4.0 * self.scale, y),
-                (1.8 * self.scale).max(1.0),
-                Rgba([255, 255, 255, 195]),
-            );
-        }
-        let round = (2.0 * self.scale).max(1.0);
-        let outline = Some(((2.5 * self.scale).max(1.0), Rgba([16, 22, 38, 220])));
-        self.triangle(
-            (x0 + tip_pad, y),
-            (x0 + tip_pad + head_l, y - head_h),
-            (x0 + tip_pad + head_l, y + head_h),
-            round,
-            outline,
-            PICK,
-        );
-        self.triangle(
-            (x1 - tip_pad, y),
-            (x1 - tip_pad - head_l, y - head_h),
-            (x1 - tip_pad - head_l, y + head_h),
-            round,
-            outline,
-            PICK,
-        );
-    }
-
-    /// Blends white anti-aliased text glyphs onto the canvas at pixel (`left`, `top`).
-    fn ink(&mut self, letters: &GrayImage, left: u32, top: u32) {
-        let (w, h) = self.target.dimensions();
-        let (lw, lh) = letters.dimensions();
-        let x1 = (left + lw).min(w);
-        let y1 = (top + lh).min(h);
-        if left >= x1 || top >= y1 {
-            return;
-        }
-        self.target.mark_dirty(DirtyRect {
-            x0: left,
-            y0: top,
-            x1,
-            y1,
-        });
-        let raw = letters.as_raw();
-        let stride = lw as usize;
-        for y in 0..(y1 - top) {
-            let srow = &raw[y as usize * stride..];
-            let drow = self.target.row_mut(top + y);
-            for x in 0..(x1 - left) {
-                let alpha = srow[x as usize];
-                if alpha != 0 {
-                    T::blend_px(&mut drow[(left + x) as usize], Rgba([255, 255, 255, alpha]));
-                }
-            }
-        }
-    }
-}
-
-fn draw_into<T: PixelTarget>(marks: &[Mark], target: &mut T) {
-    let (width, height) = target.dimensions();
-    let Some(scale) = scale(width, height) else {
-        return;
-    };
-    let mut canvas = Canvas { target, scale };
-    for mark in marks {
-        match *mark {
-            Mark::Guess {
-                student,
-                middle,
-                side,
-            } => canvas.guess(student, middle, side),
-            Mark::Pick(area, shape) => {
-                let spec = canvas.box_of(area, shape);
-                canvas.frame_box(spec, PICK, FRAME);
-            }
-            Mark::Drop(area, shape) => canvas.drop_area(area, shape),
-            Mark::Seek {
-                student,
-                way,
-                middle,
-            } => {
-                let has_rows = marks
-                    .iter()
-                    .any(|other| matches!(other, Mark::Rows { middle: at, .. } if *at == middle));
-                canvas.seek(student, way, middle, has_rows);
-            }
-            Mark::Rows { rows, middle } => canvas.rows(rows, middle),
-            Mark::Say { words, at, tall } => canvas.say(words, at, tall, false),
-            Mark::Note {
-                words,
-                middle,
-                tall,
-            } => canvas.say(words, middle, tall, true),
-            Mark::Swap(left, right) => canvas.swap(left, right),
-        }
-        canvas.target.finish_mark();
+    #[cfg(not(windows))]
+    {
+        cpu::cache_bytes()
     }
 }
 
 /// The marks as a picture of a screen `width` by `height`: clear wherever nothing is
 /// marked, and all clear for a screen too small to read.
 pub fn draw(marks: &[Mark], width: u32, height: u32) -> RgbaImage {
-    let mut picture = RgbaImage::new(width, height);
-    let mut target = RgbaTarget {
-        width,
-        height,
-        raw: picture.as_mut(),
-    };
-    draw_into(marks, &mut target);
-    picture
+    #[cfg(windows)]
+    {
+        d2d::draw(marks, width, height)
+    }
+    #[cfg(not(windows))]
+    {
+        cpu::draw(marks, width, height)
+    }
 }
 
 #[cfg(windows)]
-pub use window::Overlay;
+pub use d2d::{Overlay, Surface};
+
+#[cfg(not(windows))]
+pub use cpu::Surface;
 
 #[cfg(windows)]
-mod window {
-    use std::ptr::{null, null_mut};
+mod d2d {
+    use std::{
+        collections::HashMap,
+        mem::ManuallyDrop,
+        ptr::{null, null_mut},
+        sync::{
+            LazyLock, Mutex, PoisonError,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
+    use image::{Rgba, RgbaImage};
+    use windows::{
+        Win32::{
+            Foundation::{FALSE, HMODULE, HWND as WinHwnd},
+            Graphics::{
+                Direct2D::{
+                    Common::{
+                        D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+                        D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT,
+                    },
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+                    D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE,
+                    D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_LAYER_OPTIONS1_NONE,
+                    D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
+                    D2D1_STROKE_STYLE_PROPERTIES1, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+                    D2D1_UNIT_MODE_PIXELS, D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device,
+                    ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry, ID2D1SolidColorBrush,
+                    ID2D1StrokeStyle,
+                },
+                Direct3D::{
+                    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
+                    D3D_FEATURE_LEVEL_11_1,
+                },
+                Direct3D11::{
+                    D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+                    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+                    D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+                    ID3D11Texture2D,
+                },
+                DirectComposition::{
+                    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
+                    IDCompositionVisual,
+                },
+                DirectWrite::{
+                    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_METRICS,
+                    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory,
+                    IDWriteTextFormat, IDWriteTextLayout,
+                },
+                Dxgi::{
+                    Common::{
+                        DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+                    },
+                    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+                    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice, IDXGIDevice3,
+                    IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+                },
+            },
+        },
+        core::{Interface, Result as WinResult, w as win_w},
+    };
+    use windows_numerics::{Matrix3x2, Vector2};
     use windows_sys::{
         Win32::{
-            Foundation::{HWND, POINT, RECT, SIZE},
-            Graphics::Gdi::{
-                AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-                CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-                GetDC, HBITMAP, HDC, HGDIOBJ, RGBQUAD, ReleaseDC, SelectObject,
-            },
+            Foundation::HWND,
             UI::{
                 HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
                 WindowsAndMessaging::{
-                    CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
-                    SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow, ULW_ALPHA, UPDATELAYEREDWINDOWINFO,
-                    UpdateLayeredWindowIndirect, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                    CreateWindowExW, DestroyWindow, DispatchMessageW, HWND_TOPMOST, MSG, PM_REMOVE,
+                    PeekMessageW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
+                    ShowWindow, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
                     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
                 },
             },
@@ -1684,115 +263,1413 @@ mod window {
         w,
     };
 
-    use super::{DirtyRect, PremulBgraTarget, clear_rects_bgra, draw_into};
-    use crate::guide::Mark;
+    use super::{
+        BACKING, BoxSpec, DROP, DROP_CROSS, FRAME, GLASS, GLOW_RADIUS, GUESS, ICON_GROUND,
+        MAX_ICON_CACHE, PICK, PLATE_BAR_HALF, PLATE_BAR_INSET, PLATE_GLOW_RADIUS, PLATE_PAD_X,
+        ROWS_TALL, SLANT, SWAP_HEAD_HALF, SWAP_HEAD_LONG, SWAP_OVER, SWAP_SHAFT_RADIUS, VEIL,
+        WHITE_CORE, from_premul_bgra, glow_falloff, role_accent, to_premul_bgra,
+    };
+    use crate::{
+        guide::{Mark, ROWS_UNIT, SEEK_SIDE, Shape, Way, Words},
+        history::{Area, scale, spot},
+    };
 
-    /// Persistent 32-bit premultiplied BGRA DIBSection reused across overlay updates,
-    /// eliminating per-frame 12.6 MB allocations and full-screen pixel copies.
-    struct DibSurface {
-        screen: HDC,
-        memory: HDC,
-        bitmap: HBITMAP,
-        prev_obj: HGDIOBJ,
-        bits: *mut u8,
-        width: u32,
-        height: u32,
-        prev_dirty: Vec<DirtyRect>,
+    /// Bounded LRU caps for DirectWrite text formats and layouts.
+    const MAX_FORMAT_CACHE: usize = 16;
+    const MAX_TEXT_CACHE: usize = 32;
+
+    /// Total GPU bitmap bytes currently held across active overlay icon caches.
+    static GPU_ICON_CACHE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+    #[inline]
+    fn d2d_color(c: Rgba<u8>) -> D2D1_COLOR_F {
+        D2D1_COLOR_F {
+            r: f32::from(c.0[0]) / 255.0,
+            g: f32::from(c.0[1]) / 255.0,
+            b: f32::from(c.0[2]) / 255.0,
+            a: f32::from(c.0[3]) / 255.0,
+        }
     }
 
-    impl DibSurface {
-        fn new(width: u32, height: u32) -> Option<Self> {
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: width as i32,
-                    // Rows from the top.
-                    biHeight: -(height as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    biSizeImage: 0,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                },
-                bmiColors: [RGBQUAD {
-                    rgbBlue: 0,
-                    rgbGreen: 0,
-                    rgbRed: 0,
-                    rgbReserved: 0,
-                }],
+    #[inline]
+    fn d2d_color_alpha(c: Rgba<u8>, factor: f32) -> D2D1_COLOR_F {
+        D2D1_COLOR_F {
+            r: f32::from(c.0[0]) / 255.0,
+            g: f32::from(c.0[1]) / 255.0,
+            b: f32::from(c.0[2]) / 255.0,
+            a: (f32::from(c.0[3]) / 255.0) * factor.clamp(0.0, 1.0),
+        }
+    }
+
+    /// Affine transform mapping local box coordinates `(lx, ly)` centered at `(0, 0)` to
+    /// screen coordinates with horizontal shear (`top` shifts right, `bottom` shifts left).
+    #[inline]
+    fn box_transform(spec: BoxSpec) -> Matrix3x2 {
+        Matrix3x2 {
+            M11: 1.0,
+            M12: 0.0,
+            M21: -spec.slant,
+            M22: 1.0,
+            M31: spec.cx,
+            M32: spec.cy,
+        }
+    }
+
+    #[inline]
+    fn rounded_rect(hw: f32, hy: f32, r: f32) -> D2D1_ROUNDED_RECT {
+        let hw = hw.max(0.5);
+        let hy = hy.max(0.5);
+        let r = r.clamp(0.0, hw.min(hy));
+        D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: -hw,
+                top: -hy,
+                right: hw,
+                bottom: hy,
+            },
+            radiusX: r,
+            radiusY: r,
+        }
+    }
+
+    fn create_d3d11_device() -> WinResult<(ID3D11Device, ID3D11DeviceContext)> {
+        let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+            let mut device = None;
+            let mut context = None;
+            // SAFETY: standard D3D11 device creation with BGRA support for Direct2D/DComp.
+            let res = unsafe {
+                D3D11CreateDevice(
+                    None,
+                    driver,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&raw mut device),
+                    None,
+                    Some(&raw mut context),
+                )
             };
-            // SAFETY: all GDI handles are checked and released on failure or in `Drop`.
+            if res.is_ok()
+                && let (Some(d), Some(c)) = (device, context)
+            {
+                return Ok((d, c));
+            }
+        }
+        // Return the hardware error if neither hardware nor WARP succeeded.
+        let mut device = None;
+        let mut context = None;
+        // SAFETY: same as above.
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&raw mut device),
+                None,
+                Some(&raw mut context),
+            )?;
+        }
+        Ok((device.unwrap(), context.unwrap()))
+    }
+
+    struct CachedBitmap {
+        tick: u64,
+        bitmap: ID2D1Bitmap1,
+        bytes: usize,
+    }
+
+    struct CachedText {
+        tick: u64,
+        layout: IDWriteTextLayout,
+        metrics: DWRITE_TEXT_METRICS,
+    }
+
+    struct CachedFormat {
+        tick: u64,
+        format: IDWriteTextFormat,
+    }
+
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    struct TextKey {
+        text: String,
+        size_tenths: u32,
+    }
+
+    /// Shared GPU Direct2D + DirectWrite Tactical HUD renderer used by both the live
+    /// DirectComposition `Overlay` window and offscreen `overlay::draw` / `Surface`.
+    struct GpuRenderer {
+        d3d_device: ID3D11Device,
+        d3d_context: ID3D11DeviceContext,
+        dxgi_device: IDXGIDevice,
+        d2d_factory: ID2D1Factory1,
+        _d2d_device: ID2D1Device,
+        d2d_context: ID2D1DeviceContext,
+        dwrite_factory: IDWriteFactory,
+        brush: ID2D1SolidColorBrush,
+        round_stroke: ID2D1StrokeStyle,
+        tick: u64,
+        icons: HashMap<i64, CachedBitmap>,
+        icon_bytes: usize,
+        formats: HashMap<u32, CachedFormat>,
+        texts: HashMap<TextKey, CachedText>,
+    }
+
+    impl Drop for GpuRenderer {
+        fn drop(&mut self) {
+            self.clear_caches();
+        }
+    }
+
+    impl GpuRenderer {
+        fn new(factory_type: D2D1_FACTORY_TYPE) -> WinResult<Self> {
+            let (d3d_device, d3d_context) = create_d3d11_device()?;
+            let dxgi_device: IDXGIDevice = d3d_device.cast()?;
+            // SAFETY: COM factories and device contexts are owned and checked via `?`.
             unsafe {
-                let screen = GetDC(null_mut());
-                if screen.is_null() {
-                    return None;
-                }
-                let memory = CreateCompatibleDC(screen);
-                if memory.is_null() {
-                    ReleaseDC(null_mut(), screen);
-                    return None;
-                }
-                let mut bits = null_mut();
-                let bitmap = CreateDIBSection(
-                    memory,
-                    &raw const info,
-                    DIB_RGB_COLORS,
-                    &raw mut bits,
-                    null_mut(),
-                    0,
-                );
-                if bitmap.is_null() || bits.is_null() {
-                    if !bitmap.is_null() {
-                        DeleteObject(bitmap);
-                    }
-                    DeleteDC(memory);
-                    ReleaseDC(null_mut(), screen);
-                    return None;
-                }
-                let prev_obj = SelectObject(memory, bitmap);
-                Some(Self {
-                    screen,
-                    memory,
-                    bitmap,
-                    prev_obj,
-                    bits: bits.cast::<u8>(),
-                    width,
-                    height,
-                    prev_dirty: Vec::new(),
+                let d2d_factory: ID2D1Factory1 = D2D1CreateFactory(factory_type, None)?;
+                let d2d_device = d2d_factory.CreateDevice(&dxgi_device)?;
+                let d2d_context =
+                    d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+                d2d_context.SetDpi(96.0, 96.0);
+                d2d_context.SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+                d2d_context.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                d2d_context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+
+                let white = D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                };
+                let brush = d2d_context.CreateSolidColorBrush(&raw const white, None)?;
+                let stroke_props = D2D1_STROKE_STYLE_PROPERTIES1 {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    dashCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    miterLimit: 10.0,
+                    ..Default::default()
+                };
+                let round_stroke: ID2D1StrokeStyle = d2d_factory
+                    .CreateStrokeStyle(&raw const stroke_props, None)?
+                    .into();
+                let dwrite_factory: IDWriteFactory =
+                    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+
+                Ok(Self {
+                    d3d_device,
+                    d3d_context,
+                    dxgi_device,
+                    d2d_factory,
+                    _d2d_device: d2d_device,
+                    d2d_context,
+                    dwrite_factory,
+                    brush,
+                    round_stroke,
+                    tick: 0,
+                    icons: HashMap::new(),
+                    icon_bytes: 0,
+                    formats: HashMap::new(),
+                    texts: HashMap::new(),
                 })
             }
         }
 
-        fn pixels_mut(&mut self) -> &mut [u8] {
-            let len = self.width as usize * self.height as usize * 4;
-            // SAFETY: `self.bits` points to `width * height * 4` bytes owned by `self.bitmap`
-            // for the entire lifetime of `self`.
-            unsafe { std::slice::from_raw_parts_mut(self.bits, len) }
+        fn clear_caches(&mut self) {
+            if self.icon_bytes > 0 {
+                GPU_ICON_CACHE_BYTES.fetch_sub(self.icon_bytes, Ordering::Relaxed);
+                self.icon_bytes = 0;
+            }
+            self.icons.clear();
+            self.icons.shrink_to_fit();
+            self.texts.clear();
+            self.texts.shrink_to_fit();
+            self.formats.clear();
+            self.formats.shrink_to_fit();
+        }
+
+        fn trim_dxgi(&self) {
+            if let Ok(dxgi3) = self.dxgi_device.cast::<IDXGIDevice3>() {
+                // SAFETY: `IDXGIDevice3::Trim` hints DXGI to release idle GPU memory.
+                unsafe { dxgi3.Trim() };
+            }
+        }
+
+        fn target_bitmap_from_surface(&self, surface: &IDXGISurface) -> WinResult<ID2D1Bitmap1> {
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                colorContext: ManuallyDrop::new(None),
+            };
+            // SAFETY: `surface` is a valid BGRA8 DXGI surface from the same D3D11 device.
+            unsafe {
+                self.d2d_context
+                    .CreateBitmapFromDxgiSurface(surface, Some(&raw const props))
+            }
+        }
+
+        fn icon_bitmap(&mut self, student: i64) -> Option<ID2D1Bitmap1> {
+            if let Some(entry) = self.icons.get_mut(&student) {
+                self.tick = self.tick.wrapping_add(1);
+                entry.tick = self.tick;
+                return Some(entry.bitmap.clone());
+            }
+            let bytes = crate::icon(student)?;
+            let decoded = image::load_from_memory(bytes).ok()?.to_rgba8();
+            let (w, h) = decoded.dimensions();
+            if w == 0 || h == 0 {
+                return None;
+            }
+            let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
+            for px in decoded.as_raw().as_chunks::<4>().0 {
+                bgra.extend_from_slice(&to_premul_bgra(Rgba(*px)));
+            }
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                colorContext: ManuallyDrop::new(None),
+            };
+            // SAFETY: `bgra` has `w * h * 4` bytes matching pitch `w * 4` and lives across the upload.
+            let bitmap = unsafe {
+                self.d2d_context.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: w,
+                        height: h,
+                    },
+                    Some(bgra.as_ptr().cast()),
+                    w * 4,
+                    &raw const props,
+                )
+            }
+            .ok()?;
+
+            let gpu_bytes = (w as usize) * (h as usize) * 4;
+            if self.icons.len() >= MAX_ICON_CACHE
+                && let Some(oldest) = self
+                    .icons
+                    .iter()
+                    .min_by_key(|(_, e)| e.tick)
+                    .map(|(&k, _)| k)
+                && let Some(evicted) = self.icons.remove(&oldest)
+            {
+                self.icon_bytes = self.icon_bytes.saturating_sub(evicted.bytes);
+                GPU_ICON_CACHE_BYTES.fetch_sub(evicted.bytes, Ordering::Relaxed);
+            }
+            self.tick = self.tick.wrapping_add(1);
+            self.icons.insert(
+                student,
+                CachedBitmap {
+                    tick: self.tick,
+                    bitmap: bitmap.clone(),
+                    bytes: gpu_bytes,
+                },
+            );
+            self.icon_bytes += gpu_bytes;
+            GPU_ICON_CACHE_BYTES.fetch_add(gpu_bytes, Ordering::Relaxed);
+            Some(bitmap)
+        }
+
+        fn text_format(&mut self, font_size: f32) -> Option<(u32, IDWriteTextFormat)> {
+            let size_tenths = (font_size * 10.0).round().max(10.0) as u32;
+            if let Some(entry) = self.formats.get_mut(&size_tenths) {
+                self.tick = self.tick.wrapping_add(1);
+                entry.tick = self.tick;
+                return Some((size_tenths, entry.format.clone()));
+            }
+            let exact_size = size_tenths as f32 / 10.0;
+            // SAFETY: DirectWrite system font format creation with null-terminated literals.
+            let format = unsafe {
+                let fmt = self.dwrite_factory.CreateTextFormat(
+                    win_w!("Yu Gothic UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    exact_size,
+                    win_w!("ja-JP"),
+                );
+                let fmt = fmt.ok()?;
+                let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                fmt
+            };
+            if self.formats.len() >= MAX_FORMAT_CACHE
+                && let Some(oldest) = self
+                    .formats
+                    .iter()
+                    .min_by_key(|(_, e)| e.tick)
+                    .map(|(&k, _)| k)
+            {
+                self.formats.remove(&oldest);
+            }
+            self.tick = self.tick.wrapping_add(1);
+            self.formats.insert(
+                size_tenths,
+                CachedFormat {
+                    tick: self.tick,
+                    format: format.clone(),
+                },
+            );
+            Some((size_tenths, format))
+        }
+
+        fn text_layout(
+            &mut self,
+            text: &str,
+            font_size: f32,
+        ) -> Option<(IDWriteTextLayout, DWRITE_TEXT_METRICS)> {
+            let (size_tenths, format) = self.text_format(font_size)?;
+            let key = TextKey {
+                text: text.to_owned(),
+                size_tenths,
+            };
+            if let Some(entry) = self.texts.get_mut(&key) {
+                self.tick = self.tick.wrapping_add(1);
+                entry.tick = self.tick;
+                return Some((entry.layout.clone(), entry.metrics));
+            }
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            // SAFETY: `wide` is valid UTF-16 and `metrics` is initialized by `GetMetrics`.
+            let (layout, metrics) = unsafe {
+                let layout = self
+                    .dwrite_factory
+                    .CreateTextLayout(&wide, &format, 4096.0, 512.0)
+                    .ok()?;
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                layout.GetMetrics(&raw mut metrics).ok()?;
+                (layout, metrics)
+            };
+            if self.texts.len() >= MAX_TEXT_CACHE
+                && let Some(oldest) = self
+                    .texts
+                    .iter()
+                    .min_by_key(|(_, e)| e.tick)
+                    .map(|(k, _)| k.clone())
+            {
+                self.texts.remove(&oldest);
+            }
+            self.tick = self.tick.wrapping_add(1);
+            self.texts.insert(
+                key,
+                CachedText {
+                    tick: self.tick,
+                    layout: layout.clone(),
+                    metrics,
+                },
+            );
+            Some((layout, metrics))
+        }
+
+        fn set_color(&self, color: D2D1_COLOR_F) {
+            // SAFETY: `self.brush` is owned and valid for the lifetime of `self`.
+            unsafe { self.brush.SetColor(&raw const color) };
+        }
+
+        fn stroke_band(&self, spec: BoxSpec, inner_d: f32, outer_d: f32, color: D2D1_COLOR_F) {
+            let width = outer_d - inner_d;
+            if width <= 0.0 {
+                return;
+            }
+            let mid = (inner_d + outer_d) * 0.5;
+            let rect = rounded_rect(spec.hw + mid, spec.hy + mid, (spec.r + mid).max(0.0));
+            self.set_color(color);
+            // SAFETY: called within active `BeginDraw` / `EndDraw` pair.
+            unsafe {
+                self.d2d_context
+                    .DrawRoundedRectangle(&raw const rect, &self.brush, width, None);
+            }
+        }
+
+        fn draw_glow_bands(
+            &self,
+            spec: BoxSpec,
+            inner_clip: f32,
+            glow_radius: f32,
+            peak_alpha: f32,
+            colour: Rgba<u8>,
+            steps: usize,
+        ) {
+            let mut accum = 0.0_f32;
+            for k in (1..=steps).rev() {
+                let d_outer = glow_radius * (k as f32 / steps as f32);
+                let t_mid = (k as f32 - 0.5) / steps as f32;
+                let target_a = glow_falloff(t_mid) * peak_alpha;
+                if target_a <= accum + 0.001 {
+                    continue;
+                }
+                let step_a = ((target_a - accum) / (1.0 - accum)).clamp(0.0, 1.0);
+                accum = target_a;
+                self.stroke_band(spec, inner_clip, d_outer, d2d_color_alpha(colour, step_a));
+            }
+        }
+
+        fn fill_box(&self, spec: BoxSpec, colour: Rgba<u8>) {
+            let xform = box_transform(spec);
+            let rect = rounded_rect(spec.hw, spec.hy, spec.r);
+            self.set_color(d2d_color(colour));
+            // SAFETY: called within active `BeginDraw` / `EndDraw` pair.
+            unsafe {
+                self.d2d_context.SetTransform(&raw const xform);
+                self.d2d_context
+                    .FillRoundedRectangle(&raw const rect, &self.brush);
+            }
+        }
+
+        fn stroke_box(&self, spec: BoxSpec, inner_d: f32, outer_d: f32, colour: Rgba<u8>) {
+            let xform = box_transform(spec);
+            // SAFETY: called within active `BeginDraw` / `EndDraw` pair.
+            unsafe {
+                self.d2d_context.SetTransform(&raw const xform);
+            }
+            self.stroke_band(spec, inner_d, outer_d, d2d_color(colour));
+        }
+
+        fn frame_box_with_fill(
+            &self,
+            spec: BoxSpec,
+            colour: Rgba<u8>,
+            thick: f32,
+            s: f32,
+            interior_fill: Option<Rgba<u8>>,
+        ) {
+            let t = (thick * s).max(2.0);
+            let glow = (GLOW_RADIUS * s).max(4.0);
+            let rim = (1.5 * s).max(1.0);
+            let inner_clip = -t - rim;
+            let outer_colour = 0.5 * s;
+            let xform = box_transform(spec);
+            // SAFETY: called within active `BeginDraw` / `EndDraw` pair.
+            unsafe {
+                self.d2d_context.SetTransform(&raw const xform);
+            }
+            if let Some(fill) = interior_fill {
+                let rect = rounded_rect(spec.hw, spec.hy, spec.r);
+                self.set_color(d2d_color(fill));
+                // SAFETY: called within active `BeginDraw` / `EndDraw` pair.
+                unsafe {
+                    self.d2d_context
+                        .FillRoundedRectangle(&raw const rect, &self.brush);
+                }
+            }
+            self.draw_glow_bands(spec, inner_clip, glow, 0.50, colour, 6);
+            self.stroke_band(spec, inner_clip, rim, d2d_color(BACKING));
+            self.stroke_band(spec, -t, outer_colour, d2d_color(colour));
+            self.stroke_band(spec, -t * 0.45, -t * 0.15, d2d_color(WHITE_CORE));
+        }
+
+        fn plate_box(
+            &self,
+            spec: BoxSpec,
+            glow_radius: f32,
+            fill: Rgba<u8>,
+            stroke: Rgba<u8>,
+            s: f32,
+        ) {
+            let inner_clip = -2.0 * s;
+            let stroke_in = -2.2 * s;
+            let stroke_out = 0.3 * s;
+            let xform = box_transform(spec);
+            let rect = rounded_rect(spec.hw, spec.hy, spec.r);
+            // SAFETY: called within active `BeginDraw` / `EndDraw` pair.
+            unsafe {
+                self.d2d_context.SetTransform(&raw const xform);
+            }
+            self.draw_glow_bands(spec, inner_clip, glow_radius, 0.38, stroke, 5);
+            self.set_color(d2d_color(fill));
+            // SAFETY: called within active `BeginDraw` / `EndDraw` pair.
+            unsafe {
+                self.d2d_context
+                    .FillRoundedRectangle(&raw const rect, &self.brush);
+            }
+            self.stroke_band(spec, stroke_in, stroke_out, d2d_color(stroke));
+        }
+
+        fn clipped_icon(&mut self, student: i64, spec: BoxSpec) {
+            let icon = self.icon_bitmap(student);
+            let rect = rounded_rect(spec.hw, spec.hy, spec.r);
+            let Ok(geom) = (unsafe {
+                self.d2d_factory
+                    .CreateRoundedRectangleGeometry(&raw const rect)
+            }) else {
+                self.fill_box(spec, ICON_GROUND);
+                return;
+            };
+            let side = ((spec.hw + spec.slant.abs() * spec.hy) * 2.0)
+                .max(spec.hy * 2.0)
+                .ceil()
+                .max(1.0);
+            let half = side * 0.5;
+            let dest = D2D_RECT_F {
+                left: spec.cx - half,
+                top: spec.cy - half,
+                right: spec.cx + half,
+                bottom: spec.cy + half,
+            };
+            let bounds = D2D_RECT_F {
+                left: spec.cx - spec.hw - spec.slant.abs() * spec.hy - 2.0,
+                top: spec.cy - spec.hy - 2.0,
+                right: spec.cx + spec.hw + spec.slant.abs() * spec.hy + 2.0,
+                bottom: spec.cy + spec.hy + 2.0,
+            };
+            let geom_iface: ID2D1Geometry = geom.into();
+            let mut layer = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: bounds,
+                geometricMask: ManuallyDrop::new(Some(geom_iface)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: box_transform(spec),
+                opacity: 1.0,
+                opacityBrush: ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            let identity = Matrix3x2::identity();
+            // SAFETY: `PushLayer` / `PopLayer` are balanced and `ManuallyDrop` mask is dropped once.
+            unsafe {
+                self.d2d_context.SetTransform(&raw const identity);
+                self.d2d_context.PushLayer(&raw const layer, None);
+                ManuallyDrop::drop(&mut layer.geometricMask);
+
+                self.set_color(d2d_color(ICON_GROUND));
+                self.d2d_context
+                    .FillRectangle(&raw const bounds, &self.brush);
+                if let Some(bitmap) = icon {
+                    self.d2d_context.DrawBitmap(
+                        &bitmap,
+                        Some(&raw const dest),
+                        1.0,
+                        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                        None,
+                        None,
+                    );
+                }
+                self.d2d_context.PopLayer();
+            }
+        }
+
+        fn segment(&self, a: (f32, f32), b: (f32, f32), radius: f32, colour: Rgba<u8>) {
+            let identity = Matrix3x2::identity();
+            self.set_color(d2d_color(colour));
+            // SAFETY: called within active `BeginDraw` / `EndDraw` pair.
+            unsafe {
+                self.d2d_context.SetTransform(&raw const identity);
+                self.d2d_context.DrawLine(
+                    Vector2::new(a.0, a.1),
+                    Vector2::new(b.0, b.1),
+                    &self.brush,
+                    (radius * 2.0).max(1.0),
+                    &self.round_stroke,
+                );
+            }
+        }
+
+        fn triangle(
+            &self,
+            p0: (f32, f32),
+            p1: (f32, f32),
+            p2: (f32, f32),
+            round: f32,
+            outline: Option<(f32, Rgba<u8>)>,
+            fill: Rgba<u8>,
+        ) {
+            let Ok(path) = (unsafe { self.d2d_factory.CreatePathGeometry() }) else {
+                return;
+            };
+            // SAFETY: geometry sink is opened, populated with a closed triangle, and closed.
+            let closed = unsafe {
+                path.Open().and_then(|sink| {
+                    sink.BeginFigure(Vector2::new(p0.0, p0.1), D2D1_FIGURE_BEGIN_FILLED);
+                    sink.AddLine(Vector2::new(p1.0, p1.1));
+                    sink.AddLine(Vector2::new(p2.0, p2.1));
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    sink.Close()
+                })
+            };
+            if closed.is_err() {
+                return;
+            }
+            let identity = Matrix3x2::identity();
+            // SAFETY: called within active `BeginDraw` / `EndDraw` pair with a valid closed path.
+            unsafe {
+                self.d2d_context.SetTransform(&raw const identity);
+                if let Some((ow, oc)) = outline {
+                    self.set_color(d2d_color(oc));
+                    self.d2d_context.DrawGeometry(
+                        &path,
+                        &self.brush,
+                        ((round + ow) * 2.0).max(1.0),
+                        &self.round_stroke,
+                    );
+                }
+                self.set_color(d2d_color(fill));
+                if round > 0.0 {
+                    self.d2d_context.DrawGeometry(
+                        &path,
+                        &self.brush,
+                        round * 2.0,
+                        &self.round_stroke,
+                    );
+                }
+                self.d2d_context.FillGeometry(&path, &self.brush, None);
+            }
+        }
+
+        fn draw_text_centered(
+            &self,
+            layout: &IDWriteTextLayout,
+            metrics: DWRITE_TEXT_METRICS,
+            cx: f32,
+            cy: f32,
+        ) {
+            let origin = Vector2::new(
+                (cx - (metrics.left + metrics.width * 0.5)).round(),
+                (cy - (metrics.top + metrics.height * 0.5)).round(),
+            );
+            let identity = Matrix3x2::identity();
+            self.set_color(D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 1.0,
+            });
+            // SAFETY: called within active `BeginDraw` / `EndDraw` pair.
+            unsafe {
+                self.d2d_context.SetTransform(&raw const identity);
+                self.d2d_context.DrawTextLayout(
+                    origin,
+                    layout,
+                    &self.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
+            }
+        }
+
+        fn draw_guess(
+            &mut self,
+            dims: (u32, u32),
+            s: f32,
+            student: i64,
+            middle: (f32, f32),
+            side: f32,
+        ) {
+            let (cx, cy) = spot(dims, s, middle);
+            let (hw, hy) = (side * 0.53 * s, side * 0.50 * s);
+            let r = (side * 0.08 * s).max(4.0 * s);
+            let inset = 2.0 * s;
+            let inner = BoxSpec {
+                cx,
+                cy,
+                hw: (hw - inset).max(1.0),
+                hy: (hy - inset).max(1.0),
+                r: (r - 1.5 * s).max(2.0),
+                slant: SLANT,
+            };
+            let outer = BoxSpec {
+                cx,
+                cy,
+                hw,
+                hy,
+                r,
+                slant: SLANT,
+            };
+            self.clipped_icon(student, inner);
+            self.frame_box_with_fill(outer, GUESS, FRAME, s, None);
+        }
+
+        fn draw_drop(&self, dims: (u32, u32), s: f32, area: Area, shape: Shape) {
+            let spec = BoxSpec::from_area(dims, s, area, shape);
+            self.frame_box_with_fill(spec, DROP, FRAME, s, Some(VEIL));
+            let cross = (spec.hw.min(spec.hy) * 0.36).min(32.0 * s);
+            let glow_r = (6.5 * s).max(2.5);
+            let core_r = (2.8 * s).max(1.5);
+            let (cx, cy) = (spec.cx, spec.cy);
+            let glow_col = Rgba([DROP.0[0], DROP.0[1], DROP.0[2], (255.0 * 0.38) as u8]);
+            self.segment(
+                (cx - cross, cy - cross),
+                (cx + cross, cy + cross),
+                glow_r,
+                glow_col,
+            );
+            self.segment(
+                (cx + cross, cy - cross),
+                (cx - cross, cy + cross),
+                glow_r,
+                glow_col,
+            );
+            self.segment(
+                (cx - cross, cy - cross),
+                (cx + cross, cy + cross),
+                core_r,
+                DROP_CROSS,
+            );
+            self.segment(
+                (cx + cross, cy - cross),
+                (cx - cross, cy + cross),
+                core_r,
+                DROP_CROSS,
+            );
+        }
+
+        fn draw_seek(
+            &mut self,
+            dims: (u32, u32),
+            s: f32,
+            student: i64,
+            way: Way,
+            middle: (f32, f32),
+            has_rows: bool,
+        ) {
+            let (up, down) = (way != Way::Down, way != Way::Up);
+            let icon_y = middle.1 - if has_rows { 6.0 } else { 0.0 };
+            let top = middle.1 - if up { 100.0 } else { 60.0 };
+            let bottom = middle.1 + if down { 102.0 } else { 60.0 };
+            let (cx, panel_cy) = spot(dims, s, (middle.0, (top + bottom) / 2.0));
+            let panel = BoxSpec {
+                cx,
+                cy: panel_cy,
+                hw: (SEEK_SIDE / 2.0 + 20.0) * s,
+                hy: (bottom - top) / 2.0 * s,
+                r: 12.0 * s,
+                slant: SLANT * 0.65,
+            };
+            self.frame_box_with_fill(panel, PICK, 4.5, s, Some(GLASS));
+
+            let (_, icon_cy) = spot(dims, s, (middle.0, icon_y));
+            let portrait = BoxSpec {
+                cx,
+                cy: icon_cy,
+                hw: (SEEK_SIDE / 2.0) * s,
+                hy: (SEEK_SIDE / 2.0 - 2.0) * s,
+                r: 8.0 * s,
+                slant: SLANT,
+            };
+            self.clipped_icon(student, portrait);
+            self.stroke_box(portrait, -2.0 * s, 0.5 * s, Rgba([255, 255, 255, 195]));
+
+            let draw_chevron = |renderer: &Self, measured_y: f32, dir: f32| {
+                let (_, ay) = spot(dims, s, (middle.0, measured_y));
+                let w = 20.0 * s;
+                let h = 10.5 * s * dir;
+                let glow_r = (5.5 * s).max(2.0);
+                let core_r = (3.0 * s).max(1.4);
+                let sub_r = (2.2 * s).max(1.1);
+                let glow_c = Rgba([PICK.0[0], PICK.0[1], PICK.0[2], (255.0 * 0.35) as u8]);
+                let sub_c = Rgba([PICK.0[0], PICK.0[1], PICK.0[2], (255.0 * 0.70) as u8]);
+                let tip = (cx, ay + h * 0.5);
+                renderer.segment((cx - w, ay - h), tip, glow_r, glow_c);
+                renderer.segment((cx + w, ay - h), tip, glow_r, glow_c);
+                renderer.segment((cx - w, ay - h), tip, core_r, PICK);
+                renderer.segment((cx + w, ay - h), tip, core_r, PICK);
+                let ay2 = ay + 11.5 * s * dir;
+                let tip2 = (cx, ay2 + h * 0.36);
+                renderer.segment((cx - w * 0.72, ay2 - h * 0.72), tip2, sub_r, sub_c);
+                renderer.segment((cx + w * 0.72, ay2 - h * 0.72), tip2, sub_r, sub_c);
+            };
+            if up {
+                draw_chevron(self, icon_y - 68.0, -1.0);
+            }
+            if down {
+                draw_chevron(self, icon_y + if has_rows { 76.0 } else { 68.0 }, 1.0);
+            }
+        }
+
+        fn draw_rows(&mut self, dims: (u32, u32), s: f32, rows: u8, middle: (f32, f32)) {
+            let label = format!("{rows}{ROWS_UNIT}");
+            let font_size = (ROWS_TALL * 0.78 * s).max(8.0);
+            let Some((layout, metrics)) = self.text_layout(&label, font_size) else {
+                return;
+            };
+            let (cx, cy) = spot(dims, s, (middle.0, middle.1 + 38.0));
+            let hw = (metrics.width * 0.5 + 13.0 * s).max(38.0 * s);
+            let hy = (ROWS_TALL / 2.0 + 3.0) * s;
+            let pill = BoxSpec {
+                cx,
+                cy,
+                hw,
+                hy,
+                r: 7.0 * s,
+                slant: SLANT,
+            };
+            self.fill_box(pill, Rgba([20, 26, 46, 245]));
+            self.stroke_box(pill, -1.8 * s, 0.2 * s, PICK);
+            self.draw_text_centered(&layout, metrics, cx, cy);
+        }
+
+        fn draw_say(
+            &mut self,
+            dims: (u32, u32),
+            s: f32,
+            words: Words,
+            at: (f32, f32),
+            tall: f32,
+            about: bool,
+        ) {
+            let accent = role_accent(words);
+            let font_size = (tall * 0.56 * s).max(8.0);
+            let Some((layout, metrics)) = self.text_layout(words.text(), font_size) else {
+                return;
+            };
+            let pad_x = tall * PLATE_PAD_X * s;
+            let bar_shift = 10.0 * s;
+            let plate_w = metrics.width + pad_x * 2.0 + bar_shift;
+            let hw = plate_w * 0.5;
+            let hy = tall * s * 0.5;
+            let (ax, cy) = spot(dims, s, at);
+            let cx = if about {
+                ax
+            } else {
+                ax + hw + SLANT * hy + 1.0
+            };
+            let plate = BoxSpec {
+                cx,
+                cy,
+                hw,
+                hy,
+                r: (8.0 * s).max(4.0),
+                slant: SLANT,
+            };
+            self.plate_box(plate, (PLATE_GLOW_RADIUS * s).max(3.0), GLASS, accent, s);
+
+            let bar = BoxSpec {
+                cx: cx - hw + PLATE_BAR_INSET * s,
+                cy,
+                hw: (PLATE_BAR_HALF * s).max(1.5),
+                hy: (hy - 7.0 * s).max(2.0),
+                r: (2.0 * s).max(1.0),
+                slant: SLANT,
+            };
+            self.fill_box(bar, accent);
+            self.draw_text_centered(&layout, metrics, cx + bar_shift * 0.5, cy);
+        }
+
+        fn draw_swap(&self, dims: (u32, u32), s: f32, left: Area, right: Area) {
+            let glow_bracket = Rgba([PICK.0[0], PICK.0[1], PICK.0[2], (255.0 * 0.32) as u8]);
+            for area in [left, right] {
+                let col_h = area.3 - area.1;
+                let plate_top = area.3 - (col_h * 0.198).min(col_h);
+                let plate = BoxSpec::from_area(
+                    dims,
+                    s,
+                    (area.0, plate_top, area.2, area.3),
+                    Shape::Rounded,
+                );
+                self.frame_box_with_fill(plate, PICK, 5.0, s, None);
+
+                let top = area.1 + (col_h * 0.065).min(50.0);
+                let inset = 14.0;
+                let arm = 50.0 * s;
+                let glow_r = (6.0 * s).max(2.5);
+                let core_r = (2.8 * s).max(1.4);
+                for (measured_x, dir) in [(area.0 + inset, 1.0_f32), (area.2 - inset, -1.0_f32)] {
+                    let corner = spot(dims, s, (measured_x, top));
+                    let horiz = (corner.0 + dir * arm, corner.1);
+                    let vert = (corner.0, corner.1 + arm);
+                    self.segment(corner, horiz, glow_r, glow_bracket);
+                    self.segment(corner, vert, glow_r, glow_bracket);
+                    self.segment(corner, horiz, core_r, PICK);
+                    self.segment(corner, vert, core_r, PICK);
+                }
+            }
+
+            let from = (left.0 + left.2) / 2.0;
+            let to = (right.0 + right.2) / 2.0;
+            let y_measured = left.1.min(right.1) - SWAP_OVER;
+            let (x0, y) = spot(dims, s, (from, y_measured));
+            let (x1, _) = spot(dims, s, (to, y_measured));
+            let head_l = SWAP_HEAD_LONG * s;
+            let head_h = SWAP_HEAD_HALF * s;
+            let tip_pad = 4.0 * s;
+            let shaft_l = x0 + head_l - 4.0 * s;
+            let shaft_r = x1 - head_l + 4.0 * s;
+            if shaft_r > shaft_l {
+                self.segment(
+                    (shaft_l, y),
+                    (shaft_r, y),
+                    (12.0 * s).max(3.0),
+                    Rgba([PICK.0[0], PICK.0[1], PICK.0[2], (255.0 * 0.30) as u8]),
+                );
+                self.segment(
+                    (shaft_l, y),
+                    (shaft_r, y),
+                    (SWAP_SHAFT_RADIUS * s).max(2.0),
+                    PICK,
+                );
+                self.segment(
+                    (shaft_l + 4.0 * s, y),
+                    (shaft_r - 4.0 * s, y),
+                    (1.8 * s).max(1.0),
+                    Rgba([255, 255, 255, 195]),
+                );
+            }
+            let round = (2.0 * s).max(1.0);
+            let outline = Some(((2.5 * s).max(1.0), Rgba([16, 22, 38, 220])));
+            self.triangle(
+                (x0 + tip_pad, y),
+                (x0 + tip_pad + head_l, y - head_h),
+                (x0 + tip_pad + head_l, y + head_h),
+                round,
+                outline,
+                PICK,
+            );
+            self.triangle(
+                (x1 - tip_pad, y),
+                (x1 - tip_pad - head_l, y - head_h),
+                (x1 - tip_pad - head_l, y + head_h),
+                round,
+                outline,
+                PICK,
+            );
+        }
+
+        fn render_marks(
+            &mut self,
+            target: &ID2D1Bitmap1,
+            width: u32,
+            height: u32,
+            marks: &[Mark],
+        ) -> WinResult<()> {
+            let clear = D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            };
+            let identity = Matrix3x2::identity();
+            // SAFETY: `target` belongs to this `d2d_context` and `BeginDraw`/`EndDraw` are paired.
+            unsafe {
+                self.d2d_context.SetTarget(target);
+                self.d2d_context.BeginDraw();
+                self.d2d_context.SetTransform(&raw const identity);
+                self.d2d_context.Clear(Some(&raw const clear));
+            }
+            if let Some(s) = scale(width, height) {
+                let dims = (width, height);
+                for mark in marks {
+                    match *mark {
+                        Mark::Guess {
+                            student,
+                            middle,
+                            side,
+                        } => self.draw_guess(dims, s, student, middle, side),
+                        Mark::Pick(area, shape) => {
+                            let spec = BoxSpec::from_area(dims, s, area, shape);
+                            self.frame_box_with_fill(spec, PICK, FRAME, s, None);
+                        }
+                        Mark::Drop(area, shape) => self.draw_drop(dims, s, area, shape),
+                        Mark::Seek {
+                            student,
+                            way,
+                            middle,
+                        } => {
+                            let has_rows = marks.iter().any(
+                                |other| matches!(other, Mark::Rows { middle: at, .. } if *at == middle),
+                            );
+                            self.draw_seek(dims, s, student, way, middle, has_rows);
+                        }
+                        Mark::Rows { rows, middle } => self.draw_rows(dims, s, rows, middle),
+                        Mark::Say { words, at, tall } => {
+                            self.draw_say(dims, s, words, at, tall, false);
+                        }
+                        Mark::Note {
+                            words,
+                            middle,
+                            tall,
+                        } => self.draw_say(dims, s, words, middle, tall, true),
+                        Mark::Swap(left, right) => self.draw_swap(dims, s, left, right),
+                    }
+                }
+            }
+            // SAFETY: ends the draw batch and detaches the target so resize/readback stays safe.
+            let res = unsafe { self.d2d_context.EndDraw(None, None) };
+            unsafe { self.d2d_context.SetTarget(None) };
+            res
         }
     }
 
-    impl Drop for DibSurface {
-        fn drop(&mut self) {
-            // SAFETY: handles were created in `DibSurface::new` and are released once here.
+    struct OffscreenTarget {
+        texture: ID3D11Texture2D,
+        d2d_target: ID2D1Bitmap1,
+        staging: Option<ID3D11Texture2D>,
+        width: u32,
+        height: u32,
+    }
+
+    /// Offscreen Direct3D11 + Direct2D + DirectWrite renderer sharing the exact same
+    /// `GpuRenderer` pipeline as the live DirectComposition `Overlay` window.
+    struct OffscreenRenderer {
+        renderer: GpuRenderer,
+        target: Option<OffscreenTarget>,
+    }
+
+    // SAFETY: D3D11 + multi-threaded D2D1 + shared DWrite COM objects are thread-safe when
+    // serialized through a `Mutex` or exclusive `&mut self`.
+    unsafe impl Send for OffscreenRenderer {}
+
+    impl OffscreenRenderer {
+        fn new() -> WinResult<Self> {
+            Ok(Self {
+                renderer: GpuRenderer::new(D2D1_FACTORY_TYPE_MULTI_THREADED)?,
+                target: None,
+            })
+        }
+
+        fn ensure_target(&mut self, width: u32, height: u32) -> WinResult<()> {
+            if self
+                .target
+                .as_ref()
+                .is_some_and(|t| t.width == width && t.height == height)
+            {
+                return Ok(());
+            }
+            self.target = None;
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut texture = None;
+            // SAFETY: valid BGRA8 render-target texture description.
             unsafe {
-                SelectObject(self.memory, self.prev_obj);
-                DeleteObject(self.bitmap);
-                DeleteDC(self.memory);
-                ReleaseDC(null_mut(), self.screen);
+                self.renderer.d3d_device.CreateTexture2D(
+                    &raw const desc,
+                    None,
+                    Some(&raw mut texture),
+                )?;
+            }
+            let texture = texture.unwrap();
+            let surface: IDXGISurface = texture.cast()?;
+            let d2d_target = self.renderer.target_bitmap_from_surface(&surface)?;
+            self.target = Some(OffscreenTarget {
+                texture,
+                d2d_target,
+                staging: None,
+                width,
+                height,
+            });
+            Ok(())
+        }
+
+        fn render(&mut self, marks: &[Mark], width: u32, height: u32) -> WinResult<()> {
+            if width == 0 || height == 0 {
+                return Ok(());
+            }
+            self.ensure_target(width, height)?;
+            let target = self.target.as_ref().unwrap().d2d_target.clone();
+            self.renderer.render_marks(&target, width, height, marks)
+        }
+
+        fn readback_rgba(&mut self) -> WinResult<RgbaImage> {
+            let target = self.target.as_mut().expect("offscreen target initialized");
+            if target.staging.is_none() {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: target.width,
+                    Height: target.height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut staging = None;
+                // SAFETY: valid staging texture description matching the offscreen render target.
+                unsafe {
+                    self.renderer.d3d_device.CreateTexture2D(
+                        &raw const desc,
+                        None,
+                        Some(&raw mut staging),
+                    )?;
+                }
+                target.staging = staging;
+            }
+            let staging = target.staging.as_ref().unwrap();
+            let (width, height) = (target.width, target.height);
+            let mut out = RgbaImage::new(width, height);
+            // SAFETY: `CopyResource` copies matching BGRA8 textures; `Map`/`Unmap` are paired.
+            unsafe {
+                self.renderer
+                    .d3d_context
+                    .CopyResource(staging, &target.texture);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.renderer.d3d_context.Map(
+                    staging,
+                    0,
+                    D3D11_MAP_READ,
+                    0,
+                    Some(&raw mut mapped),
+                )?;
+                let src_base = mapped.pData.cast::<u8>();
+                let src_pitch = mapped.RowPitch as usize;
+                let dst_raw = out.as_mut();
+                let row_bytes = width as usize * 4;
+                for y in 0..height as usize {
+                    let src_row =
+                        std::slice::from_raw_parts(src_base.add(y * src_pitch), row_bytes);
+                    let dst_row = &mut dst_raw[y * row_bytes..(y + 1) * row_bytes];
+                    for (dst_px, src_px) in dst_row
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(src_row.as_chunks::<4>().0.iter())
+                    {
+                        *dst_px = from_premul_bgra(*src_px).0;
+                    }
+                }
+                self.renderer.d3d_context.Unmap(staging, 0);
+            }
+            Ok(out)
+        }
+
+        fn release_all(&mut self) {
+            self.target = None;
+            self.renderer.clear_caches();
+            self.renderer.trim_dxgi();
+        }
+    }
+
+    static OFFSCREEN: LazyLock<Mutex<Option<OffscreenRenderer>>> = LazyLock::new(Mutex::default);
+
+    pub fn clear_cache() {
+        let mut guard = OFFSCREEN.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(offscreen) = guard.as_mut() {
+            offscreen.release_all();
+        }
+    }
+
+    pub fn cache_bytes() -> (usize, usize, usize) {
+        (GPU_ICON_CACHE_BYTES.load(Ordering::Relaxed), 0, 0)
+    }
+
+    pub fn draw(marks: &[Mark], width: u32, height: u32) -> RgbaImage {
+        if marks.is_empty() || width == 0 || height == 0 || scale(width, height).is_none() {
+            return RgbaImage::new(width, height);
+        }
+        let mut guard = OFFSCREEN.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = OffscreenRenderer::new().ok();
+        }
+        let Some(offscreen) = guard.as_mut() else {
+            return RgbaImage::new(width, height);
+        };
+        if offscreen.render(marks, width, height).is_err() {
+            // Re-initialize once on device loss.
+            *guard = OffscreenRenderer::new().ok();
+            let Some(retry) = guard.as_mut() else {
+                return RgbaImage::new(width, height);
+            };
+            if retry.render(marks, width, height).is_err() {
+                return RgbaImage::new(width, height);
+            }
+            return retry
+                .readback_rgba()
+                .unwrap_or_else(|_| RgbaImage::new(width, height));
+        }
+        offscreen
+            .readback_rgba()
+            .unwrap_or_else(|_| RgbaImage::new(width, height))
+    }
+
+    /// Reusable GPU Direct2D + DirectWrite offscreen surface for benchmarks and tests.
+    pub struct Surface {
+        width: u32,
+        height: u32,
+        offscreen: Option<OffscreenRenderer>,
+    }
+
+    impl Surface {
+        pub fn new(width: u32, height: u32) -> Self {
+            Self {
+                width,
+                height,
+                offscreen: OffscreenRenderer::new().ok(),
+            }
+        }
+
+        /// Clears the GPU surface to transparent and renders `marks` via Direct2D + DirectWrite.
+        pub fn render(&mut self, marks: &[Mark]) -> bool {
+            let Some(offscreen) = self.offscreen.as_mut() else {
+                return false;
+            };
+            offscreen.render(marks, self.width, self.height).is_ok()
+        }
+
+        /// Reads the rendered GPU surface back to a straight-alpha `RgbaImage`.
+        pub fn readback(&mut self) -> Option<RgbaImage> {
+            self.offscreen.as_mut()?.readback_rgba().ok()
+        }
+
+        #[cfg(test)]
+        pub(super) fn icon_cache_bytes(&self) -> usize {
+            self.offscreen.as_ref().map_or(0, |o| o.renderer.icon_bytes)
+        }
+
+        #[cfg(test)]
+        pub(super) fn clear_caches(&mut self) {
+            if let Some(offscreen) = self.offscreen.as_mut() {
+                offscreen.release_all();
             }
         }
     }
 
-    /// A window over the game's screen that shows the marks and takes no click: every click
-    /// goes to the window under it. It belongs to the thread that made it, which must call
-    /// `pump` now and then.
-    pub struct Overlay {
-        window: HWND,
-        shown: Option<Shown>,
-        surface: Option<DibSurface>,
+    struct SwapTarget {
+        swapchain: IDXGISwapChain1,
+        d2d_target: ID2D1Bitmap1,
+        width: u32,
+        height: u32,
+    }
+
+    struct GpuPipeline {
+        renderer: GpuRenderer,
+        dcomp_device: IDCompositionDevice,
+        dcomp_target: IDCompositionTarget,
+        dcomp_visual: IDCompositionVisual,
+        swap: Option<SwapTarget>,
+    }
+
+    impl GpuPipeline {
+        fn new(window: HWND) -> WinResult<Self> {
+            let renderer = GpuRenderer::new(D2D1_FACTORY_TYPE_SINGLE_THREADED)?;
+            // SAFETY: `window` is a valid HWND owned by `Overlay`; `dxgi_device` is valid.
+            unsafe {
+                let dcomp_device: IDCompositionDevice =
+                    DCompositionCreateDevice(&renderer.dxgi_device)?;
+                let dcomp_target = dcomp_device.CreateTargetForHwnd(WinHwnd(window), true)?;
+                let dcomp_visual = dcomp_device.CreateVisual()?;
+                dcomp_target.SetRoot(&dcomp_visual)?;
+                dcomp_device.Commit()?;
+                Ok(Self {
+                    renderer,
+                    dcomp_device,
+                    dcomp_target,
+                    dcomp_visual,
+                    swap: None,
+                })
+            }
+        }
+
+        fn ensure_swapchain(&mut self, width: u32, height: u32) -> WinResult<()> {
+            if let Some(swap) = self.swap.as_mut() {
+                if swap.width == width && swap.height == height {
+                    return Ok(());
+                }
+                // Release every backbuffer reference and flush D3D11 before `ResizeBuffers`.
+                // SAFETY: detaches the D2D target prior to dropping `d2d_target`.
+                unsafe { self.renderer.d2d_context.SetTarget(None) };
+                let swapchain = swap.swapchain.clone();
+                self.swap = None;
+                // SAFETY: ensures the D3D11 context releases any deferred backbuffer refs.
+                unsafe { self.renderer.d3d_context.Flush() };
+                // SAFETY: no outstanding backbuffer references exist.
+                unsafe {
+                    swapchain.ResizeBuffers(
+                        2,
+                        width,
+                        height,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        DXGI_SWAP_CHAIN_FLAG(0),
+                    )?;
+                }
+                let surface: IDXGISurface = unsafe { swapchain.GetBuffer(0)? };
+                let d2d_target = self.renderer.target_bitmap_from_surface(&surface)?;
+                self.swap = Some(SwapTarget {
+                    swapchain,
+                    d2d_target,
+                    width,
+                    height,
+                });
+                return Ok(());
+            }
+
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: width,
+                Height: height,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: FALSE,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: 0,
+            };
+            // SAFETY: creates a composition swapchain and binds it to the DirectComposition visual.
+            unsafe {
+                let adapter: IDXGIAdapter = self.renderer.dxgi_device.GetAdapter()?;
+                let factory: IDXGIFactory2 = adapter.GetParent()?;
+                let swapchain = factory.CreateSwapChainForComposition(
+                    &self.renderer.d3d_device,
+                    &raw const desc,
+                    None,
+                )?;
+                let surface: IDXGISurface = swapchain.GetBuffer(0)?;
+                let d2d_target = self.renderer.target_bitmap_from_surface(&surface)?;
+                self.dcomp_visual.SetContent(&swapchain)?;
+                self.dcomp_device.Commit()?;
+                self.swap = Some(SwapTarget {
+                    swapchain,
+                    d2d_target,
+                    width,
+                    height,
+                });
+            }
+            Ok(())
+        }
+
+        fn render_and_present(&mut self, marks: &[Mark], width: u32, height: u32) -> WinResult<()> {
+            self.ensure_swapchain(width, height)?;
+            let (target, swapchain) = {
+                let swap = self.swap.as_ref().unwrap();
+                (swap.d2d_target.clone(), swap.swapchain.clone())
+            };
+            self.renderer.render_marks(&target, width, height, marks)?;
+            // SAFETY: presents the freshly drawn backbuffer immediately (`sync_interval = 0`).
+            unsafe { swapchain.Present(0, DXGI_PRESENT(0)).ok()? };
+            Ok(())
+        }
+
+        fn release_and_trim(&mut self) {
+            // SAFETY: detaches targets and unbinds DirectComposition before releasing COM handles.
+            unsafe {
+                self.renderer.d2d_context.SetTarget(None);
+                let _ = self.dcomp_visual.SetContent(None);
+                let _ = self.dcomp_target.SetRoot(None);
+                let _ = self.dcomp_device.Commit();
+            }
+            self.swap = None;
+            self.renderer.clear_caches();
+            self.renderer.trim_dxgi();
+        }
     }
 
     /// What is shown: the marks, and where and how large the game's screen is.
@@ -1803,19 +1680,29 @@ mod window {
         size: (u32, u32),
     }
 
+    /// Click-through topmost transparent overlay window rendered on the GPU via
+    /// DirectComposition + DXGI SwapChain + Direct2D + DirectWrite. It belongs to the
+    /// thread that created it, which must call `pump` periodically.
+    pub struct Overlay {
+        window: HWND,
+        shown: Option<Shown>,
+        visible: bool,
+        gpu: Option<GpuPipeline>,
+    }
+
     impl Overlay {
         /// `None` when Windows makes no window.
         pub fn new() -> Option<Self> {
-            // SAFETY: the class is Windows' own, the title and the parents are null; the
-            // thread measures in the screen's pixels from here on, as the capture does.
+            // SAFETY: uses Windows' built-in STATIC class with no redirection bitmap so DWM
+            // composites only the DirectComposition SwapChain.
             let window = unsafe {
                 SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
                 CreateWindowExW(
-                    WS_EX_LAYERED
+                    WS_EX_TOPMOST
                         | WS_EX_TRANSPARENT
-                        | WS_EX_TOPMOST
                         | WS_EX_NOACTIVATE
-                        | WS_EX_TOOLWINDOW,
+                        | WS_EX_TOOLWINDOW
+                        | WS_EX_NOREDIRECTIONBITMAP,
                     w!("STATIC"),
                     null(),
                     WS_POPUP,
@@ -1832,14 +1719,15 @@ mod window {
             (!window.is_null()).then_some(Self {
                 window,
                 shown: None,
-                surface: None,
+                visible: false,
+                gpu: None,
             })
         }
 
         /// Shows the marks over the game's screen, whose top left corner is at `origin` on
         /// the desktop and which is `size` large; hides the window for no marks.
         pub fn show(&mut self, marks: &[Mark], origin: (i32, i32), size: (u32, u32)) {
-            if marks.is_empty() {
+            if marks.is_empty() || size.0 == 0 || size.1 == 0 {
                 return self.hide();
             }
             let next = Shown {
@@ -1847,40 +1735,53 @@ mod window {
                 origin,
                 size,
             };
-            if self.shown.as_ref() == Some(&next) {
+            if self.visible && self.shown.as_ref() == Some(&next) {
                 return;
             }
-            let same_geometry = self
-                .shown
-                .as_ref()
-                .is_some_and(|prev| prev.origin == origin && prev.size == size);
-            let same_marks = self
-                .shown
-                .as_ref()
-                .is_some_and(|prev| prev.size == size && prev.marks == next.marks);
-            if self.update_surface(marks, origin, size, same_geometry, same_marks) {
-                // SAFETY: the window is this overlay's.
-                unsafe { ShowWindow(self.window, SW_SHOWNOACTIVATE) };
-                self.shown = Some(next);
+            if !self.render_frame(marks, size.0, size.1) {
+                return;
             }
+            // SAFETY: `self.window` is owned by `self`; `SetWindowPos` updates bounds and
+            // ensures topmost visibility without stealing focus.
+            unsafe {
+                SetWindowPos(
+                    self.window,
+                    HWND_TOPMOST,
+                    origin.0,
+                    origin.1,
+                    size.0 as i32,
+                    size.1 as i32,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+            self.visible = true;
+            self.shown = Some(next);
         }
 
+        /// Immediately hides the overlay window while keeping GPU DirectComposition,
+        /// SwapChain, Direct2D, DirectWrite, and portrait caches warm for fast transitions.
         pub fn hide(&mut self) {
-            let was_shown = self.shown.take().is_some();
-            if was_shown {
-                // SAFETY: the window is this overlay's.
+            if self.visible {
+                // SAFETY: `self.window` is owned by `self`.
                 unsafe { ShowWindow(self.window, SW_HIDE) };
+                self.visible = false;
             }
-            // Release the full-screen DIBSection (~12.6 MB at 2370x1333) and decoded HUD
-            // caches whenever the overlay hides so idle memory drops to zero.
-            if self.surface.take().is_some() || was_shown {
-                super::clear_cache();
+            self.shown = None;
+        }
+
+        /// Hides the overlay and releases all GPU DirectComposition/SwapChain/Direct2D
+        /// buffers and cached textures, trimming DXGI memory for idle/paused states.
+        pub fn release_buffers(&mut self) {
+            self.hide();
+            if let Some(mut gpu) = self.gpu.take() {
+                gpu.release_and_trim();
             }
+            super::clear_cache();
         }
 
         /// Answers what Windows asks of the window.
         pub fn pump(&self) {
-            // SAFETY: the message outlives the calls.
+            // SAFETY: the message struct outlives the calls.
             unsafe {
                 let mut message: MSG = std::mem::zeroed();
                 while PeekMessageW(&raw mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
@@ -1889,101 +1790,684 @@ mod window {
             }
         }
 
-        /// Rasterizes `marks` directly into the persistent DIBSection (clearing only the
-        /// previous dirty rectangle) and commits via `UpdateLayeredWindowIndirect`.
-        fn update_surface(
-            &mut self,
-            marks: &[Mark],
-            origin: (i32, i32),
-            size: (u32, u32),
-            same_geometry: bool,
-            same_marks: bool,
-        ) -> bool {
-            let need_new = self
-                .surface
-                .as_ref()
-                .is_none_or(|s| s.width != size.0 || s.height != size.1);
-            if need_new {
-                self.surface = DibSurface::new(size.0, size.1);
+        fn render_frame(&mut self, marks: &[Mark], width: u32, height: u32) -> bool {
+            for attempt in 0..2 {
+                if self.gpu.is_none() {
+                    match GpuPipeline::new(self.window) {
+                        Ok(pipe) => self.gpu = Some(pipe),
+                        Err(_) => return false,
+                    }
+                }
+                if let Some(pipe) = self.gpu.as_mut()
+                    && pipe.render_and_present(marks, width, height).is_ok()
+                {
+                    return true;
+                }
+                // Recover once from DXGI device lost / reset.
+                if let Some(mut old) = self.gpu.take() {
+                    old.release_and_trim();
+                }
+                if attempt == 1 {
+                    return false;
+                }
             }
-            let Some(surface) = self.surface.as_mut() else {
-                return false;
-            };
+            false
+        }
 
-            let dirty_union = if same_marks && !need_new {
-                surface
-                    .prev_dirty
-                    .iter()
-                    .copied()
-                    .fold(None, |acc, r| DirtyRect::union(acc, Some(r)))
-            } else {
-                let prev = std::mem::take(&mut surface.prev_dirty);
-                let prev_union = prev
-                    .iter()
-                    .copied()
-                    .fold(None, |acc, r| DirtyRect::union(acc, Some(r)));
-                let (w, h) = (surface.width, surface.height);
-                clear_rects_bgra(surface.pixels_mut(), w, h, &prev);
-                let mut target = PremulBgraTarget {
-                    width: w,
-                    height: h,
-                    raw: surface.pixels_mut(),
-                    current_mark: None,
-                    dirty: Vec::with_capacity(marks.len()),
-                };
-                draw_into(marks, &mut target);
-                let new_union = target.dirty_union();
-                surface.prev_dirty = target.dirty;
-                DirtyRect::union(prev_union, new_union)
-            };
+        #[cfg(test)]
+        pub(super) fn has_gpu_buffers(&self) -> bool {
+            self.gpu.as_ref().is_some_and(|g| g.swap.is_some())
+        }
 
-            let position = POINT {
-                x: origin.0,
-                y: origin.1,
-            };
-            let win_size = SIZE {
-                cx: size.0 as i32,
-                cy: size.1 as i32,
-            };
-            let source = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            let dirty_rc = dirty_union.map(|r| RECT {
-                left: r.x0 as i32,
-                top: r.y0 as i32,
-                right: r.x1 as i32,
-                bottom: r.y1 as i32,
-            });
-            let partial = same_geometry && !need_new && dirty_rc.is_some();
-            let info = UPDATELAYEREDWINDOWINFO {
-                cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
-                hdcDst: surface.screen,
-                pptDst: if partial { null() } else { &raw const position },
-                psize: if partial { null() } else { &raw const win_size },
-                hdcSrc: surface.memory,
-                pptSrc: &raw const source,
-                crKey: 0,
-                pblend: &raw const blend,
-                dwFlags: ULW_ALPHA,
-                prcDirty: match &dirty_rc {
-                    Some(rc) if partial => rc as *const RECT,
-                    _ => null(),
-                },
-            };
-            // SAFETY: all pointers in `info` point to live stack locals or owned GDI handles.
-            unsafe { UpdateLayeredWindowIndirect(self.window, &raw const info) != 0 }
+        #[cfg(test)]
+        pub(super) fn swapchain_size(&self) -> Option<(u32, u32)> {
+            self.gpu
+                .as_ref()
+                .and_then(|g| g.swap.as_ref().map(|s| (s.width, s.height)))
+        }
+
+        #[cfg(test)]
+        pub(super) fn is_visible(&self) -> bool {
+            self.visible
+        }
+
+        #[cfg(test)]
+        pub(super) fn icon_cache_bytes(&self) -> usize {
+            self.gpu.as_ref().map_or(0, |g| g.renderer.icon_bytes)
+        }
+
+        #[cfg(test)]
+        pub(super) fn ex_style(&self) -> u32 {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongW};
+            // SAFETY: `self.window` is owned by `self`.
+            unsafe { GetWindowLongW(self.window, GWL_EXSTYLE) as u32 }
         }
     }
 
     impl Drop for Overlay {
         fn drop(&mut self) {
-            self.surface = None;
-            // SAFETY: the window is this overlay's, and is not used again.
+            self.release_buffers();
+            // SAFETY: `self.window` is owned by `self` and will not be used again.
             unsafe { DestroyWindow(self.window) };
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod cpu {
+    use std::{
+        collections::HashMap,
+        sync::{Arc, LazyLock, Mutex, PoisonError},
+    };
+
+    use image::{
+        GrayImage, Rgba, RgbaImage,
+        imageops::{self, FilterType},
+    };
+
+    use super::{
+        BACKING, BoxSpec, DROP, DROP_CROSS, FRAME, GLASS, GLOW_RADIUS, GUESS, ICON_GROUND,
+        MAX_ICON_CACHE, PICK, PLATE_BAR_HALF, PLATE_BAR_INSET, PLATE_GLOW_RADIUS, PLATE_PAD_X,
+        ROWS_TALL, SLANT, SWAP_HEAD_HALF, SWAP_HEAD_LONG, SWAP_OVER, SWAP_SHAFT_RADIUS, VEIL,
+        WHITE_CORE, from_premul_bgra, glow_falloff, role_accent, to_premul_bgra,
+    };
+    use crate::{
+        guide::{Mark, SEEK_SIDE, Shape, Way, Words},
+        history::{Area, scale, spot},
+    };
+
+    const WORDS: [&[u8]; 9] = [
+        include_bytes!("../data/words/reading.png"),
+        include_bytes!("../data/words/kept.png"),
+        include_bytes!("../data/words/known.png"),
+        include_bytes!("../data/words/read.png"),
+        include_bytes!("../data/words/unread.png"),
+        include_bytes!("../data/words/reopen.png"),
+        include_bytes!("../data/words/swap.png"),
+        include_bytes!("../data/words/change.png"),
+        include_bytes!("../data/words/fits.png"),
+    ];
+
+    const DIGITS: [&[u8]; 10] = [
+        include_bytes!("../data/words/digit-0.png"),
+        include_bytes!("../data/words/digit-1.png"),
+        include_bytes!("../data/words/digit-2.png"),
+        include_bytes!("../data/words/digit-3.png"),
+        include_bytes!("../data/words/digit-4.png"),
+        include_bytes!("../data/words/digit-5.png"),
+        include_bytes!("../data/words/digit-6.png"),
+        include_bytes!("../data/words/digit-7.png"),
+        include_bytes!("../data/words/digit-8.png"),
+        include_bytes!("../data/words/digit-9.png"),
+    ];
+    const ROWS_UNIT: &[u8] = include_bytes!("../data/words/rows.png");
+
+    struct DecodedAssets {
+        words: [Option<GrayImage>; 9],
+        digits: [Option<GrayImage>; 10],
+        rows_unit: Option<GrayImage>,
+    }
+
+    static DECODED_ASSETS: LazyLock<DecodedAssets> = LazyLock::new(|| {
+        let load = |bytes: &[u8]| image::load_from_memory(bytes).ok().map(|i| i.to_luma8());
+        DecodedAssets {
+            words: WORDS.map(load),
+            digits: DIGITS.map(load),
+            rows_unit: load(ROWS_UNIT),
+        }
+    });
+
+    struct CachedIcon {
+        side: u32,
+        bgra: Box<[[u8; 4]]>,
+    }
+
+    #[derive(Default)]
+    struct AssetCache {
+        tick: u64,
+        icons: HashMap<(i64, u32), (u64, Arc<CachedIcon>)>,
+    }
+
+    static ASSET_CACHE: LazyLock<Mutex<AssetCache>> = LazyLock::new(Mutex::default);
+
+    pub fn clear_cache() {
+        let mut cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.icons.clear();
+        cache.icons.shrink_to_fit();
+    }
+
+    pub fn cache_bytes() -> (usize, usize, usize) {
+        let cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        let icons: usize = cache.icons.values().map(|(_, v)| v.bgra.len() * 4).sum();
+        (icons, 0, 0)
+    }
+
+    #[inline]
+    fn with_alpha(colour: Rgba<u8>, factor: f32) -> Rgba<u8> {
+        Rgba([
+            colour.0[0],
+            colour.0[1],
+            colour.0[2],
+            (f32::from(colour.0[3]) * factor.clamp(0.0, 1.0)).round() as u8,
+        ])
+    }
+
+    #[inline]
+    fn blend_straight(dst: &mut [u8; 4], src: Rgba<u8>) {
+        let sa = src.0[3];
+        if sa == 0 {
+            return;
+        }
+        let da = dst[3];
+        if da == 0 || sa == 255 {
+            *dst = src.0;
+            return;
+        }
+        let sa_f = f32::from(sa);
+        let da_inv = f32::from(da) * (255.0 - sa_f) / 255.0;
+        let out_a = sa_f + da_inv;
+        let inv_out = 1.0 / out_a;
+        dst[0] = ((f32::from(src.0[0]) * sa_f + f32::from(dst[0]) * da_inv) * inv_out + 0.5) as u8;
+        dst[1] = ((f32::from(src.0[1]) * sa_f + f32::from(dst[1]) * da_inv) * inv_out + 0.5) as u8;
+        dst[2] = ((f32::from(src.0[2]) * sa_f + f32::from(dst[2]) * da_inv) * inv_out + 0.5) as u8;
+        dst[3] = (out_a + 0.5).min(255.0) as u8;
+    }
+
+    #[inline]
+    fn stroke_cov(d: f32, inner_d: f32, outer_d: f32) -> f32 {
+        let outer = (0.5 - (d - outer_d)).clamp(0.0, 1.0);
+        let inner = (0.5 - (d - inner_d)).clamp(0.0, 1.0);
+        (outer - inner).clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    fn sd_box(spec: BoxSpec, px: f32, py: f32) -> f32 {
+        let r = spec.r.min(spec.hw).min(spec.hy).max(0.0);
+        let dx = px - spec.cx;
+        let dy = py - spec.cy;
+        let ux = dx + spec.slant * dy;
+        let qx = ux.abs() - (spec.hw - r);
+        let qy = dy.abs() - (spec.hy - r);
+        let d = if qx > 0.0 && qy > 0.0 {
+            (qx * qx + qy * qy).sqrt() - r
+        } else {
+            qx.max(qy) - r
+        };
+        if qx > qy && spec.slant != 0.0 {
+            d / (1.0 + spec.slant * spec.slant).sqrt()
+        } else {
+            d
+        }
+    }
+
+    fn bounds(spec: BoxSpec, pad: f32, w: u32, h: u32) -> (u32, u32, u32, u32) {
+        let pad_x = pad + spec.slant.abs() * spec.hy + 2.0;
+        let pad_y = pad + 2.0;
+        (
+            (spec.cx - spec.hw - pad_x).floor().max(0.0) as u32,
+            (spec.cy - spec.hy - pad_y).floor().max(0.0) as u32,
+            (spec.cx + spec.hw + pad_x).ceil().min(w as f32) as u32,
+            (spec.cy + spec.hy + pad_y).ceil().min(h as f32) as u32,
+        )
+    }
+
+    fn cached_icon(student: i64, side: u32) -> Option<Arc<CachedIcon>> {
+        {
+            let mut cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((t, icon)) = cache.icons.get_mut(&(student, side)) {
+                cache.tick = cache.tick.wrapping_add(1);
+                *t = cache.tick;
+                return Some(Arc::clone(icon));
+            }
+        }
+        let bytes = crate::icon(student)?;
+        let icon = image::load_from_memory(bytes).ok()?.to_rgba8();
+        let resized = imageops::resize(&icon, side, side, FilterType::Lanczos3);
+        let mut bgra = Vec::with_capacity((side as usize) * (side as usize));
+        for px in resized.as_raw().as_chunks::<4>().0 {
+            let mut composed = ICON_GROUND.0;
+            blend_straight(&mut composed, Rgba(*px));
+            bgra.push(to_premul_bgra(Rgba(composed)));
+        }
+        let entry = Arc::new(CachedIcon {
+            side,
+            bgra: bgra.into_boxed_slice(),
+        });
+        let mut cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.icons.len() >= MAX_ICON_CACHE
+            && let Some(oldest) = cache
+                .icons
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(&k, _)| k)
+        {
+            cache.icons.remove(&oldest);
+        }
+        cache.tick = cache.tick.wrapping_add(1);
+        let tick = cache.tick;
+        cache
+            .icons
+            .insert((student, side), (tick, Arc::clone(&entry)));
+        Some(entry)
+    }
+
+    fn fill_box(img: &mut RgbaImage, spec: BoxSpec, colour: Rgba<u8>) {
+        let (w, h) = img.dimensions();
+        let (x0, y0, x1, y1) = bounds(spec, 1.5, w, h);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let cov = (0.5 - sd_box(spec, x as f32 + 0.5, y as f32 + 0.5)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    blend_straight(&mut img.get_pixel_mut(x, y).0, with_alpha(colour, cov));
+                }
+            }
+        }
+    }
+
+    fn stroke_box(
+        img: &mut RgbaImage,
+        spec: BoxSpec,
+        inner_d: f32,
+        outer_d: f32,
+        colour: Rgba<u8>,
+    ) {
+        let (w, h) = img.dimensions();
+        let (x0, y0, x1, y1) = bounds(spec, outer_d.max(0.0) + 2.0, w, h);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let d = sd_box(spec, x as f32 + 0.5, y as f32 + 0.5);
+                let cov = stroke_cov(d, inner_d, outer_d);
+                if cov > 0.0 {
+                    blend_straight(&mut img.get_pixel_mut(x, y).0, with_alpha(colour, cov));
+                }
+            }
+        }
+    }
+
+    fn frame_box(
+        img: &mut RgbaImage,
+        spec: BoxSpec,
+        colour: Rgba<u8>,
+        thick: f32,
+        s: f32,
+        fill: Option<Rgba<u8>>,
+    ) {
+        let t = (thick * s).max(2.0);
+        let glow = (GLOW_RADIUS * s).max(4.0);
+        let rim = (1.5 * s).max(1.0);
+        let inner_clip = -t - rim;
+        let (w, h) = img.dimensions();
+        let (x0, y0, x1, y1) = bounds(spec, glow + 2.0, w, h);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let d = sd_box(spec, x as f32 + 0.5, y as f32 + 0.5);
+                let dst = &mut img.get_pixel_mut(x, y).0;
+                if let Some(f) = fill {
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        blend_straight(dst, with_alpha(f, cov));
+                    }
+                }
+                if d >= inner_clip && d.abs() < glow {
+                    let g = glow_falloff(d.abs() / glow) * 0.50;
+                    if g > 0.002 {
+                        blend_straight(dst, with_alpha(colour, g));
+                    }
+                }
+                for (lo, hi, c) in [
+                    (inner_clip, rim, BACKING),
+                    (-t, 0.5 * s, colour),
+                    (-t * 0.45, -t * 0.15, WHITE_CORE),
+                ] {
+                    let cov = stroke_cov(d, lo, hi);
+                    if cov > 0.0 {
+                        blend_straight(dst, with_alpha(c, cov));
+                    }
+                }
+            }
+        }
+    }
+
+    fn segment(img: &mut RgbaImage, a: (f32, f32), b: (f32, f32), radius: f32, colour: Rgba<u8>) {
+        let (w, h) = img.dimensions();
+        let pad = radius + 2.0;
+        let x0 = (a.0.min(b.0) - pad).floor().max(0.0) as u32;
+        let y0 = (a.1.min(b.1) - pad).floor().max(0.0) as u32;
+        let x1 = (a.0.max(b.0) + pad).ceil().min(w as f32) as u32;
+        let y1 = (a.1.max(b.1) + pad).ceil().min(h as f32) as u32;
+        let (bax, bay) = (b.0 - a.0, b.1 - a.1);
+        let denom = (bax * bax + bay * bay).max(1e-6);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let (pax, pay) = (x as f32 + 0.5 - a.0, y as f32 + 0.5 - a.1);
+                let t = ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0);
+                let (dx, dy) = (pax - bax * t, pay - bay * t);
+                let cov = (0.5 - ((dx * dx + dy * dy).sqrt() - radius)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    blend_straight(&mut img.get_pixel_mut(x, y).0, with_alpha(colour, cov));
+                }
+            }
+        }
+    }
+
+    fn ink(img: &mut RgbaImage, letters: &GrayImage, left: u32, top: u32) {
+        let (w, h) = img.dimensions();
+        let (lw, lh) = letters.dimensions();
+        for y in 0..lh.min(h.saturating_sub(top)) {
+            for x in 0..lw.min(w.saturating_sub(left)) {
+                let a = letters.get_pixel(x, y).0[0];
+                if a != 0 {
+                    blend_straight(
+                        &mut img.get_pixel_mut(left + x, top + y).0,
+                        Rgba([255, 255, 255, a]),
+                    );
+                }
+            }
+        }
+    }
+
+    fn clipped_icon(img: &mut RgbaImage, student: i64, spec: BoxSpec) {
+        let side = ((spec.hw + spec.slant.abs() * spec.hy) * 2.0)
+            .max(spec.hy * 2.0)
+            .ceil()
+            .max(1.0) as u32;
+        let Some(icon) = cached_icon(student, side) else {
+            fill_box(img, spec, ICON_GROUND);
+            return;
+        };
+        let ox = (spec.cx - side as f32 / 2.0).round() as i32;
+        let oy = (spec.cy - side as f32 / 2.0).round() as i32;
+        let (w, h) = img.dimensions();
+        let (x0, y0, x1, y1) = bounds(spec, 1.5, w, h);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let cov = (0.5 - sd_box(spec, x as f32 + 0.5, y as f32 + 0.5)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let (sx, sy) = (x as i32 - ox, y as i32 - oy);
+                    let src = if sx >= 0 && sy >= 0 && (sx as u32) < side && (sy as u32) < side {
+                        from_premul_bgra(icon.bgra[sy as usize * icon.side as usize + sx as usize])
+                    } else {
+                        ICON_GROUND
+                    };
+                    blend_straight(&mut img.get_pixel_mut(x, y).0, with_alpha(src, cov));
+                }
+            }
+        }
+    }
+
+    pub fn draw(marks: &[Mark], width: u32, height: u32) -> RgbaImage {
+        let mut img = RgbaImage::new(width, height);
+        let Some(s) = scale(width, height) else {
+            return img;
+        };
+        let dims = (width, height);
+        for mark in marks {
+            match *mark {
+                Mark::Guess {
+                    student,
+                    middle,
+                    side,
+                } => {
+                    let (cx, cy) = spot(dims, s, middle);
+                    let (hw, hy) = (side * 0.53 * s, side * 0.50 * s);
+                    let r = (side * 0.08 * s).max(4.0 * s);
+                    let inner = BoxSpec {
+                        cx,
+                        cy,
+                        hw: (hw - 2.0 * s).max(1.0),
+                        hy: (hy - 2.0 * s).max(1.0),
+                        r: (r - 1.5 * s).max(2.0),
+                        slant: SLANT,
+                    };
+                    clipped_icon(&mut img, student, inner);
+                    frame_box(
+                        &mut img,
+                        BoxSpec {
+                            cx,
+                            cy,
+                            hw,
+                            hy,
+                            r,
+                            slant: SLANT,
+                        },
+                        GUESS,
+                        FRAME,
+                        s,
+                        None,
+                    );
+                }
+                Mark::Pick(area, shape) => {
+                    let spec = BoxSpec::from_area(dims, s, area, shape);
+                    frame_box(&mut img, spec, PICK, FRAME, s, None);
+                }
+                Mark::Drop(area, shape) => {
+                    let spec = BoxSpec::from_area(dims, s, area, shape);
+                    frame_box(&mut img, spec, DROP, FRAME, s, Some(VEIL));
+                    let cross = (spec.hw.min(spec.hy) * 0.36).min(32.0 * s);
+                    let (cx, cy) = (spec.cx, spec.cy);
+                    segment(
+                        &mut img,
+                        (cx - cross, cy - cross),
+                        (cx + cross, cy + cross),
+                        (2.8 * s).max(1.5),
+                        DROP_CROSS,
+                    );
+                    segment(
+                        &mut img,
+                        (cx + cross, cy - cross),
+                        (cx - cross, cy + cross),
+                        (2.8 * s).max(1.5),
+                        DROP_CROSS,
+                    );
+                }
+                Mark::Seek {
+                    student,
+                    way,
+                    middle,
+                } => {
+                    let has_rows = marks
+                        .iter()
+                        .any(|o| matches!(o, Mark::Rows { middle: at, .. } if *at == middle));
+                    let (up, down) = (way != Way::Down, way != Way::Up);
+                    let icon_y = middle.1 - if has_rows { 6.0 } else { 0.0 };
+                    let top = middle.1 - if up { 100.0 } else { 60.0 };
+                    let bottom = middle.1 + if down { 102.0 } else { 60.0 };
+                    let (cx, panel_cy) = spot(dims, s, (middle.0, (top + bottom) / 2.0));
+                    let panel = BoxSpec {
+                        cx,
+                        cy: panel_cy,
+                        hw: (SEEK_SIDE / 2.0 + 20.0) * s,
+                        hy: (bottom - top) / 2.0 * s,
+                        r: 12.0 * s,
+                        slant: SLANT * 0.65,
+                    };
+                    frame_box(&mut img, panel, PICK, 4.5, s, Some(GLASS));
+                    let (_, icon_cy) = spot(dims, s, (middle.0, icon_y));
+                    let portrait = BoxSpec {
+                        cx,
+                        cy: icon_cy,
+                        hw: (SEEK_SIDE / 2.0) * s,
+                        hy: (SEEK_SIDE / 2.0 - 2.0) * s,
+                        r: 8.0 * s,
+                        slant: SLANT,
+                    };
+                    clipped_icon(&mut img, student, portrait);
+                }
+                Mark::Rows { rows, middle } => {
+                    let digits = rows.to_string();
+                    let mut glyphs = Vec::new();
+                    for idx in digits.bytes().map(|d| usize::from(d - b'0')).chain([10]) {
+                        let base = if idx < 10 {
+                            DECODED_ASSETS.digits[idx].as_ref()
+                        } else {
+                            DECODED_ASSETS.rows_unit.as_ref()
+                        };
+                        let Some(pic) = base else { break };
+                        let k = ROWS_TALL * s / pic.height() as f32;
+                        let gw = (pic.width() as f32 * k).round().max(1.0) as u32;
+                        let gh = (pic.height() as f32 * k).round().max(1.0) as u32;
+                        glyphs.push(imageops::resize(pic, gw, gh, FilterType::Triangle));
+                    }
+                    let total_w: u32 = glyphs.iter().map(GrayImage::width).sum();
+                    let (cx, cy) = spot(dims, s, (middle.0, middle.1 + 38.0));
+                    let pill = BoxSpec {
+                        cx,
+                        cy,
+                        hw: (total_w as f32 / 2.0 + 13.0 * s).max(38.0 * s),
+                        hy: (ROWS_TALL / 2.0 + 3.0) * s,
+                        r: 7.0 * s,
+                        slant: SLANT,
+                    };
+                    fill_box(&mut img, pill, Rgba([20, 26, 46, 245]));
+                    stroke_box(&mut img, pill, -1.8 * s, 0.2 * s, PICK);
+                    let mut left = (cx - total_w as f32 / 2.0).round().max(0.0) as u32;
+                    let top = (cy - (ROWS_TALL * s) / 2.0).round().max(0.0) as u32;
+                    for g in &glyphs {
+                        ink(&mut img, g, left, top);
+                        left += g.width();
+                    }
+                }
+                Mark::Say { words, at, tall }
+                | Mark::Note {
+                    words,
+                    middle: at,
+                    tall,
+                } => {
+                    let about = matches!(mark, Mark::Note { .. });
+                    let idx = Words::ALL.iter().position(|&w| w == words).unwrap_or(0);
+                    let Some(base) = DECODED_ASSETS.words[idx].as_ref() else {
+                        continue;
+                    };
+                    let text_h = tall * 0.78 * s;
+                    let k = text_h / base.height() as f32;
+                    let gw = (base.width() as f32 * k).round().max(1.0) as u32;
+                    let gh = (base.height() as f32 * k).round().max(1.0) as u32;
+                    let letters = imageops::resize(base, gw, gh, FilterType::Triangle);
+                    let pad_x = tall * PLATE_PAD_X * s;
+                    let bar_shift = 10.0 * s;
+                    let hw = (gw as f32 + pad_x * 2.0 + bar_shift) * 0.5;
+                    let hy = tall * s * 0.5;
+                    let (ax, cy) = spot(dims, s, at);
+                    let cx = if about {
+                        ax
+                    } else {
+                        ax + hw + SLANT * hy + 1.0
+                    };
+                    let accent = role_accent(words);
+                    let plate = BoxSpec {
+                        cx,
+                        cy,
+                        hw,
+                        hy,
+                        r: (8.0 * s).max(4.0),
+                        slant: SLANT,
+                    };
+                    fill_box(&mut img, plate, GLASS);
+                    stroke_box(&mut img, plate, -2.2 * s, 0.3 * s, accent);
+                    let bar = BoxSpec {
+                        cx: cx - hw + PLATE_BAR_INSET * s,
+                        cy,
+                        hw: (PLATE_BAR_HALF * s).max(1.5),
+                        hy: (hy - 7.0 * s).max(2.0),
+                        r: (2.0 * s).max(1.0),
+                        slant: SLANT,
+                    };
+                    fill_box(&mut img, bar, accent);
+                    let left = (cx - gw as f32 / 2.0 + bar_shift * 0.5).round().max(0.0) as u32;
+                    let top = (cy - gh as f32 / 2.0).round().max(0.0) as u32;
+                    ink(&mut img, &letters, left, top);
+                }
+                Mark::Swap(left, right) => {
+                    for area in [left, right] {
+                        let col_h = area.3 - area.1;
+                        let plate_top = area.3 - (col_h * 0.198).min(col_h);
+                        let plate = BoxSpec::from_area(
+                            dims,
+                            s,
+                            (area.0, plate_top, area.2, area.3),
+                            Shape::Rounded,
+                        );
+                        frame_box(&mut img, plate, PICK, 5.0, s, None);
+                    }
+                    let y_m = left.1.min(right.1) - SWAP_OVER;
+                    let (x0, y) = spot(dims, s, ((left.0 + left.2) / 2.0, y_m));
+                    let (x1, _) = spot(dims, s, ((right.0 + right.2) / 2.0, y_m));
+                    let head_l = SWAP_HEAD_LONG * s;
+                    let head_h = SWAP_HEAD_HALF * s;
+                    segment(
+                        &mut img,
+                        (x0 + head_l, y),
+                        (x1 - head_l, y),
+                        (SWAP_SHAFT_RADIUS * s).max(2.0),
+                        PICK,
+                    );
+                    segment(
+                        &mut img,
+                        (x0 + 4.0 * s, y),
+                        (x0 + head_l, y - head_h),
+                        (SWAP_SHAFT_RADIUS * s).max(2.0),
+                        PICK,
+                    );
+                    segment(
+                        &mut img,
+                        (x0 + 4.0 * s, y),
+                        (x0 + head_l, y + head_h),
+                        (SWAP_SHAFT_RADIUS * s).max(2.0),
+                        PICK,
+                    );
+                    segment(
+                        &mut img,
+                        (x1 - 4.0 * s, y),
+                        (x1 - head_l, y - head_h),
+                        (SWAP_SHAFT_RADIUS * s).max(2.0),
+                        PICK,
+                    );
+                    segment(
+                        &mut img,
+                        (x1 - 4.0 * s, y),
+                        (x1 - head_l, y + head_h),
+                        (SWAP_SHAFT_RADIUS * s).max(2.0),
+                        PICK,
+                    );
+                }
+            }
+        }
+        img
+    }
+
+    /// Reusable offscreen overlay surface (non-Windows CPU fallback).
+    pub struct Surface {
+        width: u32,
+        height: u32,
+        last: RgbaImage,
+    }
+
+    impl Surface {
+        pub fn new(width: u32, height: u32) -> Self {
+            Self {
+                width,
+                height,
+                last: RgbaImage::new(width, height),
+            }
+        }
+
+        pub fn render(&mut self, marks: &[Mark]) -> bool {
+            self.last = draw(marks, self.width, self.height);
+            true
+        }
+
+        pub fn readback(&mut self) -> Option<RgbaImage> {
+            Some(self.last.clone())
+        }
+
+        #[cfg(test)]
+        pub(super) fn icon_cache_bytes(&self) -> usize {
+            cache_bytes().0
+        }
+
+        #[cfg(test)]
+        pub(super) fn clear_caches(&mut self) {
+            clear_cache();
         }
     }
 }
@@ -2023,7 +2507,7 @@ mod tests {
         let mark = Mark::Drop((451.5, 1027.5, 628.5, 1190.5), Shape::Slanted);
         let picture = draw(&[mark], 2370, 1333);
         // Near the top edge (y=1038), the card shifts right by ~13 px relative to centre,
-        // so x=454 lies outside the slanted left edge while x=470 lies on/inside it.
+        // so x=445 lies outside the slanted left edge while x=470 lies on/inside it.
         assert!(
             picture.get_pixel(445, 1038).0[3] < 40,
             "top-left outside slanted edge is clear"
@@ -2292,45 +2776,181 @@ mod tests {
         let mark_a = Mark::Pick((400.0, 300.0, 600.0, 500.0), Shape::Rounded);
         let mark_b = Mark::Pick((1400.0, 700.0, 1600.0, 900.0), Shape::Rounded);
 
-        let dirty_a = surface.render(&[mark_a]).expect("first render dirty");
-        assert!(dirty_a.x0 <= 400 && dirty_a.x1 >= 600);
-        let px = |s: &super::Surface, x: u32, y: u32| -> [u8; 4] {
-            let off = ((y as usize) * (s.width as usize) + (x as usize)) * 4;
-            s.pixels[off..off + 4].try_into().unwrap()
-        };
+        assert!(surface.render(&[mark_a]), "first GPU render succeeds");
+        let img_a = surface.readback().expect("first readback");
         assert!(
-            (398..408).any(|x| px(&surface, x, 400)[3] >= 200),
+            (398..408).any(|x| img_a.get_pixel(x, 400).0[3] >= 200),
             "mark_a drawn"
         );
 
         // Move to mark_b: mark_a's previous pixels must be completely cleared.
-        let _ = surface.render(&[mark_b]).expect("second render dirty");
+        assert!(surface.render(&[mark_b]), "second GPU render succeeds");
+        let img_b = surface.readback().expect("second readback");
         for y in 280..520 {
             for x in 380..620 {
-                assert_eq!(px(&surface, x, y), [0, 0, 0, 0], "ghost at ({x}, {y})");
+                assert_eq!(img_b.get_pixel(x, y).0, [0, 0, 0, 0], "ghost at ({x}, {y})");
             }
         }
         assert!(
-            (1398..1408).any(|x| px(&surface, x, 800)[3] >= 200),
+            (1398..1408).any(|x| img_b.get_pixel(x, 800).0[3] >= 200),
             "mark_b drawn"
         );
     }
 
     #[test]
-    fn asset_cache_stays_bounded_by_lru_and_clears_on_hide() {
-        super::clear_cache();
+    fn asset_cache_stays_bounded_by_lru_and_clears_on_release() {
+        let mut surface = super::Surface::new(2370, 1333);
         let students = crate::cached_students();
-        for student in students.iter().take(60) {
-            let _ = super::cached_icon(student.id, 144);
+        // Exercise the GPU portrait cache across 60 distinct students on an isolated Surface.
+        for chunk in students.chunks(6).take(10) {
+            let batch: Vec<Mark> = chunk
+                .iter()
+                .enumerate()
+                .map(|(i, s)| Mark::Guess {
+                    student: s.id,
+                    middle: (365.0 + i as f32 * 133.0, 875.0),
+                    side: 116.0,
+                })
+                .collect();
+            assert!(surface.render(&batch));
         }
-        let (icon_bytes, _, _) = super::cache_bytes();
-        // At most MAX_ICON_CACHE (24) icons * 144 * 144 * 4 bytes (~1.99 MB).
-        let ceiling = super::MAX_ICON_CACHE * 144 * 144 * 4;
+        let icon_bytes = surface.icon_cache_bytes();
+        // At most MAX_ICON_CACHE (24) GPU bitmaps (each <= 256x256x4 = 256 KB -> <= 6 MB).
+        let ceiling = super::MAX_ICON_CACHE * 256 * 256 * 4;
         assert!(
             icon_bytes > 0 && icon_bytes <= ceiling,
             "icon cache bytes {icon_bytes} exceeded LRU ceiling {ceiling}"
         );
-        super::clear_cache();
-        assert_eq!(super::cache_bytes(), (0, 0, 0));
+        surface.clear_caches();
+        assert_eq!(surface.icon_cache_bytes(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_dcomp_overlay_handles_multiframe_resize_hide_and_release() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            WS_EX_TRANSPARENT,
+        };
+
+        let mut overlay = super::Overlay::new().expect("create DirectComposition overlay window");
+        let ex = overlay.ex_style();
+        // Legacy layered-window bit (0x0008_0000) must not be set on DirectComposition windows.
+        assert_eq!(
+            ex & 0x0008_0000,
+            0,
+            "DirectComposition overlay must not be layered"
+        );
+        assert_ne!(
+            ex & WS_EX_NOREDIRECTIONBITMAP,
+            0,
+            "DirectComposition overlay must set WS_EX_NOREDIRECTIONBITMAP"
+        );
+        for flag in [
+            WS_EX_TOPMOST,
+            WS_EX_TRANSPARENT,
+            WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW,
+        ] {
+            assert_ne!(
+                ex & flag,
+                0,
+                "expected extended window style flag {flag:#x}"
+            );
+        }
+        assert!(
+            !overlay.has_gpu_buffers(),
+            "GPU resources stay lazy until first show"
+        );
+
+        // Multi-frame updates simulating rapid battle-history scrolling (frame 1 -> 2 -> 3).
+        let frame1 = vec![
+            Mark::Pick((1600.0, 398.0, 2100.0, 520.0), Shape::Rounded),
+            Mark::Say {
+                words: Words::Unread,
+                at: (1610.0, 420.0),
+                tall: 40.0,
+            },
+        ];
+        let frame2 = vec![
+            Mark::Pick((1600.0, 573.0, 2100.0, 695.0), Shape::Rounded),
+            Mark::Say {
+                words: Words::Read,
+                at: (1610.0, 595.0),
+                tall: 40.0,
+            },
+        ];
+        let frame3 = vec![
+            Mark::Guess {
+                student: 10005,
+                middle: (365.0, 875.0),
+                side: 116.0,
+            },
+            Mark::Rows {
+                rows: 4,
+                middle: (2232.0, 918.0),
+            },
+        ];
+
+        // Position off-screen so live window test never visually flickers over user windows.
+        let offscreen_origin = (-32000, -32000);
+        overlay.show(&frame1, offscreen_origin, (1920, 1080));
+        assert!(overlay.is_visible());
+        assert!(overlay.has_gpu_buffers());
+        assert_eq!(overlay.swapchain_size(), Some((1920, 1080)));
+
+        overlay.show(&frame2, offscreen_origin, (1920, 1080));
+        assert!(overlay.is_visible());
+        assert_eq!(overlay.swapchain_size(), Some((1920, 1080)));
+
+        overlay.show(&frame3, offscreen_origin, (1920, 1080));
+        assert!(overlay.is_visible());
+        assert_eq!(overlay.swapchain_size(), Some((1920, 1080)));
+
+        // Resize triggers swapchain ResizeBuffers + D2D target bitmap recreation cleanly.
+        overlay.show(&frame1, offscreen_origin, (2370, 1333));
+        assert!(overlay.is_visible());
+        assert_eq!(overlay.swapchain_size(), Some((2370, 1333)));
+
+        // hide() hides the window WITHOUT tearing down GPU/SwapChain/DComp buffers or caches.
+        let cached_before_hide = overlay.icon_cache_bytes();
+        assert!(
+            cached_before_hide > 0,
+            "student portrait bitmap should be cached on GPU"
+        );
+        overlay.hide();
+        assert!(!overlay.is_visible());
+        assert!(
+            overlay.has_gpu_buffers(),
+            "hide() must preserve GPU/SwapChain buffers across transient transitions"
+        );
+        assert_eq!(
+            overlay.icon_cache_bytes(),
+            cached_before_hide,
+            "hide() must preserve GPU portrait bitmap cache"
+        );
+        assert_eq!(overlay.swapchain_size(), Some((2370, 1333)));
+
+        // Showing again reuses the warm swapchain immediately.
+        overlay.show(&frame2, offscreen_origin, (2370, 1333));
+        assert!(overlay.is_visible());
+        assert!(overlay.has_gpu_buffers());
+
+        // release_buffers() hides and tears down GPU/SwapChain/DComp/cache resources.
+        overlay.release_buffers();
+        assert!(!overlay.is_visible());
+        assert!(
+            !overlay.has_gpu_buffers(),
+            "release_buffers() must drop GPU/SwapChain/DComp resources"
+        );
+        assert_eq!(overlay.icon_cache_bytes(), 0);
+        assert_eq!(overlay.swapchain_size(), None);
+
+        // Showing after release_buffers() cleanly re-initializes the pipeline.
+        overlay.show(&frame3, offscreen_origin, (1920, 1080));
+        assert!(overlay.is_visible());
+        assert!(overlay.has_gpu_buffers());
+        assert_eq!(overlay.swapchain_size(), Some((1920, 1080)));
+        overlay.release_buffers();
     }
 }
