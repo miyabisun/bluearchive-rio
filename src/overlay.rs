@@ -119,77 +119,167 @@ static DECODED_ASSETS: LazyLock<DecodedAssets> = LazyLock::new(|| {
     }
 });
 
-/// Cached portrait already composited over `ICON_GROUND`, in both straight RGBA8 and
-/// premultiplied BGRA8, so `clipped_icon` interior spans are direct pixel copies.
+/// Cached portrait already composited over `ICON_GROUND` in premultiplied BGRA8.
+/// Keeping only one pixel format halves icon cache memory; `PremulBgraTarget` copies
+/// interior spans directly and scales premultiplied alpha along anti-aliased edges.
 struct CachedIcon {
     side: u32,
-    rgba: Vec<[u8; 4]>,
-    bgra: Vec<[u8; 4]>,
+    bgra: Box<[[u8; 4]]>,
+}
+
+/// Bounded LRU caps for overlay asset caches (at most ~10 student icons appear on one
+/// frame, and only 9 HUD words + 11 digit/unit glyphs exist).
+const MAX_ICON_CACHE: usize = 24;
+const MAX_WORD_CACHE: usize = 12;
+const MAX_DIGIT_CACHE: usize = 16;
+
+struct LruEntry<V> {
+    tick: u64,
+    value: Arc<V>,
 }
 
 /// Cache for decoded/resized student portraits and resized HUD word/digit masks.
 #[derive(Default)]
 struct AssetCache {
-    icons: HashMap<(i64, u32), Arc<CachedIcon>>,
-    words: HashMap<(usize, u32, u32), Arc<GrayImage>>,
-    digits: HashMap<(usize, u32, u32), Arc<GrayImage>>,
+    tick: u64,
+    icons: HashMap<(i64, u32), LruEntry<CachedIcon>>,
+    words: HashMap<(usize, u32, u32), LruEntry<GrayImage>>,
+    digits: HashMap<(usize, u32, u32), LruEntry<GrayImage>>,
+}
+
+impl AssetCache {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn get<K: Eq + std::hash::Hash, V>(
+        tick: &mut u64,
+        map: &mut HashMap<K, LruEntry<V>>,
+        key: &K,
+    ) -> Option<Arc<V>> {
+        let entry = map.get_mut(key)?;
+        *tick = tick.wrapping_add(1);
+        entry.tick = *tick;
+        Some(Arc::clone(&entry.value))
+    }
+
+    fn insert<K: Eq + std::hash::Hash + Copy, V>(
+        tick: &mut u64,
+        map: &mut HashMap<K, LruEntry<V>>,
+        key: K,
+        value: Arc<V>,
+        limit: usize,
+    ) {
+        if !map.contains_key(&key)
+            && map.len() >= limit
+            && let Some(oldest) = map.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| *k)
+        {
+            map.remove(&oldest);
+        }
+        *tick = tick.wrapping_add(1);
+        map.insert(key, LruEntry { tick: *tick, value });
+    }
+
+    fn clear(&mut self) {
+        self.icons.clear();
+        self.icons.shrink_to_fit();
+        self.words.clear();
+        self.words.shrink_to_fit();
+        self.digits.clear();
+        self.digits.shrink_to_fit();
+    }
 }
 
 static ASSET_CACHE: LazyLock<Mutex<AssetCache>> = LazyLock::new(Mutex::default);
 
+/// Clears the decoded overlay asset caches (called when the overlay hides).
+pub fn clear_cache() {
+    let mut cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.clear();
+}
+
+/// Approximate heap bytes currently held by overlay decoded caches (icons, words, digits).
+pub fn cache_bytes() -> (usize, usize, usize) {
+    let cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let icons: usize = cache.icons.values().map(|e| e.value.bgra.len() * 4).sum();
+    let words: usize = cache
+        .words
+        .values()
+        .map(|e| e.value.as_raw().capacity())
+        .sum();
+    let digits: usize = cache
+        .digits
+        .values()
+        .map(|e| e.value.as_raw().capacity())
+        .sum();
+    (icons, words, digits)
+}
+
 fn cached_icon(student: i64, side: u32) -> Option<Arc<CachedIcon>> {
     {
-        let cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(img) = cache.icons.get(&(student, side)) {
-            return Some(Arc::clone(img));
+        let mut cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        let AssetCache { tick, icons, .. } = &mut *cache;
+        if let Some(img) = AssetCache::get(tick, icons, &(student, side)) {
+            return Some(img);
         }
     }
     let bytes = crate::icon(student)?;
     let icon = image::load_from_memory(bytes).ok()?.to_rgba8();
     let resized = imageops::resize(&icon, side, side, FilterType::Lanczos3);
     let n = (side as usize) * (side as usize);
-    let mut rgba = Vec::with_capacity(n);
     let mut bgra = Vec::with_capacity(n);
     for px in resized.as_raw().as_chunks::<4>().0 {
         let mut composed = ICON_GROUND.0;
         blend_straight(&mut composed, Rgba(*px));
-        rgba.push(composed);
         bgra.push(to_premul_bgra(Rgba(composed)));
     }
-    let entry = Arc::new(CachedIcon { side, rgba, bgra });
+    let entry = Arc::new(CachedIcon {
+        side,
+        bgra: bgra.into_boxed_slice(),
+    });
     let mut cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if cache.icons.len() > 512 {
-        cache.icons.clear();
-    }
-    cache.icons.insert((student, side), Arc::clone(&entry));
+    let _ = cache.next_tick();
+    let AssetCache { tick, icons, .. } = &mut *cache;
+    AssetCache::insert(
+        tick,
+        icons,
+        (student, side),
+        Arc::clone(&entry),
+        MAX_ICON_CACHE,
+    );
     Some(entry)
 }
 
 fn cached_word(index: usize, wide: u32, high: u32) -> Option<Arc<GrayImage>> {
     {
-        let cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(img) = cache.words.get(&(index, wide, high)) {
-            return Some(Arc::clone(img));
+        let mut cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        let AssetCache { tick, words, .. } = &mut *cache;
+        if let Some(img) = AssetCache::get(tick, words, &(index, wide, high)) {
+            return Some(img);
         }
     }
     let base = DECODED_ASSETS.words[index].as_ref()?;
     let resized = Arc::new(imageops::resize(base, wide, high, FilterType::Triangle));
     let mut cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if cache.words.len() > 256 {
-        cache.words.clear();
-    }
-    cache
-        .words
-        .insert((index, wide, high), Arc::clone(&resized));
+    let AssetCache { tick, words, .. } = &mut *cache;
+    AssetCache::insert(
+        tick,
+        words,
+        (index, wide, high),
+        Arc::clone(&resized),
+        MAX_WORD_CACHE,
+    );
     Some(resized)
 }
 
 /// `index` 0..10 for digits '0'..='9', `10` for `ROWS_UNIT`.
 fn cached_digit(index: usize, wide: u32, high: u32) -> Option<Arc<GrayImage>> {
     {
-        let cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(img) = cache.digits.get(&(index, wide, high)) {
-            return Some(Arc::clone(img));
+        let mut cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        let AssetCache { tick, digits, .. } = &mut *cache;
+        if let Some(img) = AssetCache::get(tick, digits, &(index, wide, high)) {
+            return Some(img);
         }
     }
     let base = if index < 10 {
@@ -199,12 +289,14 @@ fn cached_digit(index: usize, wide: u32, high: u32) -> Option<Arc<GrayImage>> {
     };
     let resized = Arc::new(imageops::resize(base, wide, high, FilterType::Triangle));
     let mut cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if cache.digits.len() > 256 {
-        cache.digits.clear();
-    }
-    cache
-        .digits
-        .insert((index, wide, high), Arc::clone(&resized));
+    let AssetCache { tick, digits, .. } = &mut *cache;
+    AssetCache::insert(
+        tick,
+        digits,
+        (index, wide, high),
+        Arc::clone(&resized),
+        MAX_DIGIT_CACHE,
+    );
     Some(resized)
 }
 
@@ -302,6 +394,33 @@ fn blend_premul_bgra(dst: &mut [u8; 4], src: Rgba<u8>) {
     over_premul_bgra(dst, to_premul_bgra(src));
 }
 
+/// Converts a premultiplied BGRA8 pixel back to straight RGBA8 (used only by the CPU
+/// `RgbaTarget` path in tests/CLI so `CachedIcon` does not store a second RGBA buffer).
+#[inline]
+fn from_premul_bgra(p: [u8; 4]) -> Rgba<u8> {
+    let a = u32::from(p[3]);
+    if a == 0 {
+        return Rgba([0, 0, 0, 0]);
+    }
+    if a == 255 {
+        return Rgba([p[2], p[1], p[0], 255]);
+    }
+    let un = |c: u8| ((u32::from(c) * 255 + a / 2) / a).min(255) as u8;
+    Rgba([un(p[2]), un(p[1]), un(p[0]), p[3]])
+}
+
+/// Scales a premultiplied BGRA8 pixel by coverage `factor in [0, 1]`.
+#[inline]
+fn scale_premul_bgra(p: [u8; 4], factor: f32) -> [u8; 4] {
+    let m = (factor.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    [
+        div255(u32::from(p[0]) * m),
+        div255(u32::from(p[1]) * m),
+        div255(u32::from(p[2]) * m),
+        div255(u32::from(p[3]) * m),
+    ]
+}
+
 /// Abstract pixel target allowing the Tactical HUD rasterizer to draw directly into
 /// either an `RgbaImage` (`overlay::draw`) or a persistent Windows BGRA8 DIBSection
 /// (`Overlay::show`) with zero intermediate copies.
@@ -312,6 +431,8 @@ trait PixelTarget {
     fn row_mut(&mut self, y: u32) -> &mut [[u8; 4]];
     fn blend_px(dst: &mut [u8; 4], src: Rgba<u8>);
     fn blend_premul_px(dst: &mut [u8; 4], src_bgra: [u8; 4], src_straight: Rgba<u8>);
+    fn blend_premul_only(dst: &mut [u8; 4], src_bgra: [u8; 4]);
+    fn blend_premul_masked(dst: &mut [u8; 4], src_bgra: [u8; 4], mask: f32);
 }
 
 struct RgbaTarget<'a> {
@@ -347,6 +468,16 @@ impl PixelTarget for RgbaTarget<'_> {
     #[inline]
     fn blend_premul_px(dst: &mut [u8; 4], _src_bgra: [u8; 4], src_straight: Rgba<u8>) {
         blend_straight(dst, src_straight);
+    }
+
+    #[inline]
+    fn blend_premul_only(dst: &mut [u8; 4], src_bgra: [u8; 4]) {
+        blend_straight(dst, from_premul_bgra(src_bgra));
+    }
+
+    #[inline]
+    fn blend_premul_masked(dst: &mut [u8; 4], src_bgra: [u8; 4], mask: f32) {
+        blend_straight(dst, with_alpha(from_premul_bgra(src_bgra), mask));
     }
 }
 
@@ -402,6 +533,16 @@ impl PixelTarget for PremulBgraTarget<'_> {
     #[inline]
     fn blend_premul_px(dst: &mut [u8; 4], src_bgra: [u8; 4], _src_straight: Rgba<u8>) {
         over_premul_bgra(dst, src_bgra);
+    }
+
+    #[inline]
+    fn blend_premul_only(dst: &mut [u8; 4], src_bgra: [u8; 4]) {
+        over_premul_bgra(dst, src_bgra);
+    }
+
+    #[inline]
+    fn blend_premul_masked(dst: &mut [u8; 4], src_bgra: [u8; 4], mask: f32) {
+        over_premul_bgra(dst, scale_premul_bgra(src_bgra, mask));
     }
 }
 
@@ -904,18 +1045,18 @@ impl<T: PixelTarget> Canvas<'_, T> {
                 let mask =
                     (0.5 - spec.sd_fast(px as f32 + 0.5, py_f, r, inv_hypot)).clamp(0.0, 1.0);
                 if mask > 0.0 {
-                    let c = match row_off {
+                    let bgra = match row_off {
                         Some(ro) => {
                             let sx = px as i32 - ox;
                             if sx >= 0 && (sx as u32) < side {
-                                Rgba(icon.rgba[ro + sx as usize])
+                                icon.bgra[ro + sx as usize]
                             } else {
-                                ICON_GROUND
+                                ground_bgra
                             }
                         }
-                        None => ICON_GROUND,
+                        None => ground_bgra,
                     };
-                    T::blend_px(&mut row[px as usize], with_alpha(c, mask));
+                    T::blend_premul_masked(&mut row[px as usize], bgra, mask);
                 }
             }
             if let Some(ro) = row_off {
@@ -925,11 +1066,11 @@ impl<T: PixelTarget> Canvas<'_, T> {
                     T::blend_premul_px(&mut row[px as usize], ground_bgra, ICON_GROUND);
                 }
                 let src_start = ro + (copy_x0 as i32 - ox) as usize;
-                for (dst_px, (&bgra, &rgba)) in row[copy_x0 as usize..copy_x1 as usize]
+                for (dst_px, &bgra) in row[copy_x0 as usize..copy_x1 as usize]
                     .iter_mut()
-                    .zip(icon.bgra[src_start..].iter().zip(&icon.rgba[src_start..]))
+                    .zip(&icon.bgra[src_start..])
                 {
-                    T::blend_premul_px(dst_px, bgra, Rgba(rgba));
+                    T::blend_premul_only(dst_px, bgra);
                 }
                 for px in copy_x1..sx1 {
                     T::blend_premul_px(&mut row[px as usize], ground_bgra, ICON_GROUND);
@@ -943,18 +1084,18 @@ impl<T: PixelTarget> Canvas<'_, T> {
                 let mask =
                     (0.5 - spec.sd_fast(px as f32 + 0.5, py_f, r, inv_hypot)).clamp(0.0, 1.0);
                 if mask > 0.0 {
-                    let c = match row_off {
+                    let bgra = match row_off {
                         Some(ro) => {
                             let sx = px as i32 - ox;
                             if sx >= 0 && (sx as u32) < side {
-                                Rgba(icon.rgba[ro + sx as usize])
+                                icon.bgra[ro + sx as usize]
                             } else {
-                                ICON_GROUND
+                                ground_bgra
                             }
                         }
-                        None => ICON_GROUND,
+                        None => ground_bgra,
                     };
-                    T::blend_px(&mut row[px as usize], with_alpha(c, mask));
+                    T::blend_premul_masked(&mut row[px as usize], bgra, mask);
                 }
             }
         }
@@ -1725,9 +1866,15 @@ mod window {
         }
 
         pub fn hide(&mut self) {
-            if self.shown.take().is_some() {
+            let was_shown = self.shown.take().is_some();
+            if was_shown {
                 // SAFETY: the window is this overlay's.
                 unsafe { ShowWindow(self.window, SW_HIDE) };
+            }
+            // Release the full-screen DIBSection (~12.6 MB at 2370x1333) and decoded HUD
+            // caches whenever the overlay hides so idle memory drops to zero.
+            if self.surface.take().is_some() || was_shown {
+                super::clear_cache();
             }
         }
 
@@ -2167,5 +2314,23 @@ mod tests {
             (1398..1408).any(|x| px(&surface, x, 800)[3] >= 200),
             "mark_b drawn"
         );
+    }
+
+    #[test]
+    fn asset_cache_stays_bounded_by_lru_and_clears_on_hide() {
+        super::clear_cache();
+        let students = crate::cached_students();
+        for student in students.iter().take(60) {
+            let _ = super::cached_icon(student.id, 144);
+        }
+        let (icon_bytes, _, _) = super::cache_bytes();
+        // At most MAX_ICON_CACHE (24) icons * 144 * 144 * 4 bytes (~1.99 MB).
+        let ceiling = super::MAX_ICON_CACHE * 144 * 144 * 4;
+        assert!(
+            icon_bytes > 0 && icon_bytes <= ceiling,
+            "icon cache bytes {icon_bytes} exceeded LRU ceiling {ceiling}"
+        );
+        super::clear_cache();
+        assert_eq!(super::cache_bytes(), (0, 0, 0));
     }
 }

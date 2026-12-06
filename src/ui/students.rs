@@ -5,14 +5,14 @@
 use gpui::{
     AppContext as _, Context, Div, Entity, Focusable as _, Hsla, InteractiveElement as _,
     IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Render, Role,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window,
-    div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, rgb,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle,
+    Window, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, rgb,
 };
 
 use super::{
     Field, Rio, Sub, icons,
     text_input::{self, TextInput},
-    theme::{self, FS_SM, RADIUS_SM, SP_2, Theme},
+    theme::{self, FS_SM, RADIUS_SM, SP_1, SP_2, SP_3, Theme},
     widgets::{self, Mark},
 };
 use crate::{
@@ -28,13 +28,21 @@ pub(super) const TILE: Pixels = px(56.);
 /// The least the search field is wide.
 const FIELD: Pixels = px(160.);
 
+/// How many `TILE` columns fit across the window's padded content width with `SP_1` gaps.
+pub(super) fn grid_columns(window: &Window) -> usize {
+    let available = f32::from(window.viewport_size().width - SP_3 * 2.);
+    ((available + f32::from(SP_1)) / f32::from(TILE + SP_1))
+        .floor()
+        .max(1.0) as usize
+}
+
 /// What finds students in a sub-tab: the name typed, the buttons pressed, and where the
 /// students found are scrolled to. Each has its own: what narrows one's list is not seen in
 /// the other.
 pub(super) struct Finder {
     pub(super) query: Entity<TextInput>,
     pub(super) filter: Filter,
-    pub(super) scroll: ScrollHandle,
+    pub(super) scroll: UniformListScrollHandle,
 }
 
 impl Finder {
@@ -45,7 +53,7 @@ impl Finder {
         Self {
             query,
             filter: Filter::default(),
-            scroll: ScrollHandle::new(),
+            scroll: UniformListScrollHandle::new(),
         }
     }
 }

@@ -464,32 +464,39 @@ pub fn distance(a: &Tile, b: &Tile) -> f32 {
 }
 
 /// A line of a name as the glyphs draw it: its letters, its width over its height, where
-/// its letters part (each 0 to 255 of its width, the ends included) and a tile for each
-/// letter.
+/// its letters part (each 0 to 255 of its width, the ends included) and indices into
+/// `Names::tile_pool` for each letter's rendered tile.
 #[derive(Debug, Clone, PartialEq)]
 struct Word {
-    letters: Vec<char>,
+    letters: Box<[char]>,
     aspect: f32,
-    bounds: Vec<u8>,
-    tiles: Vec<Tile>,
+    bounds: Box<[u8]>,
+    tiles: Box<[u16]>,
 }
 
 /// The game's own letters, which stand beside the glyphs' where there are some.
-type Letters = HashMap<char, Vec<Tile>>;
+type Letters = HashMap<char, Box<[Tile]>>;
 
 /// How a `line` compares with `word`: the sum of its letters' distances, how far its width
 /// over its height lies from the word's (see `WIDE`), and the farthest letter. `None`
 /// where the widths differ too much for the same word, or the sum with the width's part
 /// for each letter comes past `limit`.
 #[cfg(test)]
-fn compare(line: &Line, word: &Word, letters: &Letters, limit: f32) -> Option<(f32, f32, f32)> {
+fn compare(
+    line: &Line,
+    word: &Word,
+    tile_pool: &[Tile],
+    letters: &Letters,
+    limit: f32,
+) -> Option<(f32, f32, f32)> {
     let mut cache = HashMap::new();
-    compare_cached(line, word, letters, limit, &mut cache)
+    compare_cached(line, word, tile_pool, letters, limit, &mut cache)
 }
 
 fn compare_cached(
     line: &Line,
     word: &Word,
+    tile_pool: &[Tile],
     letters: &Letters,
     limit: f32,
     cache: &mut HashMap<u128, Tile>,
@@ -506,8 +513,9 @@ fn compare_cached(
     }
     let (mut sum, mut worst) = (0.0, 0.0f32);
     let cut = line.letters_cached(&word.bounds, cache);
-    for ((tile, drawn), letter) in cut.iter().zip(&word.tiles).zip(&word.letters) {
-        let own = letters.get(letter).map_or(&[][..], Vec::as_slice);
+    for ((tile, &tile_id), letter) in cut.iter().zip(&word.tiles).zip(&word.letters) {
+        let drawn = &tile_pool[usize::from(tile_id)];
+        let own = letters.get(letter).map_or(&[][..], Box::as_ref);
         let near = own
             .iter()
             .chain([drawn])
@@ -547,9 +555,31 @@ struct LetterIndex {
     counts: Vec<usize>,
 }
 
+/// Deduplicates rendered `Tile`s during `Names::of` construction.
+#[derive(Default)]
+struct TileInterner {
+    pool: Vec<Tile>,
+    index: HashMap<Tile, u16>,
+}
+
+impl TileInterner {
+    fn intern(&mut self, tile: Tile) -> u16 {
+        if let Some(&id) = self.index.get(&tile) {
+            return id;
+        }
+        let id = u16::try_from(self.pool.len()).expect("unique glyph tiles fit in u16");
+        self.pool.push(tile);
+        self.index.insert(tile, id);
+        id
+    }
+}
+
+/// Bit-packed `64 x 96` glyph cell (one `u64` per row, 768 bytes instead of 6144).
+type GlyphBits = [u64; CELL.1 as usize];
+
 /// The glyphs a name is drawn with: each letter's ink in its cell, and how far the pen
 /// moves after it.
-struct Glyphs(HashMap<char, (Vec<bool>, f32)>);
+struct Glyphs(HashMap<char, (GlyphBits, f32)>);
 
 impl Glyphs {
     /// The glyphs of `data/names/glyphs.*`.
@@ -563,11 +593,19 @@ impl Glyphs {
     }
 
     fn of(picture: &GrayImage, index: &GlyphIndex) -> Self {
-        let cell = |at: u32| {
+        let cell = |at: u32| -> GlyphBits {
             let (left, top) = (at % GLYPHS_ROW * CELL.0, at / GLYPHS_ROW * CELL.1);
-            (0..CELL.0 * CELL.1)
-                .map(|i| picture.get_pixel(left + i % CELL.0, top + i / CELL.0).0[0] >= 128)
-                .collect()
+            let mut rows = [0u64; CELL.1 as usize];
+            for (y, row) in rows.iter_mut().enumerate() {
+                let mut bits = 0u64;
+                for x in 0..CELL.0 {
+                    if picture.get_pixel(left + x, top + y as u32).0[0] >= 128 {
+                        bits |= 1u64 << x;
+                    }
+                }
+                *row = bits;
+            }
+            rows
         };
         let glyphs = index.letters.chars().zip(&index.advance).enumerate();
         Self(
@@ -580,7 +618,7 @@ impl Glyphs {
     /// `text` drawn in a line: its ink, and where each letter starts and the last ends
     /// (pixels from the left). `None` for a text with a letter that has no glyph.
     fn draw(&self, text: &[char]) -> Option<(Ink, Vec<f32>)> {
-        let glyphs: Option<Vec<&(Vec<bool>, f32)>> =
+        let glyphs: Option<Vec<&(GlyphBits, f32)>> =
             text.iter().map(|letter| self.0.get(letter)).collect();
         let glyphs = glyphs?;
         let advance: f32 = glyphs.iter().map(|glyph| glyph.1).sum();
@@ -588,11 +626,16 @@ impl Glyphs {
         let mut on = vec![false; (width * height) as usize];
         let mut pen = CELL.0 as f32;
         let mut pens = vec![pen];
-        for (cell, advance) in glyphs {
+        for (rows, advance) in glyphs {
             let left = pen.round() as u32 - PEN;
-            for (i, _) in cell.iter().enumerate().filter(|(_, inked)| **inked) {
-                let (x, y) = (left + i as u32 % CELL.0, i as u32 / CELL.0);
-                on[(y * width + x) as usize] = true;
+            for (y, &bits) in rows.iter().enumerate() {
+                let mut b = bits;
+                let row_off = y * width as usize + left as usize;
+                while b != 0 {
+                    let x = b.trailing_zeros() as usize;
+                    b &= b - 1;
+                    on[row_off + x] = true;
+                }
             }
             pen += advance;
             pens.push(pen);
@@ -600,20 +643,25 @@ impl Glyphs {
         Some((Ink { width, height, on }, pens))
     }
 
-    /// `text` as a word to compare a line with.
-    fn word(&self, text: &[char]) -> Option<Word> {
+    /// `text` as a word to compare a line with, interning tiles into `interner`.
+    fn word(&self, text: &[char], interner: &mut TileInterner) -> Option<Word> {
         let (ink, pens) = self.draw(text)?;
         let line = Line::of(&ink)?;
         let (left, right, top, bottom) = line.bounds;
         let width = (right - left) as f32;
-        let bounds: Vec<u8> = pens
+        let bounds: Box<[u8]> = pens
             .iter()
             .map(|&pen| (((pen - left as f32) / width).clamp(0.0, 1.0) * 255.0).round() as u8)
             .collect();
+        let tiles: Box<[u16]> = line
+            .letters(&bounds)
+            .into_iter()
+            .map(|tile| interner.intern(tile))
+            .collect();
         Some(Word {
-            letters: text.to_vec(),
+            letters: text.into(),
             aspect: width / (bottom - top) as f32,
-            tiles: line.letters(&bounds),
+            tiles,
             bounds,
         })
     }
@@ -657,12 +705,13 @@ struct Name {
     squad: Squad,
     whole: Word,
     /// The name broken in two lines (see `UNBROKEN`).
-    broken: Vec<[Word; 2]>,
+    broken: Box<[[Word; 2]]>,
 }
 
 /// The students' names, to tell a name the game writes by.
 pub struct Names {
-    names: Vec<Name>,
+    names: Box<[Name]>,
+    tile_pool: Box<[Tile]>,
     letters: Letters,
     /// Each student's id, to the one its name is told as.
     told_as: HashMap<i64, i64>,
@@ -690,11 +739,16 @@ impl Names {
     /// The names of `students`, drawn with the glyphs of `data/names`.
     pub fn of(students: &[Student]) -> Self {
         let glyphs = Glyphs::kept();
-        let letters = game_letters().into_iter().collect();
+        let mut letters: Letters = game_letters()
+            .into_iter()
+            .map(|(ch, tiles)| (ch, tiles.into_boxed_slice()))
+            .collect();
+        letters.shrink_to_fit();
 
-        let mut names: Vec<Name> = Vec::new();
-        let mut told_as = HashMap::new();
-        let mut by_name: HashMap<&str, i64> = HashMap::new();
+        let mut interner = TileInterner::default();
+        let mut names: Vec<Name> = Vec::with_capacity(students.len());
+        let mut told_as = HashMap::with_capacity(students.len());
+        let mut by_name: HashMap<&str, i64> = HashMap::with_capacity(students.len());
         let mut students: Vec<&Student> = students.iter().collect();
         students.sort_by_key(|student| student.id);
         for student in students {
@@ -707,11 +761,16 @@ impl Names {
             let text: Vec<char> = student.name.chars().collect();
             // A name with a letter that has no glyph is not told: `make_refs` draws the
             // glyphs of every letter of the snapshot's names, and a test tells one missing.
-            let Some(whole) = glyphs.word(&text) else {
+            let Some(whole) = glyphs.word(&text, &mut interner) else {
                 continue;
             };
-            let broken = breaks(text.len())
-                .filter_map(|at| Some([glyphs.word(&text[..at])?, glyphs.word(&text[at..])?]))
+            let broken: Box<[[Word; 2]]> = breaks(text.len())
+                .filter_map(|at| {
+                    Some([
+                        glyphs.word(&text[..at], &mut interner)?,
+                        glyphs.word(&text[at..], &mut interner)?,
+                    ])
+                })
                 .collect();
             names.push(Name {
                 student: student.id,
@@ -720,8 +779,10 @@ impl Names {
                 broken,
             });
         }
+        told_as.shrink_to_fit();
         Self {
-            names,
+            names: names.into_boxed_slice(),
+            tile_pool: interner.pool.into_boxed_slice(),
             letters,
             told_as,
         }
@@ -753,9 +814,14 @@ impl Names {
                 let mut limit = best.map_or(f32::INFINITY, |best| best.mean * count);
                 let (mut sum, mut worst) = (0.0, 0.0f32);
                 let compared = lines.iter().zip(way).enumerate().all(|(i, (line, word))| {
-                    let Some((letters, wide, far)) =
-                        compare_cached(line, word, &self.letters, limit, &mut caches[i])
-                    else {
+                    let Some((letters, wide, far)) = compare_cached(
+                        line,
+                        word,
+                        &self.tile_pool,
+                        &self.letters,
+                        limit,
+                        &mut caches[i],
+                    ) else {
                         return false;
                     };
                     let part = letters + wide * word.tiles.len() as f32;
@@ -789,8 +855,9 @@ impl Names {
             let mut cuts = Vec::new();
             for (line, word) in lines.iter().zip(way) {
                 let tiles = line.letters(&word.bounds);
-                for ((tile, drawn), letter) in tiles.iter().zip(&word.tiles).zip(&word.letters) {
-                    let own = self.letters.get(letter).map_or(&[][..], Vec::as_slice);
+                for ((tile, &tile_id), letter) in tiles.iter().zip(&word.tiles).zip(&word.letters) {
+                    let drawn = &self.tile_pool[usize::from(tile_id)];
+                    let own = self.letters.get(letter).map_or(&[][..], Box::as_ref);
                     let near = own.iter().chain([drawn]).map(|known| distance(tile, known));
                     cuts.push(Cut {
                         letter: *letter,
@@ -813,11 +880,43 @@ impl Names {
         let near = self.nearest(lines, squad, None)?;
         (near.worst <= WORST).then_some(near.student)
     }
+
+    /// Approximate heap bytes owned by this name bank.
+    pub fn heap_bytes(&self) -> usize {
+        let word_bytes = |w: &Word| {
+            std::mem::size_of_val(&*w.letters)
+                + std::mem::size_of_val(&*w.bounds)
+                + std::mem::size_of_val(&*w.tiles)
+        };
+        let names_bytes: usize = std::mem::size_of_val(&*self.names)
+            + self
+                .names
+                .iter()
+                .map(|n| {
+                    word_bytes(&n.whole)
+                        + std::mem::size_of_val(&*n.broken)
+                        + n.broken
+                            .iter()
+                            .map(|pair| word_bytes(&pair[0]) + word_bytes(&pair[1]))
+                            .sum::<usize>()
+                })
+                .sum::<usize>();
+        let pool_bytes = std::mem::size_of_val(&*self.tile_pool);
+        let letters_bytes: usize = self.letters.capacity()
+            * (size_of::<char>() + size_of::<Box<[Tile]>>())
+            + self
+                .letters
+                .values()
+                .map(|v| std::mem::size_of_val(&**v))
+                .sum::<usize>();
+        let told_as_bytes = self.told_as.capacity() * size_of::<(i64, i64)>();
+        names_bytes + pool_bytes + letters_bytes + told_as_bytes
+    }
 }
 
 /// The names of the snapshot's students.
 pub fn names() -> &'static Names {
-    static NAMES: LazyLock<Names> = LazyLock::new(|| Names::of(&crate::students()));
+    static NAMES: LazyLock<Names> = LazyLock::new(|| Names::of(crate::cached_students()));
     &NAMES
 }
 
@@ -946,26 +1045,32 @@ mod tests {
         let text = bar_and_box();
         let line = Line::of(&text).expect("ink");
         let tiles = line.letters(&[0, 128, 255]);
-        let word = |tiles: Vec<super::Tile>, aspect: f32| Word {
-            letters: vec!['I', '口'],
+        let pool = [tiles[0], tiles[1]];
+        let word = |ids: [u16; 2], aspect: f32| Word {
+            letters: Box::from(['I', '口']),
             aspect,
-            bounds: vec![0, 128, 255],
-            tiles,
+            bounds: Box::from([0, 128, 255]),
+            tiles: Box::from(ids),
         };
-        let right = word(vec![tiles[0], tiles[1]], 3.0);
-        let wrong = word(vec![tiles[1], tiles[0]], 3.0);
+        let right = word([0, 1], 3.0);
+        let wrong = word([1, 0], 3.0);
         let none = Letters::new();
-        let (sum, wide, worst) = compare(&line, &right, &none, f32::INFINITY).expect("as wide");
+        let (sum, wide, worst) =
+            compare(&line, &right, &pool, &none, f32::INFINITY).expect("as wide");
         assert!(
             sum < 1.0 && wide < 1.0 && worst < 1.0,
             "{sum} {wide} {worst}"
         );
-        let far = compare(&line, &wrong, &none, f32::INFINITY).expect("as wide");
+        let far = compare(&line, &wrong, &pool, &none, f32::INFINITY).expect("as wide");
         assert!(far.2 > 10.0, "{far:?}");
-        assert_eq!(compare(&line, &wrong, &none, 5.0), None, "past the limit");
+        assert_eq!(
+            compare(&line, &wrong, &pool, &none, 5.0),
+            None,
+            "past the limit"
+        );
         // A word twice as wide is no match at all.
-        let wide = word(vec![tiles[0], tiles[1]], 6.0);
-        assert_eq!(compare(&line, &wide, &none, f32::INFINITY), None);
+        let wide = word([0, 1], 6.0);
+        assert_eq!(compare(&line, &wide, &pool, &none, f32::INFINITY), None);
     }
 
     #[test]
@@ -973,16 +1078,18 @@ mod tests {
         let text = bar_and_box();
         let line = Line::of(&text).expect("ink");
         let tiles = line.letters(&[0, 128, 255]);
+        let pool = [tiles[1]];
         // A word whose glyphs are both the box: the game's own bar stands in for the first.
         let word = Word {
-            letters: vec!['I', '口'],
+            letters: Box::from(['I', '口']),
             aspect: 3.0,
-            bounds: vec![0, 128, 255],
-            tiles: vec![tiles[1], tiles[1]],
+            bounds: Box::from([0, 128, 255]),
+            tiles: Box::from([0, 0]),
         };
-        let without = compare(&line, &word, &Letters::new(), f32::INFINITY).expect("as wide");
-        let games = Letters::from([('I', vec![tiles[0]])]);
-        let with = compare(&line, &word, &games, f32::INFINITY).expect("as wide");
+        let without =
+            compare(&line, &word, &pool, &Letters::new(), f32::INFINITY).expect("as wide");
+        let games = Letters::from([('I', Box::from([tiles[0]]))]);
+        let with = compare(&line, &word, &pool, &games, f32::INFINITY).expect("as wide");
         assert!(with.0 < 1.0 && without.0 > 10.0, "{with:?} {without:?}");
     }
 
@@ -1059,5 +1166,15 @@ mod tests {
         // A striker's name is no special's.
         let lines = written(&glyphs, "ハルナ", None);
         assert_eq!(names.told(&lines, crate::Squad::Support), None);
+    }
+
+    #[test]
+    fn names_bank_interns_tiles_compactly() {
+        let names = super::names();
+        assert!(
+            names.heap_bytes() < 640 * 1024,
+            "Names::heap_bytes() grew unexpectedly: {} bytes",
+            names.heap_bytes()
+        );
     }
 }

@@ -638,7 +638,7 @@ fn run(
     let mut counselled: Option<Opponent> = None;
     // The roll of the students held, as Aoi wrote them when the opponent came up; the
     // snapshot's students give their schools and names.
-    let students = crate::students();
+    let students = crate::cached_students();
     let mut roll = guide::Roll::default();
     // The list of records: how long it is up, and what it told from frame to frame.
     let mut up = Up::default();
@@ -691,6 +691,7 @@ fn run(
                 if let Some(overlay) = &mut overlay {
                     overlay.hide();
                 }
+                latest.trim_idle();
                 let now = if paused.load(Ordering::Relaxed) {
                     Status::Paused
                 } else {
@@ -870,7 +871,7 @@ fn run(
             };
             if !counselled.as_ref().is_some_and(same) {
                 let held = aoi::held().ok();
-                roll = guide::roll(held.as_deref().unwrap_or_default(), &students);
+                roll = guide::roll(held.as_deref().unwrap_or_default(), students);
                 let counsel = store
                     .counsel(&front, Who::of(name.as_ref()), clock())
                     .map_err(records)?;

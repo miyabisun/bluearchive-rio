@@ -5,15 +5,18 @@
 //! students by a drag. Only the list scrolls. A registration being changed (編集) is put
 //! together here too, in place of a new one.
 
+use std::rc::Rc;
+
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Role, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Role, ScrollStrategy,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use super::{
     Field, Rio, Sub, icons, name_of,
-    students::{Dragged, Ghost, TILE},
+    students::{Dragged, Ghost, TILE, grid_columns},
     text_input::{self, TextInput},
     theme::{self, FS_CAPTION, FS_SM, RADIUS_SM, SP_1, SP_2, SP_3, Theme},
     widgets::{self, text},
@@ -228,36 +231,63 @@ impl Rio {
         // Those the user sorted into a tier first, the highest tier before the others; by
         // name within each. Whether a student is barred has no say here: a formation told
         // of, and an opponent's, hold whom they hold (the user, 2026-11-21).
-        let found = search::found(&self.roster, &query, &offered);
-        let found = tier::by_tier(found, &self.shown.tiers);
-        let tiles: Vec<_> = (found.into_iter())
-            .map(|student| {
-                let (id, squad) = (student.id, student.squad);
-                // The list is of one squad: the frame tells the tier, and so does the
-                // hover, which tells nothing of those barred.
-                let tier = tier::of(&self.shown.tiers, id);
-                let frame = tier.map_or(theme.border, theme::tier_colour);
-                let sorted = Sorted {
-                    tier,
-                    ..Sorted::default()
-                };
-                Self::tile(student, None, TILE, frame, sorted)
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| this.put(id, squad, cx)))
-            })
-            .collect();
-        let none = tiles.is_empty();
+        let found = search::found(crate::cached_students(), &query, &offered);
+        let found = Rc::new(tier::by_tier(found, &self.shown.tiers));
+        let cols = grid_columns(window);
+        let row_count = found.len().div_ceil(cols);
+        let none = found.is_empty();
+        let scroll = finder.scroll.clone();
+        let shown = self.shown.clone();
+        let border = theme.border;
+        let rio = cx.weak_entity();
+        let rows = gpui::uniform_list("compose-student-rows", row_count, move |range, _, _| {
+            range
+                .map(|row| {
+                    let start = row * cols;
+                    let end = (start + cols).min(found.len());
+                    let tiles = found[start..end].iter().map(|student| {
+                        let (id, squad) = (student.id, student.squad);
+                        // The list is of one squad: the frame tells the tier, and so does the
+                        // hover, which tells nothing of those barred.
+                        let tier = tier::of(&shown.tiers, id);
+                        let frame = tier.map_or(border, theme::tier_colour);
+                        let sorted = Sorted {
+                            tier,
+                            ..Sorted::default()
+                        };
+                        let rio = rio.clone();
+                        Self::tile(student, None, TILE, frame, sorted)
+                            .cursor_pointer()
+                            .on_click(move |_, _, cx| {
+                                let _ = rio.update(cx, |this, cx| this.put(id, squad, cx));
+                            })
+                    });
+                    div()
+                        .flex()
+                        .flex_none()
+                        .w_full()
+                        .h(TILE + SP_1)
+                        .pb(SP_1)
+                        .gap(SP_1)
+                        .children(tiles)
+                })
+                .collect()
+        })
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .track_scroll(&scroll);
         let students = div()
             .id("students")
             .debug_selector(|| "students".to_owned())
             .role(Role::List)
             .aria_label("生徒")
+            .flex()
+            .flex_col()
             .flex_1()
             .min_h_0()
             .mt(SP_2)
-            .overflow_y_scroll()
-            .track_scroll(&finder.scroll)
-            .child(div().flex().flex_wrap().gap(SP_1).pb(SP_2).children(tiles))
+            .when(!none, |list| list.child(rows))
             .when(none, |list| {
                 list.child(widgets::quiet(theme, "当てはまる生徒がいません。"))
             });
@@ -477,8 +507,9 @@ impl Rio {
 
     /// Shows the students to pick from the list's top.
     fn show_from_the_top(&self) {
-        let top = gpui::point(px(0.), px(0.));
-        self.finder(Sub::Add).scroll.set_offset(top);
+        self.finder(Sub::Add)
+            .scroll
+            .scroll_to_item(0, ScrollStrategy::Top);
     }
 
     /// Keeps the formation put together, once it is whole (`whole`): registers it as told

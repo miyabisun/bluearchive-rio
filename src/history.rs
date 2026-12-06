@@ -738,32 +738,24 @@ pub(crate) const FACE_X1: u32 = FACE_SIZE * 4 / 5;
 pub(crate) const FACE_ROI_H: usize = (FACE_Y1 - FACE_Y0) as usize;
 pub(crate) const FACE_ROI_W: usize = (FACE_X1 - FACE_X0) as usize;
 pub(crate) const FACE_ROI_PIXELS: usize = FACE_ROI_H * FACE_ROI_W;
-const FACE_ROI_ROW_BYTES: usize = FACE_ROI_W * 3;
-const FACE_ROI_BYTES: usize = FACE_ROI_PIXELS * 3;
-/// Padded to a 32-byte multiple for SIMD auto-vectorization.
-const FACE_ROI_STRIDE: usize = FACE_ROI_BYTES.next_multiple_of(32);
 
-/// Contiguous, precomputed face templates for one squad, laid out for both SIMD CPU
+/// Contiguous, precomputed face templates for one squad, stored once in packed `0xMMBBGGRR`
+/// layout (`MM` is `0xFF` where opaque, `0x00` otherwise) and shared by both CPU SIMD
 /// matching and direct GPU buffer upload.
 pub(crate) struct SquadBank {
-    pub(crate) students: Vec<i64>,
-    /// Contiguous RGB bytes per student (`FACE_ROI_H x FACE_ROI_W x 3`, zero-padded).
-    rgb: Vec<[u8; FACE_ROI_STRIDE]>,
-    /// Per-byte opaque mask (`0xFF` where alpha >= 250, else `0x00`).
-    mask: Vec<[u8; FACE_ROI_STRIDE]>,
+    pub(crate) students: Box<[i64]>,
     /// Prefix sums of opaque channel counts across ROI rows `0..=FACE_ROI_H`.
-    pub(crate) row_counts: Vec<[u16; FACE_ROI_H + 1]>,
-    /// Packed `0xMMBBGGRR` pixels (`FACE_ROI_PIXELS` u32 per student) for GPU upload.
-    pub(crate) packed_gpu: Vec<u32>,
+    pub(crate) row_counts: Box<[[u16; FACE_ROI_H + 1]]>,
+    /// Packed `0xMMBBGGRR` pixels (`FACE_ROI_PIXELS` u32 per student).
+    pub(crate) packed_gpu: Box<[u32]>,
 }
 
 impl SquadBank {
     fn from_students(students: &[crate::Student], squad: Squad) -> Self {
-        let mut ids = Vec::new();
-        let mut rgb = Vec::new();
-        let mut mask = Vec::new();
-        let mut row_counts = Vec::new();
-        let mut packed_gpu = Vec::new();
+        let count = students.iter().filter(|s| s.squad == squad).count();
+        let mut ids = Vec::with_capacity(count);
+        let mut row_counts = Vec::with_capacity(count);
+        let mut packed_gpu = Vec::with_capacity(count * FACE_ROI_PIXELS);
 
         for student in students.iter().filter(|s| s.squad == squad) {
             let bytes =
@@ -773,8 +765,6 @@ impl SquadBank {
                 .to_rgba8();
             let icon = imageops::resize(&icon, FACE_SIZE, FACE_SIZE, FilterType::Triangle);
 
-            let mut s_rgb = [0u8; FACE_ROI_STRIDE];
-            let mut s_mask = [0u8; FACE_ROI_STRIDE];
             let mut prefix = [0u16; FACE_ROI_H + 1];
             let mut total = 0u16;
 
@@ -783,14 +773,7 @@ impl SquadBank {
                 for rx in 0..FACE_ROI_W {
                     let x = FACE_X0 + rx as u32;
                     let [r, g, b, alpha] = icon.get_pixel(x, y).0;
-                    let off = (ry * FACE_ROI_W + rx) * 3;
                     if alpha >= 250 {
-                        s_rgb[off] = r;
-                        s_rgb[off + 1] = g;
-                        s_rgb[off + 2] = b;
-                        s_mask[off] = 0xFF;
-                        s_mask[off + 1] = 0xFF;
-                        s_mask[off + 2] = 0xFF;
                         total += 3;
                         packed_gpu.push(
                             u32::from(r)
@@ -805,17 +788,13 @@ impl SquadBank {
                 prefix[ry + 1] = total;
             }
             ids.push(student.id);
-            rgb.push(s_rgb);
-            mask.push(s_mask);
             row_counts.push(prefix);
         }
 
         Self {
-            students: ids,
-            rgb,
-            mask,
-            row_counts,
-            packed_gpu,
+            students: ids.into_boxed_slice(),
+            row_counts: row_counts.into_boxed_slice(),
+            packed_gpu: packed_gpu.into_boxed_slice(),
         }
     }
 
@@ -827,14 +806,25 @@ impl SquadBank {
         let prefix = &self.row_counts[index];
         u32::from(prefix[r1] - prefix[r0]).max(1)
     }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        std::mem::size_of_val(&*self.students)
+            + std::mem::size_of_val(&*self.row_counts)
+            + std::mem::size_of_val(&*self.packed_gpu)
+    }
 }
 
-/// Branchless L1 distance over a masked RGB byte slice (auto-vectorizes to SIMD).
+/// Branchless L1 distance over packed `0xMMBBGGRR` pixels (patch alpha byte is ignored,
+/// template high byte `0xFF` or `0x00` masks RGB differences).
 #[inline]
-fn roi_abs_diff(patch: &[u8], tmpl: &[u8], mask: &[u8]) -> u32 {
+fn roi_abs_diff_packed(patch: &[u32], tmpl: &[u32]) -> u32 {
     let mut sum = 0u32;
-    for ((&p, &t), &m) in patch.iter().zip(tmpl).zip(mask) {
-        sum += u32::from(p.abs_diff(t) & m);
+    for (&p, &t) in patch.iter().zip(tmpl) {
+        let [pr, pg, pb, _] = p.to_le_bytes();
+        let [tr, tg, tb, m] = t.to_le_bytes();
+        sum += u32::from(pr.abs_diff(tr) & m)
+            + u32::from(pg.abs_diff(tg) & m)
+            + u32::from(pb.abs_diff(tb) & m);
     }
     sum
 }
@@ -861,14 +851,14 @@ impl FaceScratch {
 
     /// Extracts rows `r0..r1` (in `FACE_Y0..FACE_Y1`) and cols `FACE_X0..FACE_X1` of a
     /// `FACE_SIZE x FACE_SIZE` Triangle resize of `frame[x0..x0+sw, y0..y0+sh]` directly
-    /// into `dst` (indexed from row `0`, matching `SquadBank::rgb` layout).
+    /// into `dst` (packed `0x00BBGGRR`, matching `SquadBank::packed_gpu` layout).
     fn extract_roi(
         &mut self,
         frame: &RgbImage,
         (x0, y0, sw, sh): (u32, u32, u32, u32),
         r0: u32,
         r1: u32,
-        dst: &mut [u8; FACE_ROI_STRIDE],
+        dst: &mut [u32; FACE_ROI_PIXELS],
     ) {
         let dims = (sw, sh, r0, r1);
         if self.cached_dims != dims {
@@ -899,7 +889,7 @@ impl FaceScratch {
                     *d += f32::from(b) * w;
                 }
             }
-            let out_row = &mut dst[ry * FACE_ROI_ROW_BYTES..(ry + 1) * FACE_ROI_ROW_BYTES];
+            let out_row = &mut dst[ry * FACE_ROI_W..(ry + 1) * FACE_ROI_W];
             for (rx, htap) in self.htaps.iter().enumerate() {
                 let base = (htap.start - min_x) as usize * 3;
                 let (mut r, mut g, mut b) = (0.0f32, 0.0f32, 0.0f32);
@@ -909,10 +899,10 @@ impl FaceScratch {
                     g += self.row_f32[idx + 1] * w;
                     b += self.row_f32[idx + 2] * w;
                 }
-                let o = rx * 3;
-                out_row[o] = r.round().clamp(0.0, 255.0) as u8;
-                out_row[o + 1] = g.round().clamp(0.0, 255.0) as u8;
-                out_row[o + 2] = b.round().clamp(0.0, 255.0) as u8;
+                let rb = r.round().clamp(0.0, 255.0) as u32;
+                let gb = g.round().clamp(0.0, 255.0) as u32;
+                let bb = b.round().clamp(0.0, 255.0) as u32;
+                out_row[rx] = rb | (gb << 8) | (bb << 16);
             }
         }
     }
@@ -1021,7 +1011,7 @@ impl Reader {
                 .map(|at| imageops::crop_imm(&strip, at * wide, 0, wide, strip.height()).to_image())
                 .collect()
         };
-        let students = crate::students();
+        let students = crate::cached_students();
         Self {
             ago_digits: strip(
                 include_bytes!("../data/ago-digits.png"),
@@ -1048,8 +1038,8 @@ impl Reader {
                         .to_image()
                 })
                 .collect(),
-            main_faces: SquadBank::from_students(&students, Squad::Main),
-            support_faces: SquadBank::from_students(&students, Squad::Support),
+            main_faces: SquadBank::from_students(students, Squad::Main),
+            support_faces: SquadBank::from_students(students, Squad::Support),
         }
     }
 
@@ -1058,6 +1048,26 @@ impl Reader {
             Squad::Main => &self.main_faces,
             Squad::Support => &self.support_faces,
         }
+    }
+
+    /// Approximate heap bytes owned by this reader (face banks and reference shapes).
+    pub fn heap_bytes(&self) -> usize {
+        let gray = |img: &GrayImage| img.as_raw().capacity();
+        let vec_gray =
+            |v: &[GrayImage]| std::mem::size_of_val(v) + v.iter().map(gray).sum::<usize>();
+        self.main_faces.heap_bytes()
+            + self.support_faces.heap_bytes()
+            + gray(&self.title)
+            + self.roles.iter().map(gray).sum::<usize>()
+            + gray(&self.anonymous)
+            + vec_gray(&self.digits)
+            + vec_gray(&self.ago_digits)
+            + vec_gray(&self.ago_kanji)
+            + gray(&self.front)
+            + gray(&self.forming)
+            + gray(&self.standing)
+            + gray(&self.vacant)
+            + gray(&self.turned)
     }
 
     /// Whether a frame shows a battle record, by its title: so a record is known as one
@@ -1157,8 +1167,8 @@ impl Reader {
                 if r0 >= r1 || bank.students.is_empty() {
                     return None;
                 }
-                let byte_lo = (r0 - FACE_Y0) as usize * FACE_ROI_ROW_BYTES;
-                let byte_hi = (r1 - FACE_Y0) as usize * FACE_ROI_ROW_BYTES;
+                let px_lo = (r0 - FACE_Y0) as usize * FACE_ROI_W;
+                let px_hi = (r1 - FACE_Y0) as usize * FACE_ROI_W;
                 let n_students = bank.students.len();
 
                 // Stage 1: NEAR_BY (27 patches) against all students in squad.
@@ -1169,7 +1179,7 @@ impl Reader {
                         for &across in NEAR_BY.off {
                             let (x, y) = (q.middle.0 + across, q.middle.1 + down);
                             let rect = sheet.rect((x - half, y - half, x + half, y + half), 0.0)?;
-                            let mut buf = [0u8; FACE_ROI_STRIDE];
+                            let mut buf = [0u32; FACE_ROI_PIXELS];
                             scratch.extract_roi(sheet.frame, rect, r0, r1, &mut buf);
                             patches.push(buf);
                         }
@@ -1178,15 +1188,15 @@ impl Reader {
                 min_sums.clear();
                 min_sums.resize(n_students, u32::MAX);
                 for patch in &patches {
-                    let p_slice = &patch[byte_lo..byte_hi];
-                    for s in 0..n_students {
-                        let d = roi_abs_diff(
+                    let p_slice = &patch[px_lo..px_hi];
+                    for (s, min_sum) in min_sums.iter_mut().enumerate().take(n_students) {
+                        let base = s * FACE_ROI_PIXELS;
+                        let d = roi_abs_diff_packed(
                             p_slice,
-                            &bank.rgb[s][byte_lo..byte_hi],
-                            &bank.mask[s][byte_lo..byte_hi],
+                            &bank.packed_gpu[base + px_lo..base + px_hi],
                         );
-                        if d < min_sums[s] {
-                            min_sums[s] = d;
+                        if d < *min_sum {
+                            *min_sum = d;
                         }
                     }
                 }
@@ -1218,7 +1228,7 @@ impl Reader {
                 // Stage 2: FARTHER (343 patches) against candidate subset `may_be` only.
                 min_sums.clear();
                 min_sums.resize(may_be.len(), u32::MAX);
-                let mut patch_buf = [0u8; FACE_ROI_STRIDE];
+                let mut patch_buf = [0u32; FACE_ROI_PIXELS];
                 for &size in FARTHER.sizes {
                     let half = q.side * size / 2.0;
                     for &down in FARTHER.off {
@@ -1226,12 +1236,12 @@ impl Reader {
                             let (x, y) = (q.middle.0 + across, q.middle.1 + down);
                             let rect = sheet.rect((x - half, y - half, x + half, y + half), 0.0)?;
                             scratch.extract_roi(sheet.frame, rect, r0, r1, &mut patch_buf);
-                            let p_slice = &patch_buf[byte_lo..byte_hi];
+                            let p_slice = &patch_buf[px_lo..px_hi];
                             for (ci, &s) in may_be.iter().enumerate() {
-                                let d = roi_abs_diff(
+                                let base = s * FACE_ROI_PIXELS;
+                                let d = roi_abs_diff_packed(
                                     p_slice,
-                                    &bank.rgb[s][byte_lo..byte_hi],
-                                    &bank.mask[s][byte_lo..byte_hi],
+                                    &bank.packed_gpu[base + px_lo..base + px_hi],
                                 );
                                 if d < min_sums[ci] {
                                     min_sums[ci] = d;
@@ -1597,6 +1607,16 @@ mod tests {
         );
         assert_eq!(steady.see(Some(7), start + STILL), Some(&7), "still");
         assert_eq!(steady.see(Some(7), start + STILL * 2), None, "told already");
+    }
+
+    #[test]
+    fn reader_face_banks_stay_compact_without_duplicate_buffers() {
+        let reader = super::Reader::new();
+        assert!(
+            reader.heap_bytes() < 512 * 1024,
+            "Reader::heap_bytes() grew unexpectedly: {} bytes",
+            reader.heap_bytes()
+        );
     }
 
     #[test]

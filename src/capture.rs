@@ -123,10 +123,18 @@ impl LatestFrame {
         guard.as_mut().map(f)
     }
 
-    /// Clears the resident frame when the game window closes.
-    pub(crate) fn clear(&self) {
+    /// Releases transient GPU staging/scratch buffers and trims DXGI pools while paused/idle.
+    pub(crate) fn trim_idle(&self) {
         let mut guard = self.engine.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(engine) = guard.as_mut() {
+            engine.trim_scratch();
+        }
+    }
+
+    /// Releases the resident GPU engine and its textures when the game window closes.
+    pub(crate) fn clear(&self) {
+        let mut guard = self.engine.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(mut engine) = guard.take() {
             engine.clear_frame();
         }
     }

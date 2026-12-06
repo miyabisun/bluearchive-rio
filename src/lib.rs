@@ -170,10 +170,20 @@ pub struct Student {
     pub reading: Option<String>,
 }
 
+/// Shared static slice of every student in the snapshot, parsed once.
+pub(crate) fn cached_students() -> &'static [Student] {
+    static STUDENTS: std::sync::LazyLock<Box<[Student]>> = std::sync::LazyLock::new(|| {
+        let parsed: Vec<Student> =
+            serde_json::from_str(include_str!("../data/schaledb/students.json"))
+                .expect("the snapshot is written by tools/schaledb/update.ps1");
+        parsed.into_boxed_slice()
+    });
+    &STUDENTS
+}
+
 /// Every student of the snapshot, by id.
 pub fn students() -> Vec<Student> {
-    serde_json::from_str(include_str!("../data/schaledb/students.json"))
-        .expect("the snapshot is written by tools/schaledb/update.ps1")
+    cached_students().to_vec()
 }
 
 /// A student's icon (WebP), the face the game draws for them.

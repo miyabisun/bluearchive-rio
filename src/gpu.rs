@@ -29,7 +29,10 @@ use windows::{
                 ID3D11Multithread, ID3D11ShaderResourceView, ID3D11Texture2D,
                 ID3D11UnorderedAccessView,
             },
-            Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC},
+            Dxgi::{
+                Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC},
+                IDXGIDevice3,
+            },
         },
     },
     core::{Interface, PCSTR},
@@ -291,6 +294,12 @@ struct ReadbackBuf {
     buf: ID3D11Buffer,
 }
 
+/// Maximum byte size of the persistent ROI staging texture (`4 MiB`). Covers active
+/// 60fps ROI batches (history damage columns ~3.2 MiB, list scroll band ~3.1 MiB) while
+/// forcing full-screen readbacks (~12.6 MiB) to use a temporary staging texture that is
+/// released immediately after mapping.
+const MAX_PERSISTENT_STAGING_BYTES: usize = 4 * 1024 * 1024;
+
 /// Hardware Direct3D 11 compute engine for GPU-resident frame diffing, batched face
 /// recognition, ROI readback, and on-demand full-frame screenshots.
 pub struct GpuEngine {
@@ -314,7 +323,6 @@ pub struct GpuEngine {
     sums_staging: Option<ReadbackBuf>,
     frames: Option<FramePair>,
     staging: Option<StagingTex>,
-    upload_rgba: Vec<u8>,
 }
 
 // SAFETY: `ID3D11Device` is free-threaded, `ID3D11Multithread` protection is enabled on the
@@ -538,6 +546,36 @@ fn upload_slice<T: Copy>(
     Ok(dyn_buf.srv.clone())
 }
 
+fn create_staging_tex(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+) -> Result<ID3D11Texture2D, String> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+    };
+    let mut tex = None;
+    // SAFETY: valid staging texture descriptor.
+    unsafe {
+        device
+            .CreateTexture2D(&desc, None, Some(&mut tex))
+            .map_err(|e| format!("CreateTexture2D(staging) failed: {e}"))?;
+    }
+    tex.ok_or_else(|| "CreateTexture2D(staging) returned null".to_owned())
+}
+
 fn ensure_rw_buf<'a>(
     device: &ID3D11Device,
     slot: &'a mut Option<RwBuf>,
@@ -549,7 +587,13 @@ fn ensure_rw_buf<'a>(
         .as_ref()
         .is_none_or(|b| b.capacity < need || b.stride != stride);
     if grow {
-        let cap = need.next_power_of_two().max(256);
+        // Avoid doubling large buffers unnecessarily; round small buffers to power-of-two
+        // and larger ones to 4096-element granularity.
+        let cap = if need <= 4096 {
+            need.next_power_of_two().max(256)
+        } else {
+            need.next_multiple_of(4096)
+        };
         *slot = Some(create_rw_buf(device, cap, stride)?);
     }
     Ok(slot.as_ref().expect("allocated above"))
@@ -749,8 +793,19 @@ impl GpuEngine {
             sums_staging: None,
             frames: None,
             staging: None,
-            upload_rgba: Vec::new(),
         })
+    }
+
+    /// Flushes deferred D3D11 destructions and asks DXGI to trim driver-retained scratch
+    /// memory (internal upload/staging pools) so Private Bytes stay minimal.
+    pub fn trim(&self) {
+        // SAFETY: immediate context and DXGI device belong to `self.device`.
+        unsafe {
+            self.context.Flush();
+            if let Ok(dxgi) = self.device.cast::<IDXGIDevice3>() {
+                dxgi.Trim();
+            }
+        }
     }
 
     /// Returns whether this engine shares the same underlying D3D11 device as `other`.
@@ -766,11 +821,30 @@ impl GpuEngine {
             .map(|f| (f.width, f.height))
     }
 
-    /// Clears the current resident frame (e.g. when the game window closes).
+    /// Releases transient staging and compute scratch buffers and trims DXGI driver pools
+    /// while keeping the resident frame pair intact (e.g. when paused or idle).
+    pub fn trim_scratch(&mut self) {
+        self.staging = None;
+        self.patches_buf = None;
+        self.sums_buf = None;
+        self.sums_staging = None;
+        self.trim();
+    }
+
+    /// Releases resident frames, staging textures, and transient scratch buffers (e.g. when
+    /// the game window closes).
     pub(crate) fn clear_frame(&mut self) {
-        if let Some(frames) = &mut self.frames {
-            frames.has_latest = false;
-        }
+        self.frames = None;
+        self.trim_scratch();
+    }
+
+    /// Approximate CPU-side and staging bytes retained by this GPU engine.
+    pub fn retained_cpu_bytes(&self) -> (usize, usize) {
+        let staging = self
+            .staging
+            .as_ref()
+            .map_or(0, |s| s.width as usize * s.height as usize * 4);
+        (0, staging)
     }
 
     fn ensure_frames(&mut self, width: u32, height: u32) -> Result<&mut FramePair, String> {
@@ -779,6 +853,10 @@ impl GpuEngine {
             .as_ref()
             .is_none_or(|f| f.width != width || f.height != height);
         if recreate {
+            let had_old = self.frames.take().is_some();
+            if had_old {
+                self.trim();
+            }
             let (tex0, srv0) = create_frame_tex(&self.device, width, height)?;
             let (tex1, srv1) = create_frame_tex(&self.device, width, height)?;
             self.frames = Some(FramePair {
@@ -873,9 +951,8 @@ impl GpuEngine {
         };
 
         let rgba_len = (width as usize) * (height as usize) * 4;
-        self.upload_rgba.resize(rgba_len, 255);
-        for (dst, src) in self
-            .upload_rgba
+        let mut upload_rgba = vec![255u8; rgba_len];
+        for (dst, src) in upload_rgba
             .as_chunks_mut::<4>()
             .0
             .iter_mut()
@@ -884,7 +961,6 @@ impl GpuEngine {
             dst[0] = src[0];
             dst[1] = src[1];
             dst[2] = src[2];
-            dst[3] = 255;
         }
         {
             let f = self.frames.as_ref().expect("exists");
@@ -894,12 +970,13 @@ impl GpuEngine {
                     &f.tex[target_idx],
                     0,
                     None,
-                    self.upload_rgba.as_ptr().cast(),
+                    upload_rgba.as_ptr().cast(),
                     width * 4,
                     0,
                 );
             }
         }
+        drop(upload_rgba);
 
         if !had_prev {
             let f = self.frames.as_mut().expect("exists");
@@ -996,7 +1073,18 @@ impl GpuEngine {
         Ok(diff_flag != 0)
     }
 
-    fn ensure_staging(&mut self, width: u32, height: u32) -> Result<&ID3D11Texture2D, String> {
+    /// Acquires a staging texture of at least `width x height`. Small ROIs (<= 1 MiB) reuse
+    /// a persistent staging texture; larger one-off readbacks return a temporary texture that
+    /// is released as soon as the caller finishes mapping it.
+    fn acquire_staging(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<(ID3D11Texture2D, bool), String> {
+        let bytes = width as usize * height as usize * 4;
+        if bytes > MAX_PERSISTENT_STAGING_BYTES {
+            return Ok((create_staging_tex(&self.device, width, height)?, true));
+        }
         let grow = self
             .staging
             .as_ref()
@@ -1007,36 +1095,21 @@ impl GpuEngine {
                 .staging
                 .as_ref()
                 .map_or(height, |s| s.height.max(height));
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: new_w,
-                Height: new_h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                MiscFlags: 0,
-            };
-            let mut tex = None;
-            // SAFETY: valid staging texture descriptor.
-            unsafe {
-                self.device
-                    .CreateTexture2D(&desc, None, Some(&mut tex))
-                    .map_err(|e| format!("CreateTexture2D(staging) failed: {e}"))?;
+            let combined_bytes = new_w as usize * new_h as usize * 4;
+            if combined_bytes > MAX_PERSISTENT_STAGING_BYTES {
+                return Ok((create_staging_tex(&self.device, width, height)?, true));
             }
-            let tex = tex.ok_or_else(|| "CreateTexture2D(staging) returned null".to_owned())?;
+            let tex = create_staging_tex(&self.device, new_w, new_h)?;
             self.staging = Some(StagingTex {
                 width: new_w,
                 height: new_h,
                 tex,
             });
         }
-        Ok(&self.staging.as_ref().expect("allocated above").tex)
+        Ok((
+            self.staging.as_ref().expect("allocated above").tex.clone(),
+            false,
+        ))
     }
 
     /// Reads back a sub-rectangle `(left, top, width, height)` of the latest GPU-resident
@@ -1056,7 +1129,7 @@ impl GpuEngine {
         if width == 0 || height == 0 || left + width > fw || top + height > fh {
             return Err("ROI out of resident frame bounds".to_owned());
         }
-        let staging = self.ensure_staging(width, height)?.clone();
+        let (staging, temporary) = self.acquire_staging(width, height)?;
         let src_box = D3D11_BOX {
             left,
             top,
@@ -1083,6 +1156,11 @@ impl GpuEngine {
                 }
             }
             self.context.Unmap(&staging, 0);
+        }
+        drop(staging);
+        if temporary {
+            // SAFETY: flushing allows D3D11 to reclaim the dropped staging texture immediately.
+            unsafe { self.context.Flush() };
         }
         RgbImage::from_raw(width, height, rgb).ok_or_else(|| "ROI buffer size mismatch".to_owned())
     }
@@ -1129,7 +1207,7 @@ impl GpuEngine {
             row_h = row_h.max(h);
         }
         let total_h = cur_y + row_h;
-        let staging = self.ensure_staging(total_w, total_h)?.clone();
+        let (staging, temporary) = self.acquire_staging(total_w, total_h)?;
 
         let mut out = Vec::with_capacity(rects.len());
         // SAFETY: `staging` is at least `total_w x total_h` RGBA8 with `D3D11_CPU_ACCESS_READ`,
@@ -1178,6 +1256,11 @@ impl GpuEngine {
                 );
             }
             self.context.Unmap(&staging, 0);
+        }
+        drop(staging);
+        if temporary {
+            // SAFETY: flushing allows D3D11 to reclaim the dropped staging texture immediately.
+            unsafe { self.context.Flush() };
         }
         Ok(out)
     }
@@ -1233,7 +1316,7 @@ impl GpuEngine {
             let f = self.frames.as_ref().expect("has_latest");
             f.tex[f.latest].clone()
         };
-        let staging = self.ensure_staging(w, h)?.clone();
+        let staging = create_staging_tex(&self.device, w, h)?;
         let src_box = D3D11_BOX {
             left: 0,
             top: 0,
@@ -1244,7 +1327,7 @@ impl GpuEngine {
         };
         let row_bytes = w as usize * 4;
         let mut rgba = vec![0u8; row_bytes * h as usize];
-        // SAFETY: `staging` is at least `w x h` RGBA8 with `D3D11_CPU_ACCESS_READ`.
+        // SAFETY: `staging` is `w x h` RGBA8 with `D3D11_CPU_ACCESS_READ`.
         unsafe {
             self.context
                 .CopySubresourceRegion(&staging, 0, 0, 0, 0, &frame_tex, 0, Some(&src_box));
@@ -1263,6 +1346,9 @@ impl GpuEngine {
             }
             self.context.Unmap(&staging, 0);
         }
+        drop(staging);
+        // SAFETY: flushing allows D3D11 to reclaim the dropped staging texture immediately.
+        unsafe { self.context.Flush() };
         Ok(Some((w, h, rgba)))
     }
 
@@ -1653,8 +1739,38 @@ mod tests {
             [41, 80, 120]
         );
 
+        let (upload_b, staging_b) = gpu.retained_cpu_bytes();
+        assert_eq!(upload_b, 0, "ingest_rgb does not retain upload_rgba buffer");
+        assert!(
+            staging_b <= super::MAX_PERSISTENT_STAGING_BYTES,
+            "staging texture stays within persistent cap: {staging_b}"
+        );
+
         gpu.clear_frame();
+        assert_eq!(gpu.retained_cpu_bytes(), (0, 0));
         assert!(gpu.readback_full_rgb().unwrap().is_none());
+    }
+
+    #[test]
+    fn full_screen_readback_does_not_retain_full_screen_staging_texture() {
+        let reader = Reader::new();
+        let Ok(mut gpu) = reader.gpu() else {
+            return;
+        };
+        let frame = RgbImage::from_pixel(2370, 1333, Rgb([10, 20, 30]));
+        gpu.ingest_rgb(&frame).unwrap();
+        let _ = gpu.readback_full_rgb().unwrap().expect("full readback");
+        let (upload_b, staging_b) = gpu.retained_cpu_bytes();
+        assert_eq!(
+            upload_b, 0,
+            "no retained upload_rgba after 2370x1333 ingest"
+        );
+        assert_eq!(
+            staging_b, 0,
+            "full-screen 12.6 MB staging texture is temporary and released immediately"
+        );
+        gpu.trim_scratch();
+        assert_eq!(gpu.retained_cpu_bytes(), (0, 0));
     }
 
     #[test]

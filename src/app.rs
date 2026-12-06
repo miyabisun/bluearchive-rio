@@ -130,7 +130,7 @@ fn not_kept(error: rusqlite::Error) -> String {
 /// chose in the window for the reading to mark over the game. Every change is signalled,
 /// so the window takes the new snapshot.
 pub struct Core {
-    latest: Mutex<Snapshot>,
+    latest: Mutex<Arc<Snapshot>>,
     pub places: Places,
     paused: Arc<AtomicBool>,
     chosen: Arc<Mutex<Option<Choice>>>,
@@ -140,7 +140,7 @@ pub struct Core {
 impl Core {
     pub fn new(places: Places, changed: UnboundedSender<()>) -> Self {
         Self {
-            latest: Mutex::new(Snapshot::starting()),
+            latest: Mutex::new(Arc::new(Snapshot::starting())),
             places,
             paused: Arc::new(AtomicBool::new(false)),
             chosen: Arc::default(),
@@ -291,16 +291,19 @@ impl Core {
 
     /// Changes the snapshot and signals it.
     pub fn update(&self, change: impl FnOnce(&mut Snapshot)) {
-        change(&mut self.latest.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut guard = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
+        change(Arc::make_mut(&mut guard));
         let _ = self.changed.unbounded_send(());
+    }
+
+    /// Shared handle to the current snapshot without deep-cloning battles or plates.
+    pub fn snapshot_shared(&self) -> Arc<Snapshot> {
+        Arc::clone(&self.latest.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// The snapshot now.
     pub fn snapshot(&self) -> Snapshot {
-        self.latest
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        (**self.latest.lock().unwrap_or_else(PoisonError::into_inner)).clone()
     }
 
     /// Pauses reading the game, or resumes it. The status says so at once; resumed, the

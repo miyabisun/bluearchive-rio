@@ -17,9 +17,9 @@ mod tiers;
 mod widgets;
 
 use std::{
+    cell::RefCell,
     collections::HashMap,
     hash::{DefaultHasher, Hash as _, Hasher as _},
-    io::Cursor,
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -29,14 +29,13 @@ use futures::{StreamExt as _, channel::mpsc};
 use gpui::{
     AnyElement, App, AppContext as _, AsyncApp, Bounds, Context, Entity, FocusHandle, Focusable,
     FontWeight, InteractiveElement as _, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
-    ParentElement as _, Pixels, Point, Render, ScrollHandle, SharedString,
+    ParentElement as _, Pixels, Point, Render, RenderImage, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Task, TitlebarOptions,
     WeakEntity, Window, WindowBounds, WindowOptions, actions, anchored, deferred, div, img, point,
     prelude::FluentBuilder as _, px, size, svg,
 };
 
 use crate::{
-    Student,
     app::{Core, Places, Snapshot, UpdateCheck, VERSION},
     draft::Draft,
     settings::{Placement, Settings, ThemeChoice},
@@ -47,7 +46,7 @@ use crate::{
 
 use self::{
     compose::{Editing, Told},
-    icons::{Assets, Glyph, glyph},
+    icons::{Assets, BoundedImageCache, Glyph, MAX_IMAGE_CACHE, glyph, rgba_to_render_image},
     students::Finder,
     text_input::TextInput,
     theme::{FONT, FS_CAPTION, FS_MD, FS_SM, RADIUS_SM, SP_1, SP_2, SP_3, SP_4, Theme},
@@ -201,7 +200,106 @@ impl Field {
 enum Shown {
     Anonymous,
     Named(String),
-    Drawn(Arc<gpui::Image>, f32, i64),
+    Drawn(Arc<RenderImage>, f32, i64),
+}
+
+/// Maximum number of rendered player-name plates kept in `PlateCache`.
+const MAX_PLATE_CACHE: usize = 48;
+
+struct PlateEntry {
+    tick: u64,
+    image: Arc<RenderImage>,
+    wide: f32,
+}
+
+/// Bounded LRU cache of rendered player-name plates (`Arc<RenderImage>` directly, avoiding
+/// PNG re-encoding and GPUI's unbounded global `ImageDecoder` asset cache).
+#[derive(Default)]
+struct PlateCache {
+    dark: Option<bool>,
+    tick: u64,
+    entries: HashMap<u64, PlateEntry>,
+}
+
+impl PlateCache {
+    fn get_or_insert(
+        &mut self,
+        png: &[u8],
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<(Arc<RenderImage>, f32)> {
+        if self.dark != Some(theme.dark) {
+            self.clear(Some(window), cx);
+            self.dark = Some(theme.dark);
+        }
+        let mut hasher = DefaultHasher::new();
+        png.hash(&mut hasher);
+        let key = hasher.finish();
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.tick = tick;
+            return Some((Arc::clone(&entry.image), entry.wide));
+        }
+        let ink = image::load_from_memory(png).ok()?.to_luma8();
+        let colour = gpui::Rgba::from(theme.on_surface);
+        let [r, g, b] = [colour.r, colour.g, colour.b].map(|c| (c * 255.).round() as u8);
+        let picture = image::RgbaImage::from_fn(ink.width(), ink.height(), |x, y| {
+            image::Rgba([r, g, b, ink.get_pixel(x, y).0[0]])
+        });
+        let wide = ink.width() as f32 / ink.height().max(1) as f32;
+        let image = rgba_to_render_image(picture);
+        while self.entries.len() >= MAX_PLATE_CACHE {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.tick)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                cx.drop_image(evicted.image, Some(window));
+            }
+        }
+        self.entries.insert(
+            key,
+            PlateEntry {
+                tick,
+                image: Arc::clone(&image),
+                wide,
+            },
+        );
+        Some((image, wide))
+    }
+
+    fn clear(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        let mut window = window;
+        for (_, entry) in std::mem::take(&mut self.entries) {
+            cx.drop_image(entry.image, window.as_deref_mut());
+        }
+        self.entries.shrink_to_fit();
+    }
+
+    fn player(
+        &mut self,
+        player: Option<&Player>,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Shown {
+        match player {
+            None => Shown::Anonymous,
+            Some(Player {
+                name: Some(name), ..
+            }) => Shown::Named(name.clone()),
+            Some(player) => match self.get_or_insert(&player.plate, theme, window, cx) {
+                Some((picture, wide)) => Shown::Drawn(picture, wide, player.id),
+                None => Shown::Named(format!("プレイヤー#{}", player.id)),
+            },
+        }
+    }
 }
 
 /// How the window asks for the latest release and takes it: GitHub's in the app, a test's own
@@ -227,8 +325,8 @@ impl Default for Updates {
 pub struct Rio {
     core: Arc<Core>,
     updates: Updates,
-    /// The snapshot shown, taken from `core` on every change.
-    shown: Snapshot,
+    /// The snapshot shown, taken from `core` on every change without deep cloning.
+    shown: Arc<Snapshot>,
     settings: Settings,
     tab: Tab,
     /// The sub-tab open in the tab the formations are registered in.
@@ -239,9 +337,10 @@ pub struct Rio {
     root_focus: FocusHandle,
     /// The students' names, by id.
     names: Rc<HashMap<i64, String>>,
-    /// The names drawn by the game, as pictures in the theme's text colour: by what the
-    /// plate holds and whether the theme is dark.
-    plates: HashMap<(u64, bool), (Arc<gpui::Image>, f32)>,
+    /// Bounded LRU cache of decoded student/mark `RenderImage`s.
+    images: Entity<BoundedImageCache>,
+    /// Bounded LRU cache of rendered player-name plates in the current theme's text colour.
+    plates: Rc<RefCell<PlateCache>>,
     content: ScrollHandle,
     /// What the open menu was asked for, where, and in which page (`page`): the menu is of
     /// that page alone.
@@ -249,8 +348,6 @@ pub struct Rio {
     /// Why what the user asked last (a student barred, a formation registered) could not
     /// be kept.
     not_kept: Option<String>,
-    /// The students of the snapshot, to put into the teams made by hand.
-    roster: Rc<Vec<Student>>,
     /// The teams as far as they are put together, and what they were told with, as typed.
     draft: Draft,
     told: Told,
@@ -283,7 +380,7 @@ impl Rio {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let shown = core.snapshot();
+        let shown = core.snapshot_shared();
         let changes = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             while changes.next().await.is_some() {
                 // Every change since is in the one snapshot taken.
@@ -301,10 +398,17 @@ impl Rio {
             this.place_changed(window, cx);
         })
         .detach();
-        let roster = crate::students();
-        let names = (roster.iter())
+        let names = crate::cached_students()
+            .iter()
             .map(|student| (student.id, student.name.clone()))
             .collect();
+        let images = BoundedImageCache::new(MAX_IMAGE_CACHE, cx);
+        let plates = Rc::new(RefCell::new(PlateCache::default()));
+        let plates_on_release = Rc::clone(&plates);
+        cx.on_release(move |_, cx| {
+            plates_on_release.borrow_mut().clear(None, cx);
+        })
+        .detach();
         let (picking, ranking) = (Finder::new(cx), Finder::new(cx));
         let told = Told::new(cx);
         Self {
@@ -317,11 +421,11 @@ impl Rio {
             settings_open: false,
             root_focus: cx.focus_handle(),
             names: Rc::new(names),
-            plates: HashMap::new(),
+            images,
+            plates,
             content: ScrollHandle::new(),
             menu: None,
             not_kept: None,
-            roster: Rc::new(roster),
             draft: Draft::new(),
             told,
             editing: None,
@@ -339,7 +443,7 @@ impl Rio {
 
     /// Takes the snapshot now.
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.shown = self.core.snapshot();
+        self.shown = self.core.snapshot_shared();
         cx.notify();
     }
 
@@ -474,43 +578,16 @@ impl Rio {
 
     /// A name as the game draws it (a plate's PNG: its ink bright on black) as a picture in
     /// the theme's text colour, with its width for a height of one.
-    fn plate(&mut self, png: &[u8], theme: &Theme) -> Option<(Arc<gpui::Image>, f32)> {
-        let mut hasher = DefaultHasher::new();
-        png.hash(&mut hasher);
-        let key = (hasher.finish(), theme.dark);
-        if let Some(known) = self.plates.get(&key) {
-            return Some(known.clone());
-        }
-        let ink = image::load_from_memory(png).ok()?.to_luma8();
-        let colour = gpui::Rgba::from(theme.on_surface);
-        let [r, g, b] = [colour.r, colour.g, colour.b].map(|c| (c * 255.).round() as u8);
-        let picture = image::RgbaImage::from_fn(ink.width(), ink.height(), |x, y| {
-            image::Rgba([r, g, b, ink.get_pixel(x, y).0[0]])
-        });
-        let mut bytes = Vec::new();
-        picture
-            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
-            .ok()?;
-        let drawn = (
-            Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes)),
-            ink.width() as f32 / ink.height().max(1) as f32,
-        );
-        self.plates.insert(key, drawn.clone());
-        Some(drawn)
-    }
-
-    /// How a battle's player is shown.
-    fn player(&mut self, player: Option<&Player>, theme: &Theme) -> Shown {
-        match player {
-            None => Shown::Anonymous,
-            Some(Player {
-                name: Some(name), ..
-            }) => Shown::Named(name.clone()),
-            Some(player) => match self.plate(&player.plate, theme) {
-                Some((picture, wide)) => Shown::Drawn(picture, wide, player.id),
-                None => Shown::Named(format!("プレイヤー#{}", player.id)),
-            },
-        }
+    fn plate(
+        &mut self,
+        png: &[u8],
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(Arc<RenderImage>, f32)> {
+        self.plates
+            .borrow_mut()
+            .get_or_insert(png, theme, window, cx)
     }
 
     fn header(&mut self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -651,6 +728,17 @@ impl Rio {
         cx.notify();
     }
 
+    /// Switches directly to `(tab, sub, settings_open)` (used by memory benchmarks).
+    pub fn show_page(&mut self, tab: Tab, sub: Sub, settings_open: bool, cx: &mut Context<Self>) {
+        self.tab = tab;
+        self.sub = sub;
+        self.settings_open = settings_open;
+        if !settings_open && tab == Tab::Register && sub == Sub::Edit {
+            self.reload(cx);
+        }
+        cx.notify();
+    }
+
     /// The tab the formations are registered in: its sub-tabs on the first row (as Aoi's),
     /// over the one open.
     fn register_tab(
@@ -686,7 +774,12 @@ impl Rio {
     /// attacks that won against it. A click chooses an attack with its defense (or, on a
     /// defense's own row, the defense alone), and a click on what is chosen gives it up:
     /// nothing is chosen for the user. What is chosen is marked over the game.
-    fn match_tab(&mut self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn match_tab(
+        &mut self,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let page = scroll("match", &self.content);
         let wide = f32::from(window.viewport_size().width - SP_3 * 2.);
         let seat = px(((wide - TEAM_GAPS) / 6.).clamp(SEAT.1, SEAT.0));
@@ -724,7 +817,7 @@ impl Rio {
         let name = opponent
             .name
             .as_ref()
-            .and_then(|name| self.plate(&name.png(), theme))
+            .and_then(|name| self.plate(&name.png(), theme, window, cx))
             .map(|(picture, wide)| plate_picture(picture, wide, "相手の名前"));
         let names = self.names.clone();
         let state = match (counsel.likely.is_empty(), &chosen) {
@@ -1069,7 +1162,7 @@ impl Rio {
     }
 
     /// The battles kept, the latest first: who attacked whom with which students, and who
-    /// won. Only the rows in sight are drawn.
+    /// won. Only the rows in sight are drawn, and player plates are decoded lazily on demand.
     fn history_tab(&mut self, theme: &Theme) -> AnyElement {
         if self.shown.battles.is_empty() {
             let none = "ゲームで戦闘履歴を開くと、ここに登録されます。";
@@ -1077,22 +1170,20 @@ impl Rio {
                 .child(widgets::empty(theme, "history", none))
                 .into_any_element();
         }
-        let battles = self.shown.battles.clone();
-        let rows: Vec<(Kept, Shown, Shown)> = battles
-            .into_iter()
-            .map(|battle| {
-                let attacker = self.player(battle.attacker.as_ref(), theme);
-                let defender = self.player(battle.defender.as_ref(), theme);
-                (battle, attacker, defender)
-            })
-            .collect();
-        let (rows, names) = (Rc::new(rows), self.names.clone());
-        gpui::uniform_list("history", rows.len(), move |range, _window, cx| {
+        let (shown, names, plates) = (
+            Arc::clone(&self.shown),
+            Rc::clone(&self.names),
+            Rc::clone(&self.plates),
+        );
+        gpui::uniform_list("history", shown.battles.len(), move |range, window, cx| {
             let theme = Theme::get(cx);
+            let mut plate_cache = plates.borrow_mut();
             range
                 .map(|at| {
-                    let (battle, attacker, defender) = &rows[at];
-                    battle_row(&theme, &names, battle, attacker, defender)
+                    let battle = &shown.battles[at];
+                    let attacker = plate_cache.player(battle.attacker.as_ref(), &theme, window, cx);
+                    let defender = plate_cache.player(battle.defender.as_ref(), &theme, window, cx);
+                    battle_row(&theme, &names, battle, &attacker, &defender)
                 })
                 .collect()
         })
@@ -1160,7 +1251,7 @@ fn group(theme: &Theme, heading: &str, aside: Option<AnyElement>) -> gpui::Div {
 }
 
 /// A name as the game draws it, `PLATE` tall.
-fn plate_picture(picture: Arc<gpui::Image>, wide: f32, label: &str) -> AnyElement {
+fn plate_picture(picture: Arc<RenderImage>, wide: f32, label: &str) -> AnyElement {
     div()
         .id(SharedString::from(format!("plate-{label}")))
         .role(gpui::Role::Image)
@@ -1524,17 +1615,15 @@ impl Render for Rio {
                     .children(failure)
                     .children(not_kept)
                     .children(update)
-                    // The tab's pictures are kept while it shows, and dropped as another opens.
+                    // Shared bounded LRU image cache: keeps hot icons across tab switches
+                    // while capping CPU RAM and GPUI's GPU atlas to a single page.
                     .child(
-                        gpui::image_cache(gpui::retain_all(SharedString::from(format!(
-                            "images-{:?}-{:?}-{}",
-                            self.tab, self.sub, self.settings_open
-                        ))))
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h_0()
-                        .child(content),
+                        gpui::image_cache(self.images.clone())
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .child(content),
                     ),
             )
             .children(menu)

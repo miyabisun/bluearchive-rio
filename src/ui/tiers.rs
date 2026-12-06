@@ -5,6 +5,8 @@
 //! no row. Everything is done by a drag: into a row, from a row to another, and back onto
 //! the list to take a student out of the row dragged from. A click does nothing.
 
+use std::rc::Rc;
+
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     Pixels, Role, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div,
@@ -13,7 +15,7 @@ use gpui::{
 
 use super::{
     Rio, Sub,
-    students::{Dragged, TILE},
+    students::{Dragged, TILE, grid_columns},
     theme::{self, FS_CAPTION, FS_SM, RADIUS_SM, SP_1, SP_2, SP_3, Theme},
     widgets::{self, text},
 };
@@ -63,7 +65,8 @@ impl Rio {
     ) -> AnyElement {
         // Every student, the strikers before the specials and by name within each, to stand
         // in a row in that order.
-        let all = tier::by_squad(search::found(&self.roster, "", &Filter::default()));
+        let roster = crate::cached_students();
+        let all = tier::by_squad(search::found(roster, "", &Filter::default()));
         let nobody = self.shown.tiers.is_empty();
         let rows = Row::ALL.into_iter().enumerate().map(|(at, one)| {
             let students: Vec<&Student> = (all.iter().copied())
@@ -86,28 +89,54 @@ impl Rio {
 
         let finder = self.finder(Sub::Tiers);
         let query = finder.query.read(cx).text().to_owned();
-        let found = search::found(&self.roster, &query, &finder.filter);
+        let found = search::found(roster, &query, &finder.filter);
         // Whoever stands in a row is there, not in the list.
-        let tiles: Vec<_> = (found.into_iter())
-            .filter(|student| self.sorted(student.id) == Sorted::default())
-            .map(|student| {
-                let frame = Self::squad_colour(student.squad);
-                Self::tile(student, None, TILE, frame, Sorted::default()).cursor_grab()
-            })
-            .collect();
-        let none = tiles.is_empty();
+        let unsorted: Rc<Vec<&'static Student>> = Rc::new(
+            found
+                .into_iter()
+                .filter(|student| self.sorted(student.id) == Sorted::default())
+                .collect(),
+        );
+        let cols = grid_columns(window);
+        let row_count = unsorted.len().div_ceil(cols);
+        let none = unsorted.is_empty();
+        let scroll = finder.scroll.clone();
+        let grid = gpui::uniform_list("tier-student-rows", row_count, move |range, _, _| {
+            range
+                .map(|row| {
+                    let start = row * cols;
+                    let end = (start + cols).min(unsorted.len());
+                    let tiles = unsorted[start..end].iter().map(|student| {
+                        let frame = Self::squad_colour(student.squad);
+                        Self::tile(student, None, TILE, frame, Sorted::default()).cursor_grab()
+                    });
+                    div()
+                        .flex()
+                        .flex_none()
+                        .w_full()
+                        .h(TILE + SP_1)
+                        .pb(SP_1)
+                        .gap(SP_1)
+                        .children(tiles)
+                })
+                .collect()
+        })
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .track_scroll(&scroll);
         let over = theme.wash_base;
         let students = div()
             .id("students")
             .debug_selector(|| "students".to_owned())
             .role(Role::List)
             .aria_label("Tier にも NG にも入れていない生徒")
+            .flex()
+            .flex_col()
             .flex_1()
             .min_h_0()
             .mt(SP_2)
-            .overflow_y_scroll()
-            .track_scroll(&finder.scroll)
-            .child(div().flex().flex_wrap().gap(SP_1).pb(SP_2).children(tiles))
+            .when(!none, |list| list.child(grid))
             .when(none, |list| {
                 list.child(widgets::quiet(theme, "当てはまる生徒がいません。"))
             })
