@@ -17,6 +17,7 @@ use std::{cell::RefCell, collections::HashMap, path::Path};
 use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value};
 
 use crate::{
+    deduce::{DeductionAnnotations, TargetKey, TimedBattle},
     defense::DefenseBattle,
     history::{Battle, PLATE_SLACK, Party, Plate},
     list::Row,
@@ -714,7 +715,19 @@ impl Store {
             CREATE INDEX IF NOT EXISTS idx_ranking_entries_player
                 ON ranking_entries (player, observed_at_epoch DESC);
             CREATE INDEX IF NOT EXISTS idx_ranking_entries_front
-                ON ranking_entries (d1, sp1, sp2, observed_at_epoch DESC);",
+                ON ranking_entries (d1, sp1, sp2, observed_at_epoch DESC);
+            CREATE TABLE IF NOT EXISTS deduction_notes (
+                target_key TEXT PRIMARY KEY,
+                note TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+            );
+            CREATE TABLE IF NOT EXISTS tentative_links (
+                target_key TEXT PRIMARY KEY,
+                player_id INTEGER NOT NULL REFERENCES players (id) ON DELETE CASCADE,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_tentative_links_player
+                ON tentative_links (player_id);",
             every = SLOTS.join(", ")
         ))?;
         // A column a later version keeps: an older database gains it, empty for the rows it
@@ -2213,25 +2226,15 @@ impl Store {
         Ok(())
     }
 
-    /// Returns the latest non-empty ranking session's top-100 roster ordered by rank ascending,
-    /// annotated with rank changes (`previous_rank`, `rank_delta`, `is_new`) relative to the
-    /// immediately preceding non-empty session.
-    pub fn latest_ranking(&self) -> rusqlite::Result<RankingSnapshot> {
-        let mut sessions = self.0.prepare(
-            "SELECT s.id, s.observed_at, s.observed_at_epoch
-             FROM ranking_sessions s
-             WHERE EXISTS (SELECT 1 FROM ranking_entries e WHERE e.session_id = s.id)
-             ORDER BY s.id DESC
-             LIMIT 2",
-        )?;
-        let recent: Vec<(i64, String, i64)> = sessions
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        let Some((latest_id, observed_at, observed_at_epoch)) = recent.first().cloned() else {
-            return Ok(RankingSnapshot::default());
-        };
-        let prev_session_id = recent.get(1).map(|(id, _, _)| *id);
-
+    /// Loads one ranking session's ordered roster, optionally computing rank deltas against
+    /// `prev_session_id`.
+    fn ranking_snapshot_for(
+        &self,
+        session_id: i64,
+        observed_at: String,
+        observed_at_epoch: i64,
+        prev_session_id: Option<i64>,
+    ) -> rusqlite::Result<RankingSnapshot> {
         let mut prev_ranks = std::collections::HashMap::<i64, u32>::new();
         if let Some(prev_id) = prev_session_id {
             let mut stmt = self.0.prepare(
@@ -2261,7 +2264,7 @@ impl Store {
              ORDER BY e.rank ASC",
         )?;
         let entries = query
-            .query_map([latest_id], |row| {
+            .query_map([session_id], |row| {
                 let rank: u32 = row.get(0)?;
                 let entry_epoch: i64 = row.get(1)?;
                 let player_id: Option<i64> = row.get(2)?;
@@ -2298,7 +2301,7 @@ impl Store {
                     weapon: to_u8(row.get(14).unwrap_or(None)),
                 });
                 Ok(RankingEntry {
-                    session_id: latest_id,
+                    session_id,
                     observed_at: observed_at.clone(),
                     observed_at_epoch: entry_epoch,
                     rank,
@@ -2314,11 +2317,217 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
         Ok(RankingSnapshot {
-            session_id: Some(latest_id),
+            session_id: Some(session_id),
             observed_at: Some(observed_at),
             observed_at_epoch: Some(observed_at_epoch),
             entries,
         })
+    }
+
+    /// Returns the latest non-empty ranking session's top-100 roster ordered by rank ascending,
+    /// annotated with rank changes (`previous_rank`, `rank_delta`, `is_new`) relative to the
+    /// immediately preceding non-empty session.
+    pub fn latest_ranking(&self) -> rusqlite::Result<RankingSnapshot> {
+        let mut sessions = self.0.prepare(
+            "SELECT s.id, s.observed_at, s.observed_at_epoch
+             FROM ranking_sessions s
+             WHERE EXISTS (SELECT 1 FROM ranking_entries e WHERE e.session_id = s.id)
+             ORDER BY s.id DESC
+             LIMIT 2",
+        )?;
+        let recent: Vec<(i64, String, i64)> = sessions
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let Some((latest_id, observed_at, observed_at_epoch)) = recent.first().cloned() else {
+            return Ok(RankingSnapshot::default());
+        };
+        let prev_session_id = recent.get(1).map(|(id, _, _)| *id);
+        self.ranking_snapshot_for(latest_id, observed_at, observed_at_epoch, prev_session_id)
+    }
+
+    /// Returns the immediately preceding non-empty ranking session (2nd most recent), if any,
+    /// used to correlate `me`'s rank transitions across consecutive sessions.
+    pub fn previous_ranking(&self) -> rusqlite::Result<Option<RankingSnapshot>> {
+        let mut sessions = self.0.prepare(
+            "SELECT s.id, s.observed_at, s.observed_at_epoch
+             FROM ranking_sessions s
+             WHERE EXISTS (SELECT 1 FROM ranking_entries e WHERE e.session_id = s.id)
+             ORDER BY s.id DESC
+             LIMIT 2",
+        )?;
+        let recent: Vec<(i64, String, i64)> = sessions
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let Some((prev_id, observed_at, observed_at_epoch)) = recent.get(1).cloned() else {
+            return Ok(None);
+        };
+        self.ranking_snapshot_for(prev_id, observed_at, observed_at_epoch, None)
+            .map(Some)
+    }
+
+    /// Loads recorded battles with timing bounds (from `list_rows` when linked, otherwise
+    /// `seen_at`) for speculative deduction against ranking snapshots.
+    pub fn timed_battles(&self) -> rusqlite::Result<Vec<TimedBattle>> {
+        let slots: String = SLOTS.iter().map(|slot| format!(", b.{slot}")).collect();
+        let mut stmt = self.0.prepare(&format!(
+            "SELECT b.id, b.attacker, b.defender, b.attacker_won, b.user_attacked{slots},
+                    l.earliest, l.latest,
+                    COALESCE(CAST(strftime('%s', b.seen_at, 'utc') AS INTEGER), 0)
+             FROM battles b
+             LEFT JOIN list_rows l ON l.battle = b.id
+             ORDER BY b.id DESC"
+        ))?;
+        let team = |row: &rusqlite::Row<'_>, offset: usize| -> rusqlite::Result<[i64; 6]> {
+            let mut out = [0; 6];
+            for (slot, student) in out.iter_mut().enumerate() {
+                *student = row.get(offset + slot)?;
+            }
+            Ok(out)
+        };
+        stmt.query_map([], |row| {
+            let list_earliest: Option<i64> = row.get(17)?;
+            let list_latest: Option<i64> = row.get(18)?;
+            let seen_epoch: i64 = row.get(19)?;
+            let (earliest, latest, from_list) = match (list_earliest, list_latest) {
+                (Some(e), Some(l)) => (e, l, true),
+                _ => (seen_epoch, seen_epoch, false),
+            };
+            Ok(TimedBattle {
+                id: row.get(0)?,
+                attacker_id: row.get(1)?,
+                defender_id: row.get(2)?,
+                attacker_won: row.get(3)?,
+                user_attacked: row.get(4)?,
+                attack: team(row, 5)?,
+                defense: team(row, 11)?,
+                earliest,
+                latest,
+                from_list,
+            })
+        })?
+        .collect()
+    }
+
+    /// Lists known named players from `players` (excluding `me` when identified) for tentative
+    /// linking against anonymous entries. Read-only; never modifies `players`.
+    pub fn known_players(&self) -> rusqlite::Result<Vec<RankingPlayer>> {
+        let me = self.me()?;
+        let mut stmt = self.0.prepare(
+            "SELECT id, name, plate, icon FROM players
+             WHERE (?1 IS NULL OR id != ?1)
+             ORDER BY (name IS NULL) ASC, name ASC, id DESC",
+        )?;
+        stmt.query_map([me], |row| {
+            Ok(RankingPlayer {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                plate: row.get(2)?,
+                icon: row.get(3)?,
+            })
+        })?
+        .collect()
+    }
+
+    /// Saves or updates a user memo in `deduction_notes` (deleting it if empty after trimming).
+    /// Never modifies `players` or `battles`.
+    pub fn set_deduction_note(&self, target: &TargetKey, note: &str) -> rusqlite::Result<()> {
+        let trimmed = note.trim();
+        if trimmed.is_empty() {
+            self.clear_deduction_note(target)?;
+            return Ok(());
+        }
+        self.0.execute(
+            "INSERT INTO deduction_notes (target_key, note, updated_at)
+             VALUES (?1, ?2, datetime('now', 'localtime'))
+             ON CONFLICT (target_key) DO UPDATE SET
+                 note = excluded.note,
+                 updated_at = excluded.updated_at",
+            rusqlite::params![target.as_db_key(), trimmed],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes a user memo from `deduction_notes`. Returns `true` if a row was removed.
+    pub fn clear_deduction_note(&self, target: &TargetKey) -> rusqlite::Result<bool> {
+        let deleted = self.0.execute(
+            "DELETE FROM deduction_notes WHERE target_key = ?1",
+            [target.as_db_key()],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    /// Saves or updates a reversible tentative player link in `tentative_links`.
+    /// Returns `false` if `player_id` does not exist in `players`.
+    /// Never writes to `players` or `battles`.
+    pub fn set_tentative_link(&self, target: &TargetKey, player_id: i64) -> rusqlite::Result<bool> {
+        let exists: i64 = self.0.query_row(
+            "SELECT COUNT(*) FROM players WHERE id = ?1",
+            [player_id],
+            |row| row.get(0),
+        )?;
+        if exists == 0 {
+            return Ok(false);
+        }
+        self.0.execute(
+            "INSERT INTO tentative_links (target_key, player_id, updated_at)
+             VALUES (?1, ?2, datetime('now', 'localtime'))
+             ON CONFLICT (target_key) DO UPDATE SET
+                 player_id = excluded.player_id,
+                 updated_at = excluded.updated_at",
+            rusqlite::params![target.as_db_key(), player_id],
+        )?;
+        Ok(true)
+    }
+
+    /// Removes a tentative player link from `tentative_links`. Returns `true` if removed.
+    pub fn clear_tentative_link(&self, target: &TargetKey) -> rusqlite::Result<bool> {
+        let deleted = self.0.execute(
+            "DELETE FROM tentative_links WHERE target_key = ?1",
+            [target.as_db_key()],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    /// Loads all user memos and tentative player links from `deduction_notes` and
+    /// `tentative_links`.
+    pub fn deduction_annotations(&self) -> rusqlite::Result<DeductionAnnotations> {
+        let mut notes = HashMap::new();
+        {
+            let mut stmt = self
+                .0
+                .prepare("SELECT target_key, note FROM deduction_notes")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (k, v) = row?;
+                notes.insert(k, v);
+            }
+        }
+        let mut links = HashMap::new();
+        {
+            let mut stmt = self.0.prepare(
+                "SELECT t.target_key, p.id, p.name, p.plate, p.icon
+                 FROM tentative_links t
+                 JOIN players p ON p.id = t.player_id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    RankingPlayer {
+                        id: row.get(1)?,
+                        name: row.get(2)?,
+                        plate: row.get(3)?,
+                        icon: row.get(4)?,
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (k, player) = row?;
+                links.insert(k, player);
+            }
+        }
+        Ok(DeductionAnnotations { notes, links })
     }
 
     /// Returns recent ranking observations for a named player, newest first (up to `limit`).
@@ -4741,5 +4950,211 @@ mod tests {
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].rank, 2);
         assert_eq!(history[1].rank, 1);
+
+        let prev_snap = store
+            .previous_ranking()
+            .unwrap()
+            .expect("prior ranking session");
+        assert_eq!(prev_snap.session_id, Some(s1));
+        assert_eq!(prev_snap.entries.len(), 3);
+    }
+
+    #[test]
+    fn deduction_notes_and_tentative_links_are_reversible_and_never_contaminate_core_tables() {
+        use crate::{
+            deduce::{BattleSide, TargetKey},
+            ranking::{ExposedUnit, RankingRow},
+        };
+        use image::{Rgb, RgbImage};
+
+        let store = Store::prepared(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        let me_plate = plate(1);
+        let rival_plate = plate(2);
+
+        let mut rival_icon = Vec::new();
+        RgbImage::from_pixel(16, 16, Rgb([40, 140, 220]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut rival_icon),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+
+        // Seed a battle with an anonymous attacker defeating `me`, and a ranking session with rival.
+        let battle_rec = Battle {
+            attacker: Party {
+                plate: None,
+                team: std::array::from_fn(|i| Fighter {
+                    student: 10001 + i as i64,
+                    damage: 100 + i as u32,
+                }),
+            },
+            defender: Party {
+                plate: Some(me_plate.clone()),
+                team: std::array::from_fn(|i| Fighter {
+                    student: 10011 + i as i64,
+                    damage: 200 + i as u32,
+                }),
+            },
+            attacker_won: true,
+            user_attacked: false,
+        };
+        let saved = store.keep(&battle_rec).unwrap();
+        let list_id = store
+            .list(&Sighting {
+                fight: Fight {
+                    attacked: false,
+                    won: false,
+                    opponent: None,
+                },
+                range: (1_700_000_100, 1_700_000_160),
+            })
+            .unwrap();
+        store.link(list_id, saved.id).unwrap();
+
+        let s1 = store.start_ranking_session(1_700_000_200).unwrap();
+        store
+            .record_ranking_row(
+                s1,
+                &RankingRow {
+                    rank: 1,
+                    plate: None,
+                    profile_icon: None,
+                    d1: ExposedUnit {
+                        student: 13010,
+                        star: Some(5),
+                        weapon: Some(4),
+                    },
+                    sp1: None,
+                    sp2: None,
+                },
+                1_700_000_200,
+            )
+            .unwrap();
+        store
+            .record_ranking_row(
+                s1,
+                &RankingRow {
+                    rank: 2,
+                    plate: Some(rival_plate.clone()),
+                    profile_icon: Some(rival_icon.clone()),
+                    d1: ExposedUnit {
+                        student: 10005,
+                        star: Some(5),
+                        weapon: Some(3),
+                    },
+                    sp1: None,
+                    sp2: None,
+                },
+                1_700_000_200,
+            )
+            .unwrap();
+
+        let rival_id = store.known(&rival_plate).unwrap().unwrap();
+        store.name(rival_id, "RivalAlpha").unwrap();
+
+        type PlayerRow = (i64, Option<String>, Vec<u8>, Option<Vec<u8>>);
+        let snapshot_players = || -> Vec<PlayerRow> {
+            let mut stmt = store
+                .0
+                .prepare("SELECT id, name, plate, icon FROM players ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let snapshot_battles = || -> Vec<(i64, Option<i64>, Option<i64>, bool)> {
+            let mut stmt = store
+                .0
+                .prepare("SELECT id, attacker, defender, attacker_won FROM battles ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+
+        let players_before = snapshot_players();
+        let battles_before = snapshot_battles();
+
+        // Known players excludes `me` and includes `RivalAlpha` with icon.
+        let known = store.known_players().unwrap();
+        assert_eq!(known.len(), 1);
+        assert_eq!(known[0].id, rival_id);
+        assert_eq!(known[0].name.as_deref(), Some("RivalAlpha"));
+        assert_eq!(known[0].icon.as_deref(), Some(rival_icon.as_slice()));
+
+        // Timed battles reads list_rows range accurately.
+        let timed = store.timed_battles().unwrap();
+        assert_eq!(timed.len(), 1);
+        assert_eq!(timed[0].id, saved.id);
+        assert_eq!(
+            (timed[0].earliest, timed[0].latest),
+            (1_700_000_100, 1_700_000_160)
+        );
+        assert!(timed[0].from_list);
+
+        // Set notes and tentative links across battle, ranking row, and known player.
+        let battle_key = TargetKey::Battle {
+            battle_id: saved.id,
+            side: BattleSide::Attacker,
+        };
+        let rank_key = TargetKey::RankingRow {
+            session_id: s1,
+            rank: 1,
+        };
+        let player_key = TargetKey::Player(rival_id);
+
+        store
+            .set_deduction_note(&battle_key, "  防衛抜き  ")
+            .unwrap();
+        store.set_deduction_note(&rank_key, "固有4D1").unwrap();
+        store
+            .set_deduction_note(&player_key, "夕方アクティブ")
+            .unwrap();
+        assert!(store.set_tentative_link(&battle_key, rival_id).unwrap());
+        assert!(store.set_tentative_link(&rank_key, rival_id).unwrap());
+        assert!(
+            !store.set_tentative_link(&battle_key, 999_999).unwrap(),
+            "non-existent player id is rejected without modifying link"
+        );
+
+        let ann = store.deduction_annotations().unwrap();
+        assert_eq!(ann.note(&battle_key), Some("防衛抜き"));
+        assert_eq!(ann.note(&rank_key), Some("固有4D1"));
+        assert_eq!(ann.note(&player_key), Some("夕方アクティブ"));
+        assert_eq!(ann.link(&battle_key).map(|p| p.id), Some(rival_id));
+        assert_eq!(
+            ann.link(&battle_key).and_then(|p| p.icon.as_deref()),
+            Some(rival_icon.as_slice())
+        );
+        assert_eq!(ann.link(&rank_key).map(|p| p.id), Some(rival_id));
+
+        // Update and clear reversibly.
+        store.set_deduction_note(&battle_key, "更新後メモ").unwrap();
+        assert_eq!(
+            store.deduction_annotations().unwrap().note(&battle_key),
+            Some("更新後メモ")
+        );
+        store.set_deduction_note(&battle_key, "   ").unwrap();
+        assert_eq!(
+            store.deduction_annotations().unwrap().note(&battle_key),
+            None,
+            "blank note clears entry"
+        );
+        assert!(store.clear_deduction_note(&rank_key).unwrap());
+        assert!(!store.clear_deduction_note(&rank_key).unwrap());
+        assert!(store.clear_tentative_link(&battle_key).unwrap());
+        assert!(!store.clear_tentative_link(&battle_key).unwrap());
+        assert!(store.clear_tentative_link(&rank_key).unwrap());
+
+        let after = store.deduction_annotations().unwrap();
+        assert!(after.link(&battle_key).is_none());
+        assert!(after.link(&rank_key).is_none());
+        assert_eq!(after.note(&player_key), Some("夕方アクティブ"));
+
+        // Core `players` and `battles` tables must remain 100% untouched.
+        assert_eq!(snapshot_players(), players_before);
+        assert_eq!(snapshot_battles(), battles_before);
     }
 }

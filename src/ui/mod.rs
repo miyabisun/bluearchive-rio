@@ -3,6 +3,7 @@
 //! what it derives for display comes from `view`.
 
 mod compose;
+mod deduce;
 mod defense;
 mod edit;
 pub mod icons;
@@ -41,7 +42,8 @@ use gpui::{
 };
 
 use crate::{
-    app::{Core, Places, Snapshot, UpdateCheck, VERSION},
+    app::{Core, DeductionData, Places, Snapshot, UpdateCheck, VERSION},
+    deduce::{self as deduction, BattleDeduction, OpponentDeduction, TargetKey},
     defense::{DefenseBattle, DefenseReport, Period},
     draft::Draft,
     settings::{Placement, Settings, ThemeChoice},
@@ -55,6 +57,10 @@ use crate::{
 
 use self::{
     compose::{Editing, Told},
+    deduce::{
+        DeductionEditor, battle_anon_info, candidate_brief, compact_button, inline_player,
+        speculative_badge,
+    },
     icons::{Assets, BoundedImageCache, Glyph, MAX_IMAGE_CACHE, glyph, rgba_to_render_image},
     students::Finder,
     text_input::TextInput,
@@ -84,7 +90,7 @@ const SEAT: (f32, f32) = (64., 36.);
 const SMALL: Pixels = px(36.);
 /// Icon size for the source similar defense shown under an inferred attack candidate.
 const BASIS_FACE: Pixels = px(22.);
-const BATTLE_ROW: Pixels = px(116.);
+const BATTLE_ROW: Pixels = px(144.);
 /// What a team's row takes beside its six icons: the gaps, the specials' distance and the
 /// icons' frames.
 const TEAM_GAPS: f32 = 68.;
@@ -228,6 +234,7 @@ enum Field {
     Page,
     SheetUrl,
     SheetAliasCsv,
+    DeductionNote,
 }
 
 impl Field {
@@ -240,6 +247,7 @@ impl Field {
             Self::Page => "元のページの URL",
             Self::SheetUrl => "スプレッドシートの URL",
             Self::SheetAliasCsv => "俗称辞書 CSV のパス",
+            Self::DeductionNote => "推理メモ",
         }
     }
 }
@@ -469,6 +477,18 @@ pub struct Rio {
     sheet_report: Option<SheetSyncReport>,
     sheet_syncing: bool,
     sheet_error: Option<String>,
+    /// SQLite-backed deduction context (prior ranking, timed battles, known players, memos/links).
+    deduction: DeductionData,
+    /// Cached per-battle deduction hints and annotations keyed by `battle.id`.
+    battle_hints: Rc<HashMap<i64, BattleDeduction>>,
+    /// Cached speculative deduction hints for the current anonymous Match-tab opponent.
+    match_hint: Option<OpponentDeduction>,
+    /// Active inline memo / tentative-link editor panel, if open.
+    deduction_editor: Option<DeductionEditor>,
+    /// Text input for editing a deduction memo (supports IME and right-click paste).
+    deduction_note_input: Entity<TextInput>,
+    /// Scroll handle for the known-player tentative link picker.
+    deduction_picker_scroll: ScrollHandle,
     /// Keeps the window's place once it stops moving (see `PLACE_SETTLES`).
     keeping_place: Option<Task<()>>,
     /// Where an update stands while it stays in the page: a newer version, taking it, a
@@ -551,7 +571,24 @@ impl Rio {
         )
         .detach();
         let sheet_report = core.sheet_sync().ok().flatten();
-        Self {
+        let deduction_note_input =
+            cx.new(|cx| TextInput::new("短いメモ（例: 夕方アクティブ・D2マリナ多め）", "", cx));
+        cx.subscribe(
+            &deduction_note_input,
+            |_, _, _: &text_input::Changed, cx| {
+                cx.notify();
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &deduction_note_input,
+            |this, _, _: &text_input::Submitted, cx| {
+                this.save_deduction_note(cx);
+            },
+        )
+        .detach();
+        let deduction = core.deduction_data().unwrap_or_default();
+        let mut this = Self {
             core,
             updates: Updates::default(),
             sheet_fetcher: SheetFetcher::default(),
@@ -588,19 +625,33 @@ impl Rio {
             sheet_report,
             sheet_syncing: false,
             sheet_error: None,
+            deduction,
+            battle_hints: Rc::default(),
+            match_hint: None,
+            deduction_editor: None,
+            deduction_note_input,
+            deduction_picker_scroll: ScrollHandle::new(),
             keeping_place: None,
             update: None,
             toast: None,
             toast_timer: None,
             _changes: changes,
             _ui_mcp: None,
-        }
+        };
+        this.recompute_deduction();
+        this
     }
 
     /// Takes the snapshot now.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let prev = Arc::clone(&self.shown);
         self.shown = self.core.snapshot_shared();
+        let deduction_dirty = prev.battles != self.shown.battles
+            || prev.ranking != self.shown.ranking
+            || prev.opponent != self.shown.opponent;
+        if deduction_dirty {
+            self.reload_deduction(cx);
+        }
         if !self.settings_open
             && self.tab == Tab::History
             && self.history_sub == HistorySub::Defense
@@ -886,12 +937,19 @@ impl Rio {
     /// Opens a tab, in the settings' place too. The list of the registrations is read anew
     /// as its tab comes into sight.
     fn open_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if self.tab != tab {
+            self.deduction_editor = None;
+        }
         (self.tab, self.settings_open) = (tab, false);
         match tab {
+            Tab::Match => self.reload_deduction(cx),
             Tab::Register => self.open_sub(self.sub, cx),
             Tab::History if self.history_sub == HistorySub::Defense => self.reload_defense(cx),
-            Tab::History if self.history_sub == HistorySub::Ranking => self.reload_ranking(cx),
-            _ => {}
+            Tab::History if self.history_sub == HistorySub::Ranking => {
+                self.reload_ranking(cx);
+                self.reload_deduction(cx);
+            }
+            Tab::History => self.reload_deduction(cx),
         }
         cx.notify();
     }
@@ -1002,10 +1060,12 @@ impl Rio {
             (false, _, None) => "D2〜D4 は、下の候補から選ぶと出ます。",
             (false, _, Some(_)) => "D2〜D4 は、選んだ候補です。",
         };
+        let anon_deduction = self.match_deduction_section(theme, window, cx);
         let mut page = page
             .child(group(theme, "相手の防衛", name))
             .child(team(theme, &names, "defense", &defense, seat))
-            .child(widgets::quiet(theme, state).mt(SP_2).mb(SP_4));
+            .child(widgets::quiet(theme, state).mt(SP_2).mb(SP_4))
+            .children(anon_deduction);
         if !counsel.likely.is_empty() {
             let how = widgets::quiet(theme, "攻撃を選ぶと、編成の画面で案内します")
                 .font_weight(FontWeight::NORMAL)
@@ -1381,6 +1441,7 @@ impl Rio {
             Field::Page => &self.told.url,
             Field::SheetUrl => &self.sheet_url_input,
             Field::SheetAliasCsv => &self.sheet_alias_input,
+            Field::DeductionNote => &self.deduction_note_input,
         }
     }
 
@@ -1530,9 +1591,9 @@ impl Rio {
             cx.listener(|this, sub: &HistorySub, _, cx| this.open_history_sub(*sub, cx)),
         );
         let body = match self.history_sub {
-            HistorySub::Records => self.history_records(theme),
+            HistorySub::Records => self.history_records(theme, window, cx),
             HistorySub::Defense => self.defense_tab(theme, window, cx),
-            HistorySub::Ranking => self.ranking_tab(theme),
+            HistorySub::Ranking => self.ranking_tab(theme, window, cx),
         };
         div()
             .flex()
@@ -1545,34 +1606,82 @@ impl Rio {
     }
 
     /// The battles kept, the latest first: who attacked whom with which students, and who
-    /// won. Only the rows in sight are drawn, and player plates are decoded lazily on demand.
-    fn history_records(&mut self, theme: &Theme) -> AnyElement {
+    /// won. Anonymous rows display speculative deduction hints, tentative links, memos, and
+    /// reversible edit actions. Only the rows in sight are drawn.
+    fn history_records(
+        &mut self,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if self.shown.battles.is_empty() {
             let none = "ゲームで戦闘履歴を開くと、ここに登録されます。";
             return scroll("history", &self.content)
                 .child(widgets::empty(theme, "history", none))
                 .into_any_element();
         }
-        let (shown, names, plates) = (
+        let editor = self.deduction_editor_panel(theme, HistorySub::Records, window, cx);
+        let (shown, names, plates, profile_icons, battle_hints, rio) = (
             Arc::clone(&self.shown),
             Rc::clone(&self.names),
             Rc::clone(&self.plates),
+            Rc::clone(&self.profile_icons),
+            Rc::clone(&self.battle_hints),
+            cx.weak_entity(),
         );
-        gpui::uniform_list("history", shown.battles.len(), move |range, window, cx| {
+        let list = gpui::uniform_list("history", shown.battles.len(), move |range, window, cx| {
             let theme = Theme::get(cx);
             let mut plate_cache = plates.borrow_mut();
+            let mut icon_cache = profile_icons.borrow_mut();
             range
                 .map(|at| {
                     let battle = &shown.battles[at];
                     let attacker = plate_cache.player(battle.attacker.as_ref(), &theme, window, cx);
                     let defender = plate_cache.player(battle.defender.as_ref(), &theme, window, cx);
-                    battle_row(&theme, &names, battle, &attacker, &defender)
+                    let anon = battle_anon_info(
+                        &battle_hints,
+                        battle.id,
+                        battle.attacker.is_none(),
+                        battle.defender.is_none(),
+                    )
+                    .map(|(side, hint)| {
+                        let linked = hint.and_then(|h| h.tentative_link.as_ref()).map(|lp| {
+                            let l_shown = match &lp.name {
+                                Some(n) => Shown::Named(n.clone()),
+                                None => {
+                                    match plate_cache.get_or_insert(&lp.plate, &theme, window, cx) {
+                                        Some((pic, w)) => Shown::Drawn(pic, w, lp.id),
+                                        None => Shown::Named(format!("プレイヤー#{}", lp.id)),
+                                    }
+                                }
+                            };
+                            let l_avatar = lp
+                                .icon
+                                .as_deref()
+                                .and_then(|png| icon_cache.get_or_insert(png, window, cx));
+                            (l_shown, l_avatar)
+                        });
+                        BattleAnonView {
+                            side,
+                            hint: hint.cloned(),
+                            linked,
+                            rio: rio.clone(),
+                        }
+                    });
+                    battle_row(&theme, &names, battle, &attacker, &defender, anon)
                 })
                 .collect()
         })
         .flex_1()
-        .min_h_0()
-        .into_any_element()
+        .min_h_0();
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .children(editor)
+            .child(list)
+            .into_any_element()
     }
 
     /// Saves the external alias CSV path typed in settings.
@@ -2252,16 +2361,185 @@ fn side_line(
         .child(div().flex().flex_none().gap(SP_1).children(faces))
 }
 
+/// Speculative deduction info, decoded tentative link, and action handle for an anonymous
+/// battle row in History.
+struct BattleAnonView {
+    side: deduction::BattleSide,
+    hint: Option<BattleDeduction>,
+    linked: Option<(Shown, Option<Arc<RenderImage>>)>,
+    rio: WeakEntity<Rio>,
+}
+
 /// A battle of the history: when it was (or, where no row of the game's list told, when it
-/// was kept), then the attacker's line over the defender's, the winner's marked.
+/// was kept), then the attacker's line over the defender's, the winner's marked, and for
+/// anonymous battles a compact deduction hint / tentative-link / memo strip.
 fn battle_row(
     theme: &Theme,
     names: &HashMap<i64, String>,
     battle: &Kept,
     attacker: &Shown,
     defender: &Shown,
+    anon: Option<BattleAnonView>,
 ) -> impl IntoElement + use<> {
     let id = battle.id;
+    let time_label = match &battle.fought {
+        Some(fought) => view::fought_at(fought),
+        None => format!("登録 {}", view::kept_at(&battle.seen_at)),
+    };
+
+    let (actions, footer): (Option<AnyElement>, Option<AnyElement>) = match anon {
+        None => (None, None),
+        Some(anon) => {
+            let target = TargetKey::Battle {
+                battle_id: id,
+                side: anon.side,
+            };
+            let editor_label = format!("戦闘 #{id}（匿名・{}）", anon.side.jp_label());
+            let has_link = anon.linked.is_some();
+            let note = anon.hint.as_ref().and_then(|h| h.note.clone());
+            let has_note = note.is_some();
+
+            let link_btn = {
+                let rio = anon.rio.clone();
+                let target = target.clone();
+                let label = editor_label.clone();
+                compact_button(
+                    theme,
+                    &format!("bt-link-{id}"),
+                    format!("battle-link:{id}"),
+                    if has_link {
+                        "仮変更"
+                    } else {
+                        "仮紐付け"
+                    },
+                    false,
+                )
+                .on_click(move |_, _, cx| {
+                    let _ = rio.update(cx, |this, cx| {
+                        this.open_link_editor(
+                            target.clone(),
+                            label.clone(),
+                            HistorySub::Records,
+                            cx,
+                        );
+                    });
+                })
+            };
+            let unlink_btn = has_link.then(|| {
+                let rio = anon.rio.clone();
+                let target = target.clone();
+                compact_button(
+                    theme,
+                    &format!("bt-unlink-{id}"),
+                    format!("battle-unlink:{id}"),
+                    "解除",
+                    false,
+                )
+                .on_click(move |_, _, cx| {
+                    let _ = rio.update(cx, |this, cx| {
+                        this.clear_tentative_link(target.clone(), cx);
+                    });
+                })
+            });
+            let note_btn = {
+                let rio = anon.rio.clone();
+                let target = target.clone();
+                let label = editor_label;
+                compact_button(
+                    theme,
+                    &format!("bt-note-{id}"),
+                    format!("battle-note:{id}"),
+                    if has_note { "メモ編集" } else { "メモ" },
+                    false,
+                )
+                .on_click(move |_, window, cx| {
+                    let _ = rio.update(cx, |this, cx| {
+                        this.open_note_editor(
+                            target.clone(),
+                            label.clone(),
+                            true,
+                            HistorySub::Records,
+                            window,
+                            cx,
+                        );
+                    });
+                })
+            };
+            let action_bar = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(SP_1)
+                .child(link_btn)
+                .children(unlink_btn)
+                .child(note_btn)
+                .into_any_element();
+
+            let rank_swap_text = anon
+                .hint
+                .as_ref()
+                .and_then(|h| h.rank_swap.as_ref())
+                .map(deduction::format_rank_swap);
+            let front_text = anon.hint.as_ref().and_then(|h| {
+                let first = h.front_candidates.first()?;
+                let mut s = candidate_brief(first);
+                if h.front_candidates.len() > 1 {
+                    s.push_str(&format!(" ほか{}件", h.front_candidates.len() - 1));
+                }
+                Some(s)
+            });
+            let has_speculative = has_link || rank_swap_text.is_some() || front_text.is_some();
+
+            let footer_el = (has_speculative || note.is_some()).then(|| {
+                let link_el = anon.linked.map(|(l_shown, l_avatar)| {
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(SP_1)
+                        .child(text("仮:").text_size(FS_CAPTION).text_color(theme.muted))
+                        .child(inline_player(
+                            theme,
+                            &l_shown,
+                            l_avatar,
+                            Some(format!("battle-link-avatar:{id}")),
+                        ))
+                });
+                let hint_text = rank_swap_text.or(front_text).map(|hint_str| {
+                    div()
+                        .truncate()
+                        .text_size(FS_CAPTION)
+                        .text_color(theme.on_surface)
+                        .font_features(theme::tabular())
+                        .child(text(hint_str))
+                });
+                let note_el = note.map(|memo| {
+                    div()
+                        .truncate()
+                        .text_size(FS_CAPTION)
+                        .text_color(theme.muted)
+                        .child(text(format!("メモ: {memo}")))
+                });
+                div()
+                    .debug_selector(move || format!("battle-hint:{id}"))
+                    .flex()
+                    .items_center()
+                    .gap(SP_2)
+                    .h(px(22.))
+                    .overflow_hidden()
+                    .when(has_speculative, |el| {
+                        el.child(speculative_badge(theme, "推定"))
+                    })
+                    .children(link_el)
+                    .children(hint_text)
+                    .children(note_el)
+                    .into_any_element()
+            });
+
+            (Some(action_bar), footer_el)
+        }
+    };
+
     div()
         .id(SharedString::from(format!("battle-{id}")))
         .debug_selector(move || format!("battle:{id}"))
@@ -2276,13 +2554,18 @@ fn battle_row(
         .border_color(theme.border)
         .child(
             div()
-                .text_size(FS_CAPTION)
-                .text_color(theme.muted)
-                .font_features(theme::tabular())
-                .child(text(match &battle.fought {
-                    Some(fought) => view::fought_at(fought),
-                    None => format!("登録 {}", view::kept_at(&battle.seen_at)),
-                })),
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(SP_2)
+                .child(
+                    div()
+                        .text_size(FS_CAPTION)
+                        .text_color(theme.muted)
+                        .font_features(theme::tabular())
+                        .child(text(time_label)),
+                )
+                .children(actions),
         )
         .child(side_line(
             theme,
@@ -2300,6 +2583,7 @@ fn battle_row(
             !battle.attacker_won,
             battle.defense,
         ))
+        .children(footer)
 }
 
 /// The box a tab's content scrolls in.
@@ -2354,8 +2638,8 @@ impl Render for Rio {
             .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &FocusPrev, window, cx| window.focus_prev(cx)))
             .on_action(cx.listener(|this, _: &Escape, _, cx| {
-                // The menu first: it lies over the page.
-                if this.menu.take().is_none() {
+                // The menu first (it lies over the page), then the deduction editor, then settings.
+                if this.menu.take().is_none() && this.deduction_editor.take().is_none() {
                     this.settings_open = false;
                 }
                 cx.notify();

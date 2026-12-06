@@ -13,16 +13,30 @@ use std::{
 use futures::channel::mpsc::UnboundedSender;
 
 use crate::{
+    deduce::{DeductionAnnotations, TargetKey, TimedBattle},
     defense::DefenseBattle,
     live::LiveState,
     settings::Settings,
     sheet::{self, SheetBiasPolicy, StudentResolver},
     source::Source,
-    store::{Amended, Kept, RankingSnapshot, Registered, SheetSyncReport, Store, Who},
+    store::{
+        Amended, Kept, RankingPlayer, RankingSnapshot, Registered, SheetSyncReport, Store, Who,
+    },
     tier::Tier,
     update,
     watch::{self, Choice, Opponent, Status, Update},
 };
+
+/// SQLite-backed deduction context loaded for the UI (previous ranking session, timed
+/// battles, known players for tentative linking, and user memos / tentative links).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeductionData {
+    pub me: Option<i64>,
+    pub previous_ranking: Option<RankingSnapshot>,
+    pub timed_battles: Vec<TimedBattle>,
+    pub annotations: DeductionAnnotations,
+    pub known_players: Vec<RankingPlayer>,
+}
 
 /// Everything the window shows.
 #[derive(Debug, Clone, PartialEq)]
@@ -302,6 +316,53 @@ impl Core {
         let failed = |error: rusqlite::Error| format!("ランキングを読み込めません: {error}");
         let store = Store::open(&self.places.database).map_err(failed)?;
         store.latest_ranking().map_err(failed)
+    }
+
+    /// Loads previous ranking, timed battles, known players, and user deduction annotations.
+    pub fn deduction_data(&self) -> Result<DeductionData, String> {
+        if !self.places.database.exists() {
+            return Ok(DeductionData::default());
+        }
+        let failed = |error: rusqlite::Error| format!("推理データを読み込めません: {error}");
+        let store = Store::open(&self.places.database).map_err(failed)?;
+        Ok(DeductionData {
+            me: store.me().map_err(failed)?,
+            previous_ranking: store.previous_ranking().map_err(failed)?,
+            timed_battles: store.timed_battles().map_err(failed)?,
+            annotations: store.deduction_annotations().map_err(failed)?,
+            known_players: store.known_players().map_err(failed)?,
+        })
+    }
+
+    /// Saves or clears a user memo in `deduction_notes` (never touches `players` / `battles`).
+    pub fn set_deduction_note(&self, target: &TargetKey, note: &str) -> Result<(), String> {
+        let failed = |error: rusqlite::Error| format!("メモを保存できません: {error}");
+        let store = Store::open(&self.places.database).map_err(failed)?;
+        store.set_deduction_note(target, note).map_err(failed)
+    }
+
+    /// Deletes a user memo from `deduction_notes`.
+    pub fn clear_deduction_note(&self, target: &TargetKey) -> Result<(), String> {
+        let failed = |error: rusqlite::Error| format!("メモを削除できません: {error}");
+        let store = Store::open(&self.places.database).map_err(failed)?;
+        store.clear_deduction_note(target).map_err(failed)?;
+        Ok(())
+    }
+
+    /// Saves or updates a reversible tentative player link in `tentative_links`
+    /// (never writes to `players` or `battles`).
+    pub fn set_tentative_link(&self, target: &TargetKey, player_id: i64) -> Result<bool, String> {
+        let failed = |error: rusqlite::Error| format!("仮紐付けを保存できません: {error}");
+        let store = Store::open(&self.places.database).map_err(failed)?;
+        store.set_tentative_link(target, player_id).map_err(failed)
+    }
+
+    /// Removes a tentative player link from `tentative_links`.
+    pub fn clear_tentative_link(&self, target: &TargetKey) -> Result<(), String> {
+        let failed = |error: rusqlite::Error| format!("仮紐付けを解除できません: {error}");
+        let store = Store::open(&self.places.database).map_err(failed)?;
+        store.clear_tentative_link(target).map_err(failed)?;
+        Ok(())
     }
 
     /// Reads a single registered formation by its record id.

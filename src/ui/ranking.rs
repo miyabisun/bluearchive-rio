@@ -13,25 +13,27 @@ use std::{
 use gpui::{
     AnyElement, App, Context, Div, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, RenderImage, Role, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Window, div, img, prelude::FluentBuilder as _,
-    px,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, img,
+    prelude::FluentBuilder as _, px,
 };
 
 use super::{
-    Rio, SMALL, Shown,
+    HistorySub, Rio, SMALL, Shown,
+    deduce::{compact_button, inline_player, speculative_badge},
     icons::{self, rgba_to_render_image},
     name_of, plate_picture, scroll,
     theme::{self, FS_CAPTION, FS_SM, RADIUS_SM, SP_1, SP_2, Theme},
     widgets::{self, text},
 };
 use crate::{
+    deduce::TargetKey,
     ranking::ExposedUnit,
     store::{RankingEntry, RankingPlayer},
     view,
 };
 
 /// Fixed height of one ranking row for virtualized `uniform_list`.
-const RANKING_ROW: Pixels = px(72.);
+const RANKING_ROW: Pixels = px(92.);
 /// Side of a named player's profile icon thumbnail.
 const PROFILE_THUMB: Pixels = px(36.);
 /// Maximum number of decoded named-player profile icons held simultaneously in memory.
@@ -73,7 +75,7 @@ impl ProfileIconCache {
         }
     }
 
-    fn get_or_insert(
+    pub(super) fn get_or_insert(
         &mut self,
         png: &[u8],
         window: &mut Window,
@@ -175,7 +177,12 @@ impl Rio {
     }
 
     /// Renders the ランキング sub-tab under History.
-    pub(super) fn ranking_tab(&mut self, theme: &Theme) -> AnyElement {
+    pub(super) fn ranking_tab(
+        &mut self,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let snapshot = &self.shown.ranking;
         if snapshot.entries.is_empty() {
             let none = "ランキングがまだ記録されていません。ゲームで「戦術対抗戦詳細」の「順位リスト」タブを開いてスクロールすると記録されます。";
@@ -208,10 +215,14 @@ impl Rio {
             .child(text(format!("上位 {observed_count}/100 人を記録済み")))
             .child(text(format!("最終観測 {observed_at}")));
 
+        let editor = self.deduction_editor_panel(theme, HistorySub::Ranking, window, cx);
+
         let shown = Arc::clone(&self.shown);
         let names = Rc::clone(&self.names);
         let plates = Rc::clone(&self.plates);
         let profile_icons = Rc::clone(&self.profile_icons);
+        let annotations = Rc::new(self.deduction.annotations.clone());
+        let rio = cx.weak_entity();
         let list = gpui::uniform_list(
             "ranking-list",
             shown.ranking.entries.len(),
@@ -250,7 +261,41 @@ impl Rio {
                                 (name_shown, thumb)
                             }
                         };
-                        ranking_row(&theme, &names, entry, &player_shown, avatar)
+                        let target_key = match &entry.player {
+                            Some(p) => TargetKey::Player(p.id),
+                            None => TargetKey::RankingRow {
+                                session_id: entry.session_id,
+                                rank: entry.rank,
+                            },
+                        };
+                        let note = annotations.note(&target_key).map(str::to_owned);
+                        let linked = if entry.player.is_none() {
+                            annotations.link(&target_key).map(|lp| {
+                                let l_shown = match &lp.name {
+                                    Some(n) => Shown::Named(n.clone()),
+                                    None => match plate_cache
+                                        .get_or_insert(&lp.plate, &theme, window, cx)
+                                    {
+                                        Some((pic, w)) => Shown::Drawn(pic, w, lp.id),
+                                        None => Shown::Named(format!("プレイヤー#{}", lp.id)),
+                                    },
+                                };
+                                let l_avatar = lp
+                                    .icon
+                                    .as_deref()
+                                    .and_then(|png| icon_cache.get_or_insert(png, window, cx));
+                                (l_shown, l_avatar)
+                            })
+                        } else {
+                            None
+                        };
+                        let ann = RowAnnotation {
+                            target_key,
+                            note,
+                            linked,
+                            rio: rio.clone(),
+                        };
+                        ranking_row(&theme, &names, entry, &player_shown, avatar, ann)
                     })
                     .collect()
             },
@@ -264,18 +309,29 @@ impl Rio {
             .flex_1()
             .min_h_0()
             .child(summary)
+            .children(editor)
             .child(list)
             .into_any_element()
     }
 }
 
-/// Renders one row in the top-100 ranking list.
+/// User memo, tentative link, and action handle attached to one rendered ranking row.
+struct RowAnnotation {
+    target_key: TargetKey,
+    note: Option<String>,
+    linked: Option<(Shown, Option<Arc<RenderImage>>)>,
+    rio: WeakEntity<Rio>,
+}
+
+/// Renders one row in the top-100 ranking list, with reversible memo and tentative-link
+/// badges and controls on the bottom strip.
 fn ranking_row(
     theme: &Theme,
     names: &HashMap<i64, String>,
     entry: &RankingEntry,
     player: &Shown,
     avatar: Option<Arc<RenderImage>>,
+    ann: RowAnnotation,
 ) -> Stateful<Div> {
     let (delta_text, tone) = delta_label(entry);
     let delta_color = match tone {
@@ -416,6 +472,133 @@ fn ranking_row(
         entry.rank
     );
     let rank = entry.rank;
+    let is_anon = entry.player.is_none();
+    let editor_label = format!("{rank}位 {who_label}");
+    let has_link = ann.linked.is_some();
+    let has_note = ann.note.is_some();
+
+    let linked_badge = ann.linked.map(|(l_shown, l_avatar)| {
+        div()
+            .flex()
+            .items_center()
+            .gap(SP_1)
+            .min_w_0()
+            .child(speculative_badge(theme, "推定"))
+            .child(text("仮:").text_size(FS_CAPTION).text_color(theme.muted))
+            .child(inline_player(
+                theme,
+                &l_shown,
+                l_avatar,
+                Some(format!("ranking-link-avatar:{rank}")),
+            ))
+    });
+    let note_badge = ann.note.map(|note| {
+        div()
+            .truncate()
+            .text_size(FS_CAPTION)
+            .text_color(theme.muted)
+            .child(text(format!("メモ: {note}")))
+    });
+
+    let link_btn = is_anon.then(|| {
+        let rio = ann.rio.clone();
+        let target = ann.target_key.clone();
+        let label = editor_label.clone();
+        compact_button(
+            theme,
+            &format!("rk-link-{rank}"),
+            format!("ranking-link:{rank}"),
+            if has_link {
+                "仮変更"
+            } else {
+                "仮紐付け"
+            },
+            false,
+        )
+        .on_click(move |_, _, cx| {
+            let _ = rio.update(cx, |this, cx| {
+                this.open_link_editor(target.clone(), label.clone(), HistorySub::Ranking, cx);
+            });
+        })
+    });
+    let unlink_btn = (is_anon && has_link).then(|| {
+        let rio = ann.rio.clone();
+        let target = ann.target_key.clone();
+        compact_button(
+            theme,
+            &format!("rk-unlink-{rank}"),
+            format!("ranking-unlink:{rank}"),
+            "解除",
+            false,
+        )
+        .on_click(move |_, _, cx| {
+            let _ = rio.update(cx, |this, cx| {
+                this.clear_tentative_link(target.clone(), cx);
+            });
+        })
+    });
+    let note_btn = {
+        let rio = ann.rio;
+        let target = ann.target_key;
+        let label = editor_label;
+        compact_button(
+            theme,
+            &format!("rk-note-{rank}"),
+            format!("ranking-note:{rank}"),
+            if has_note { "メモ編集" } else { "メモ" },
+            false,
+        )
+        .on_click(move |_, window, cx| {
+            let _ = rio.update(cx, |this, cx| {
+                this.open_note_editor(
+                    target.clone(),
+                    label.clone(),
+                    is_anon,
+                    HistorySub::Ranking,
+                    window,
+                    cx,
+                );
+            });
+        })
+    };
+
+    let main_line = div()
+        .flex()
+        .items_center()
+        .gap(SP_2)
+        .w_full()
+        .child(rank_col)
+        .child(player_col)
+        .child(units_col);
+
+    let bottom_strip = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(SP_2)
+        .w_full()
+        .h(px(24.))
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap(SP_2)
+                .overflow_hidden()
+                .children(linked_badge)
+                .children(note_badge),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(SP_1)
+                .children(link_btn)
+                .children(unlink_btn)
+                .child(note_btn),
+        );
 
     div()
         .id(SharedString::from(format!("ranking-row-{rank}")))
@@ -423,15 +606,15 @@ fn ranking_row(
         .role(Role::ListItem)
         .aria_label(aria)
         .flex()
-        .items_center()
+        .flex_col()
+        .justify_center()
         .h(RANKING_ROW)
-        .gap(SP_2)
+        .gap(px(2.))
         .px(SP_1)
         .border_b_1()
         .border_color(theme.border)
-        .child(rank_col)
-        .child(player_col)
-        .child(units_col)
+        .child(main_line)
+        .child(bottom_strip)
 }
 
 /// Renders one exposed student icon (D1 / SP1 / SP2) with its confirmed star/weapon caption.
