@@ -211,6 +211,31 @@ fn client_rgb(
     rgb
 }
 
+/// Tracks undelivered GPU pixel changes across `try_send` backpressure so a dropped
+/// `FrameEvent::Changed` is retried as `Changed` on the next static frame.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ChangeDelivery {
+    pending: bool,
+}
+
+impl ChangeDelivery {
+    /// Records whether the latest GPU diff detected pixel changes and returns whether the
+    /// outgoing event must be `FrameEvent::Changed`.
+    fn note_diff(&mut self, diff_changed: bool) -> bool {
+        if diff_changed {
+            self.pending = true;
+        }
+        self.pending
+    }
+
+    /// Clears the pending flag once a `FrameEvent::Changed` is accepted by the channel.
+    fn note_send(&mut self, sent_changed: bool, delivered: bool) {
+        if sent_changed && delivered {
+            self.pending = false;
+        }
+    }
+}
+
 struct Capture {
     frames: SyncSender<FrameEvent>,
     /// The game's window handle.
@@ -218,6 +243,7 @@ struct Capture {
     reader: Arc<Reader>,
     latest: LatestFrame,
     gpu_disabled: bool,
+    delivery: ChangeDelivery,
     taken: Option<Instant>,
 }
 
@@ -227,12 +253,16 @@ impl GraphicsCaptureApiHandler for Capture {
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
         let (frames, window, reader, latest) = ctx.flags;
+        // Clear any leftover resident frame from a prior session so the first captured frame
+        // always diffs as changed and arms delivery.
+        latest.clear();
         Ok(Self {
             frames,
             window,
             reader,
             latest,
             gpu_disabled: false,
+            delivery: ChangeDelivery::default(),
             taken: None,
         })
     }
@@ -276,8 +306,9 @@ impl GraphicsCaptureApiHandler for Capture {
                 engine.ingest_texture(tex, (left, top, w, h))
             })();
             match gpu_outcome {
-                Ok(changed) => {
+                Ok(diff_changed) => {
                     drop(guard);
+                    let changed = self.delivery.note_diff(diff_changed);
                     let event = if changed {
                         FrameEvent::Changed {
                             origin,
@@ -291,12 +322,14 @@ impl GraphicsCaptureApiHandler for Capture {
                             size: (w, h),
                         }
                     };
-                    let _ = self.frames.try_send(event);
+                    let delivered = self.frames.try_send(event).is_ok();
+                    self.delivery.note_send(changed, delivered);
                     return Ok(());
                 }
                 Err(_) => {
                     *guard = None;
                     self.gpu_disabled = true;
+                    self.delivery = ChangeDelivery::default();
                 }
             }
         }
@@ -488,5 +521,88 @@ mod tests {
         assert_eq!(latest.dimensions(), None);
         assert_eq!(latest.snapshot_rgb().unwrap(), None);
         assert_eq!(latest.snapshot_rgba().unwrap(), None);
+    }
+
+    #[test]
+    fn dropped_changed_frame_is_retried_as_changed_on_subsequent_static_frames() {
+        let mut delivery = super::ChangeDelivery::default();
+        assert!(
+            !delivery.note_diff(false),
+            "initial static frame stays unchanged"
+        );
+        delivery.note_send(false, true);
+
+        // GPU detected a change, but sync_channel(1) was full so try_send failed.
+        assert!(delivery.note_diff(true));
+        delivery.note_send(true, false);
+
+        // Next frame is static on GPU, yet must still be emitted as Changed until delivered.
+        assert!(
+            delivery.note_diff(false),
+            "retry change on first static frame"
+        );
+        delivery.note_send(true, false);
+        assert!(
+            delivery.note_diff(false),
+            "keep retrying while channel stays full"
+        );
+        delivery.note_send(true, true);
+
+        // Once delivered, subsequent static frames go back to Unchanged.
+        assert!(
+            !delivery.note_diff(false),
+            "static frame after delivery is unchanged"
+        );
+        delivery.note_send(false, false);
+        assert!(
+            !delivery.note_diff(false),
+            "dropped unchanged does not arm pending change"
+        );
+    }
+
+    #[test]
+    fn pending_change_delivers_over_full_sync_channel_once_drained() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut delivery = super::ChangeDelivery::default();
+        let mut emit = |diff_changed: bool| {
+            let changed = delivery.note_diff(diff_changed);
+            let event = if changed {
+                super::FrameEvent::Changed {
+                    origin: None,
+                    in_front: true,
+                    size: (1920, 1080),
+                }
+            } else {
+                super::FrameEvent::Unchanged {
+                    origin: None,
+                    in_front: true,
+                    size: (1920, 1080),
+                }
+            };
+            let delivered = tx.try_send(event).is_ok();
+            delivery.note_send(changed, delivered);
+        };
+
+        // Occupy the single channel slot with an Unchanged event.
+        emit(false);
+        // Screen transitions while channel is full -> try_send fails, pending stays armed.
+        emit(true);
+        // Watch thread drains the old Unchanged event.
+        assert!(matches!(
+            rx.recv().unwrap(),
+            super::FrameEvent::Unchanged { .. }
+        ));
+        // Next capture frame is static, so GPU diff is false, but ChangeDelivery emits Changed.
+        emit(false);
+        assert!(matches!(
+            rx.recv().unwrap(),
+            super::FrameEvent::Changed { .. }
+        ));
+        // Following static frame is Unchanged again.
+        emit(false);
+        assert!(matches!(
+            rx.recv().unwrap(),
+            super::FrameEvent::Unchanged { .. }
+        ));
     }
 }

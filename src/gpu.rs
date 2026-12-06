@@ -26,12 +26,13 @@ use windows::{
                 D3D11_UAV_DIMENSION_BUFFER, D3D11_UNORDERED_ACCESS_VIEW_DESC, D3D11_USAGE_DEFAULT,
                 D3D11_USAGE_DYNAMIC, D3D11_USAGE_IMMUTABLE, D3D11_USAGE_STAGING, D3D11CreateDevice,
                 ID3D11Buffer, ID3D11ComputeShader, ID3D11Device, ID3D11DeviceContext,
-                ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView,
+                ID3D11Multithread, ID3D11ShaderResourceView, ID3D11Texture2D,
+                ID3D11UnorderedAccessView,
             },
             Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC},
         },
     },
-    core::PCSTR,
+    core::{Interface, PCSTR},
 };
 
 use crate::{
@@ -316,8 +317,8 @@ pub struct GpuEngine {
     upload_rgba: Vec<u8>,
 }
 
-// SAFETY: `ID3D11Device` is free-threaded and all `ID3D11DeviceContext` calls are externally
-// synchronized by `&mut self` (or a `Mutex<GpuEngine>`).
+// SAFETY: `ID3D11Device` is free-threaded, `ID3D11Multithread` protection is enabled on the
+// immediate context, and all `GpuEngine` methods require `&mut self` (or a `Mutex<GpuEngine>`).
 unsafe impl Send for GpuEngine {}
 
 fn compile_cs(device: &ID3D11Device, source: &str) -> Result<ID3D11ComputeShader, String> {
@@ -664,6 +665,16 @@ impl GpuEngine {
         main: &SquadBank,
         support: &SquadBank,
     ) -> Result<Self, String> {
+        // Protect the shared immediate context against concurrent calls from `windows-capture`,
+        // the watch thread, and on-demand readback callers.
+        if let Ok(multithread) = context.cast::<ID3D11Multithread>() {
+            // SAFETY: `multithread` is a valid COM interface queried from `context`.
+            // The return value is the previous protection state, which we do not need.
+            unsafe {
+                let _ = multithread.SetMultithreadProtected(true);
+            }
+        }
+
         let diff_cs = compile_cs(&device, DIFF_HLSL)?;
         let extract_cs = compile_cs(&device, EXTRACT_HLSL)?;
         let match_cs = compile_cs(&device, MATCH_HLSL)?;
@@ -1750,5 +1761,22 @@ mod tests {
             let gpu_team = sight.read_gpu(&reader, &mut gpu).map(|(t, _)| t);
             assert_eq!(gpu_team, reader.standby(&frame));
         }
+    }
+
+    #[test]
+    fn gpu_engine_enables_d3d11_multithread_protection() {
+        use windows::{Win32::Graphics::Direct3D11::ID3D11Multithread, core::Interface};
+
+        let reader = Reader::new();
+        let Ok(gpu) = reader.gpu() else {
+            return;
+        };
+        let mt = gpu
+            .context
+            .cast::<ID3D11Multithread>()
+            .expect("ID3D11DeviceContext supports ID3D11Multithread");
+        // SAFETY: `mt` is a valid COM interface queried from `gpu.context`.
+        let protected = unsafe { mt.GetMultithreadProtected() }.as_bool();
+        assert!(protected, "D3D11 multithread protection must be enabled");
     }
 }

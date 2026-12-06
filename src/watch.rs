@@ -412,6 +412,33 @@ pub fn latest_frame() -> Option<crate::capture::LatestFrame> {
 #[cfg(windows)]
 static LATEST_FRAME: Mutex<Option<crate::capture::LatestFrame>> = Mutex::new(None);
 
+/// Tracks whether the cached `ReadScreen` may be stale after frames were dropped while
+/// paused or timed out so the next valid `Unchanged` frame forces a GPU re-inspection.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct FrameResync {
+    needed: bool,
+}
+
+#[cfg(any(windows, test))]
+impl FrameResync {
+    /// Marks the cached screen as potentially stale after a pause, timeout, or window change.
+    fn mark_stale(&mut self) {
+        self.needed = true;
+    }
+
+    /// Returns whether an incoming GPU frame must be inspected, either because its pixels
+    /// changed or because a resync is pending after resuming from pause/timeout.
+    fn should_inspect(&self, frame_changed: bool) -> bool {
+        frame_changed || self.needed
+    }
+
+    /// Clears the pending resync once a fresh inspection has succeeded.
+    fn mark_synced(&mut self) {
+        self.needed = false;
+    }
+}
+
 /// Starts reading the game, the records kept in the database at `database`. `paused` stops
 /// the reading while it is set; `chosen` is what the user chose in the window, marked over
 /// the game; what is found goes to `report` with the status then.
@@ -625,6 +652,7 @@ fn run(
     // Cached screen state reused across static (GPU diff == 0) frames.
     let mut last_read = ReadScreen::Other;
     let mut last_list_marks: Option<Vec<Mark>> = None;
+    let mut resync = FrameResync::default();
 
     let latest = LatestFrame::new();
     *LATEST_FRAME.lock().unwrap_or_else(PoisonError::into_inner) = Some(latest.clone());
@@ -649,13 +677,17 @@ fn run(
                 Seen::Failed(message) => {
                     Some(format!("ゲームのウィンドウを取り込めません: {message}"))
                 }
-                Seen::Found | Seen::Gone => None,
+                Seen::Found | Seen::Gone => {
+                    resync.mark_stale();
+                    None
+                }
             };
         }
         let event = match frames.recv_timeout(Duration::from_secs(1)) {
             Ok(event) if !paused.load(Ordering::Relaxed) => event,
             // Paused, or no frame for a while (no window, or one hidden): nothing to lie over.
             Ok(_) | Err(RecvTimeoutError::Timeout) => {
+                resync.mark_stale();
                 if let Some(overlay) = &mut overlay {
                     overlay.hide();
                 }
@@ -675,25 +707,35 @@ fn run(
                 origin,
                 in_front,
                 size,
-            } => {
-                let tops = listing.tops().to_vec();
-                let read = latest
-                    .with_engine(|gpu| inspect_gpu(&reader, &mut standing, gpu, &tops))
-                    .unwrap_or(ReadScreen::Other);
-                last_read = read;
-                last_list_marks = None;
-                (origin, in_front, size, true)
             }
-            FrameEvent::Unchanged {
+            | FrameEvent::Unchanged {
                 origin,
                 in_front,
                 size,
-            } => (origin, in_front, size, false),
+            } => {
+                let is_changed = matches!(event, FrameEvent::Changed { .. });
+                if resync.should_inspect(is_changed) {
+                    let tops = listing.tops().to_vec();
+                    if let Some(read) =
+                        latest.with_engine(|gpu| inspect_gpu(&reader, &mut standing, gpu, &tops))
+                    {
+                        last_read = read;
+                        resync.mark_synced();
+                    } else {
+                        last_read = ReadScreen::Other;
+                    }
+                    last_list_marks = None;
+                    (origin, in_front, size, true)
+                } else {
+                    (origin, in_front, size, false)
+                }
+            }
             FrameEvent::Cpu(shot) => {
                 let size = shot.image.dimensions();
                 let tops = listing.tops().to_vec();
                 last_read = inspect_cpu(&reader, &mut standing, &shot.image, &tops);
                 last_list_marks = None;
+                resync.mark_synced();
                 (shot.origin, shot.in_front, size, true)
             }
         };
@@ -1525,5 +1567,38 @@ mod tests {
             scroll.chain([275.0, 275.0]),
         );
         assert_eq!(runs(&store), [fights(&store, &THRICE)]);
+    }
+
+    #[test]
+    fn resync_triggers_inspection_on_first_unchanged_frame_after_pause_or_timeout() {
+        let mut resync = super::FrameResync::default();
+        assert!(
+            !resync.should_inspect(false),
+            "static frame skips inspect initially"
+        );
+        assert!(resync.should_inspect(true), "changed frame always inspects");
+
+        // Pause or timeout drops events, marking cached screen state stale.
+        resync.mark_stale();
+        assert!(
+            resync.should_inspect(false),
+            "first unchanged frame after resume must inspect GPU"
+        );
+        // Remains armed until an inspection actually succeeds.
+        assert!(
+            resync.should_inspect(false),
+            "stays armed until mark_synced is called"
+        );
+        resync.mark_synced();
+        assert!(
+            !resync.should_inspect(false),
+            "subsequent unchanged frames return to fast skip"
+        );
+
+        // Resuming on a Changed frame also clears the resync flag once synced.
+        resync.mark_stale();
+        assert!(resync.should_inspect(true));
+        resync.mark_synced();
+        assert!(!resync.should_inspect(false));
     }
 }
