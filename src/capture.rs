@@ -478,30 +478,81 @@ fn client_rgb(
     rgb
 }
 
+/// Shared GPU fallback state between the WGC capture callback and the watch thread.
+/// Keeps the hot path lock-free (`AtomicBool`) while preserving the first error reason
+/// whenever GPU capture or compute falls back to CPU.
+#[derive(Clone, Default)]
+pub struct GpuFallbackState {
+    disabled: Arc<AtomicBool>,
+    reason: Arc<Mutex<Option<String>>>,
+}
+
+impl GpuFallbackState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns whether GPU capture/compute has been disabled in favor of CPU fallback.
+    pub fn is_disabled(&self) -> bool {
+        self.disabled.load(Ordering::Relaxed)
+    }
+
+    /// Disables GPU capture/compute and records the first failure reason. Returns `true`
+    /// if this call triggered the transition from GPU to CPU.
+    pub fn disable(&self, reason: impl Into<String>) -> bool {
+        let was_disabled = self.disabled.swap(true, Ordering::Relaxed);
+        let mut slot = self.reason.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(reason.into());
+        }
+        !was_disabled
+    }
+
+    /// Re-enables GPU capture/compute when a fresh game capture session starts.
+    pub fn reset(&self) {
+        self.disabled.store(false, Ordering::Relaxed);
+        *self.reason.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Returns the recorded fallback reason, if GPU was disabled.
+    pub fn reason(&self) -> Option<String> {
+        self.reason
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
 struct Capture {
     frames: FrameSender<FrameEvent>,
     /// The game's window handle.
     window: isize,
     latest: LatestFrame,
-    gpu_disabled: Arc<AtomicBool>,
+    gpu_fallback: GpuFallbackState,
     multithread_device: Option<ID3D11Device>,
     pace: PaceGuard,
 }
 
 impl GraphicsCaptureApiHandler for Capture {
-    type Flags = (FrameSender<FrameEvent>, isize, LatestFrame, Arc<AtomicBool>);
+    type Flags = (
+        FrameSender<FrameEvent>,
+        isize,
+        LatestFrame,
+        GpuFallbackState,
+    );
     type Error = CaptureError;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        let (frames, window, latest, gpu_disabled) = ctx.flags;
-        // Clear any leftover resident frame from a prior session.
+        let (frames, window, latest, gpu_fallback) = ctx.flags;
+        // Clear any leftover resident frame and prior session fallback state.
         latest.clear();
+        gpu_fallback.reset();
         let _ = frames.clear_pending();
         Ok(Self {
             frames,
             window,
             latest,
-            gpu_disabled,
+            gpu_fallback,
             multithread_device: None,
             pace: PaceGuard::default(),
         })
@@ -527,7 +578,7 @@ impl GraphicsCaptureApiHandler for Capture {
         let origin = client.map(|(_, origin)| origin);
         let front = in_front(self.window);
 
-        if !self.gpu_disabled.load(Ordering::Relaxed) {
+        if !self.gpu_fallback.is_disabled() {
             // GPU-only client crop copy: zero diff_cs dispatch and zero Map(D3D11_MAP_READ)
             // in the WGC callback so capture stays completely non-stalling at 60fps.
             let gpu_outcome: Result<Arc<GpuTex>, String> = (|| {
@@ -562,9 +613,10 @@ impl GraphicsCaptureApiHandler for Capture {
                     self.pace.note_captured(now);
                     return Ok(());
                 }
-                Err(_) => {
+                Err(err) => {
                     self.latest.clear();
-                    self.gpu_disabled.store(true, Ordering::Relaxed);
+                    self.gpu_fallback
+                        .disable(format!("capture gpu copy failed: {err}"));
                 }
             }
         }
@@ -638,7 +690,7 @@ fn capture(
     window: Window,
     frames: FrameSender<FrameEvent>,
     latest: LatestFrame,
-    gpu_disabled: Arc<AtomicBool>,
+    gpu_fallback: GpuFallbackState,
 ) -> Result<CaptureControl<Capture, CaptureError>, String> {
     let settings = Settings::new(
         window,
@@ -648,7 +700,7 @@ fn capture(
         MinimumUpdateIntervalSettings::Custom(MIN_UPDATE_INTERVAL),
         DirtyRegionSettings::Default,
         ColorFormat::Rgba8,
-        (frames, window.as_raw_hwnd() as isize, latest, gpu_disabled),
+        (frames, window.as_raw_hwnd() as isize, latest, gpu_fallback),
     );
     Capture::start_free_threaded(settings).map_err(|err| err.to_string())
 }
@@ -686,7 +738,7 @@ fn run_at_full_speed() {
 /// on-demand MCP screenshot readback.
 pub fn frames(
     latest: LatestFrame,
-    gpu_disabled: Arc<AtomicBool>,
+    gpu_fallback: GpuFallbackState,
     tell: impl Fn(Seen) + Send + 'static,
 ) -> FrameReceiver<FrameEvent> {
     let (sender, receiver) = frame_slot();
@@ -709,12 +761,7 @@ pub fn frames(
             if session.is_none()
                 && let Some(window) = game_window()
             {
-                match capture(
-                    window,
-                    sender.clone(),
-                    latest.clone(),
-                    Arc::clone(&gpu_disabled),
-                ) {
+                match capture(window, sender.clone(), latest.clone(), gpu_fallback.clone()) {
                     Ok(control) => {
                         session = Some((window, control));
                         failed = false;
@@ -839,5 +886,35 @@ mod tests {
         // High-refresh burst 5ms later is capped.
         let burst = start + Duration::from_millis(157);
         assert!(!pace.due(burst, SOFTWARE_PACE_GUARD));
+    }
+
+    #[test]
+    fn gpu_fallback_state_records_first_reason_and_resets_cleanly() {
+        let state = super::GpuFallbackState::new();
+        assert!(!state.is_disabled());
+        assert_eq!(state.reason(), None);
+
+        assert!(
+            state.disable("capture gpu copy failed: device removed"),
+            "first disable reports transition"
+        );
+        assert!(state.is_disabled());
+        assert_eq!(
+            state.reason().as_deref(),
+            Some("capture gpu copy failed: device removed")
+        );
+
+        assert!(
+            !state.disable("secondary error"),
+            "subsequent disable preserves initial reason"
+        );
+        assert_eq!(
+            state.reason().as_deref(),
+            Some("capture gpu copy failed: device removed")
+        );
+
+        state.reset();
+        assert!(!state.is_disabled());
+        assert_eq!(state.reason(), None);
     }
 }

@@ -580,6 +580,38 @@ pub enum ReadScreen {
     Other,
 }
 
+/// Measured-screen areas compared by GPU `diff_cs` while `last_read` is displayed.
+/// Modal dialogs restrict diffing to their interior so outer lobby animations and the
+/// battle-history countdown timer do not trigger false diffs. Returns an empty slice for
+/// `ReadScreen::Other` so full-frame diffing catches any screen transition or fade-in.
+pub fn diff_areas_for_screen(last_read: &ReadScreen) -> &'static [(f32, f32, f32, f32)] {
+    use crate::{history, list, opponent, standby};
+
+    const LIST_AREAS: [history::Area; 2] = [list::TITLE, list::BAND];
+    const RECORD_AREAS: [history::Area; 2] = [history::TITLE, (90.0, 300.0, 2280.0, 1090.0)];
+    const OPPONENT_AREAS: [history::Area; 2] = [opponent::TITLE, (470.0, 320.0, 1720.0, 550.0)];
+    const FORMATION_AREAS: [history::Area; 3] = [
+        opponent::TITLE,
+        (1035.0, 255.0, 2280.0, 965.0),
+        (65.0, 805.0, 1225.0, 1205.0),
+    ];
+    const STANDBY_AREAS: [history::Area; 4] = [
+        standby::TITLE,
+        standby::TURN,
+        (425.0, 960.0, 1960.0, 1052.0),
+        (852.0, 1203.0, 1736.0, 1295.0),
+    ];
+
+    match last_read {
+        ReadScreen::List { .. } => &LIST_AREAS,
+        ReadScreen::Record { .. } => &RECORD_AREAS,
+        ReadScreen::Opponent { .. } => &OPPONENT_AREAS,
+        ReadScreen::Formation(_) => &FORMATION_AREAS,
+        ReadScreen::Standby { .. } => &STANDBY_AREAS,
+        ReadScreen::Other => &[],
+    }
+}
+
 /// Classifies and reads a GPU-resident frame using batched Phase 1 title readback
 /// (1 GPU sync for all screen titles) and batched Phase 2 screen reading (at most 1 GPU
 /// sync for the entire battle-history list rectangle, totaling <= 2 GPU syncs on `list`).
@@ -707,7 +739,7 @@ fn run(
 
     use crate::{
         aoi,
-        capture::{self, FrameEvent, LatestFrame, Seen},
+        capture::{self, FrameEvent, GpuFallbackState, LatestFrame, Seen},
         gpu::GpuEngine,
         guide::{self, Visit, Words},
         history::{self, Battle, Steady},
@@ -802,9 +834,14 @@ fn run(
     // The attack screen, from frame to frame.
     let mut standing = Standing::default();
 
+    /// Minimum interval between periodic frame/diff/inspect cadence lines in `list-trail.log`.
+    const STATS_TRAIL_INTERVAL: Duration = Duration::from_secs(10);
+
     // Watch-thread-exclusive GPU compute engine (never shared under a mutex with WGC).
     let mut gpu: Option<GpuEngine> = None;
-    let gpu_disabled = Arc::new(AtomicBool::new(false));
+    let gpu_fallback = GpuFallbackState::new();
+    let mut logged_cpu_fallback: Option<String> = None;
+    let mut last_stats_trail: Option<Instant> = None;
 
     // Cached screen state reused across static (GPU diff == 0) frames.
     let mut last_read = ReadScreen::Other;
@@ -817,7 +854,7 @@ fn run(
     live.attach_gpu_frame(latest.clone());
 
     let (seen, window) = channel();
-    let frames = capture::frames(latest.clone(), Arc::clone(&gpu_disabled), move |what| {
+    let frames = capture::frames(latest.clone(), gpu_fallback.clone(), move |what| {
         let _ = seen.send(what);
     });
     let (mut status, mut trouble) = (Status::NoGame, None);
@@ -840,11 +877,14 @@ fn run(
                 }
                 Seen::Found => {
                     resync.mark_stale();
+                    logged_cpu_fallback = None;
                     live.note_window_found();
                     None
                 }
                 Seen::Gone => {
                     resync.mark_stale();
+                    logged_cpu_fallback = None;
+                    last_stats_trail = None;
                     if let Some(mut engine) = gpu.take() {
                         engine.clear_frame();
                     }
@@ -914,7 +954,8 @@ fn run(
         };
         idle_trim.note_active();
         let now = Instant::now();
-        let (origin, in_front, size, frame_changed, backend) = match event {
+        let (origin, in_front, size, frame_changed, diff_changed, inspected, backend) = match event
+        {
             FrameEvent::Gpu {
                 origin,
                 in_front,
@@ -923,21 +964,45 @@ fn run(
             } => {
                 let tex = frame.into_inner();
                 let needs_init = gpu.as_ref().is_none_or(|e| !e.same_device(&tex.device));
+                let mut init_err: Option<String> = None;
                 if needs_init {
                     match reader.gpu_on_device(tex.device.clone(), tex.context.clone()) {
                         Ok(engine) => {
+                            let adapter = engine.adapter_name().map(str::to_owned);
+                            live.set_gpu_backend_info(adapter.clone(), None);
+                            trail.note(
+                                clock(),
+                                format!(
+                                    "backend: gpu; adapter {}",
+                                    adapter.as_deref().unwrap_or("unknown")
+                                ),
+                            );
+                            logged_cpu_fallback = None;
                             gpu = Some(engine);
                             resync.mark_stale();
                         }
-                        Err(_) => {
+                        Err(err) => {
+                            let reason = format!("gpu init failed: {err}");
+                            let adapter = crate::gpu::adapter_name(&tex.device);
                             gpu = None;
-                            gpu_disabled.store(true, Ordering::Relaxed);
+                            gpu_fallback.disable(reason.clone());
+                            live.set_gpu_backend_info(adapter.clone(), Some(reason.clone()));
+                            trail.note(
+                                clock(),
+                                format!(
+                                    "backend: cpu; adapter {}; fallback {reason}",
+                                    adapter.as_deref().unwrap_or("unknown")
+                                ),
+                            );
+                            logged_cpu_fallback = Some(reason.clone());
+                            init_err = Some(reason);
                         }
                     }
                 }
+                let diff_areas = diff_areas_for_screen(&last_read);
                 let diff_outcome = gpu
                     .as_mut()
-                    .map(|engine| engine.accept_incoming(Arc::clone(&tex)));
+                    .map(|engine| engine.accept_incoming_in_areas(Arc::clone(&tex), diff_areas));
                 match diff_outcome {
                     Some(Ok((diff_changed, prev))) => {
                         if let Some(prev) = prev {
@@ -949,14 +1014,44 @@ fn run(
                             last_read = inspect_gpu(&reader, &mut standing, engine, &tops);
                             resync.mark_synced();
                             last_list_marks = None;
-                            (origin, in_front, size, true, CaptureBackend::Gpu)
+                            (
+                                origin,
+                                in_front,
+                                size,
+                                true,
+                                diff_changed,
+                                true,
+                                CaptureBackend::Gpu,
+                            )
                         } else {
-                            (origin, in_front, size, false, CaptureBackend::Gpu)
+                            (
+                                origin,
+                                in_front,
+                                size,
+                                false,
+                                false,
+                                false,
+                                CaptureBackend::Gpu,
+                            )
                         }
                     }
-                    Some(Err(_)) | None => {
+                    Some(Err(err)) => {
+                        let reason = format!("gpu diff failed: {err}");
+                        let adapter = gpu
+                            .as_ref()
+                            .and_then(|e| e.adapter_name().map(str::to_owned))
+                            .or_else(|| crate::gpu::adapter_name(&tex.device));
                         gpu = None;
-                        gpu_disabled.store(true, Ordering::Relaxed);
+                        gpu_fallback.disable(reason.clone());
+                        live.set_gpu_backend_info(adapter.clone(), Some(reason.clone()));
+                        trail.note(
+                            clock(),
+                            format!(
+                                "backend: cpu; adapter {}; fallback {reason}",
+                                adapter.as_deref().unwrap_or("unknown")
+                            ),
+                        );
+                        logged_cpu_fallback = Some(reason);
                         if let Ok(img) = tex.readback_full_rgb() {
                             let frame = Arc::new(img);
                             live.set_cpu_frame(Some(Arc::clone(&frame)));
@@ -965,16 +1060,88 @@ fn run(
                             last_read = inspect_cpu(&reader, &mut standing, &frame, &tops);
                             last_list_marks = None;
                             resync.mark_synced();
-                            (origin, in_front, size, true, CaptureBackend::Cpu)
+                            (
+                                origin,
+                                in_front,
+                                size,
+                                true,
+                                true,
+                                true,
+                                CaptureBackend::Cpu,
+                            )
                         } else {
                             last_read = ReadScreen::Other;
                             last_list_marks = None;
-                            (origin, in_front, size, false, CaptureBackend::Cpu)
+                            (
+                                origin,
+                                in_front,
+                                size,
+                                false,
+                                false,
+                                false,
+                                CaptureBackend::Cpu,
+                            )
+                        }
+                    }
+                    None => {
+                        let reason = init_err
+                            .or_else(|| gpu_fallback.reason())
+                            .unwrap_or_else(|| "gpu engine unavailable".to_owned());
+                        if logged_cpu_fallback.as_deref() != Some(reason.as_str()) {
+                            let adapter = crate::gpu::adapter_name(&tex.device);
+                            gpu_fallback.disable(reason.clone());
+                            live.set_gpu_backend_info(adapter.clone(), Some(reason.clone()));
+                            trail.note(
+                                clock(),
+                                format!(
+                                    "backend: cpu; adapter {}; fallback {reason}",
+                                    adapter.as_deref().unwrap_or("unknown")
+                                ),
+                            );
+                            logged_cpu_fallback = Some(reason);
+                        }
+                        if let Ok(img) = tex.readback_full_rgb() {
+                            let frame = Arc::new(img);
+                            live.set_cpu_frame(Some(Arc::clone(&frame)));
+                            let size = frame.dimensions();
+                            let tops = listing.tops().to_vec();
+                            last_read = inspect_cpu(&reader, &mut standing, &frame, &tops);
+                            last_list_marks = None;
+                            resync.mark_synced();
+                            (
+                                origin,
+                                in_front,
+                                size,
+                                true,
+                                true,
+                                true,
+                                CaptureBackend::Cpu,
+                            )
+                        } else {
+                            last_read = ReadScreen::Other;
+                            last_list_marks = None;
+                            (
+                                origin,
+                                in_front,
+                                size,
+                                false,
+                                false,
+                                false,
+                                CaptureBackend::Cpu,
+                            )
                         }
                     }
                 }
             }
             FrameEvent::Cpu(shot) => {
+                let reason = gpu_fallback
+                    .reason()
+                    .unwrap_or_else(|| "gpu capture unavailable".to_owned());
+                if logged_cpu_fallback.as_deref() != Some(reason.as_str()) {
+                    live.set_gpu_backend_info(None, Some(reason.clone()));
+                    trail.note(clock(), format!("backend: cpu; fallback {reason}"));
+                    logged_cpu_fallback = Some(reason);
+                }
                 let frame = Arc::new(shot.image);
                 live.set_cpu_frame(Some(Arc::clone(&frame)));
                 let size = frame.dimensions();
@@ -982,7 +1149,15 @@ fn run(
                 last_read = inspect_cpu(&reader, &mut standing, &frame, &tops);
                 last_list_marks = None;
                 resync.mark_synced();
-                (shot.origin, shot.in_front, size, true, CaptureBackend::Cpu)
+                (
+                    shot.origin,
+                    shot.in_front,
+                    size,
+                    true,
+                    true,
+                    true,
+                    CaptureBackend::Cpu,
+                )
             }
         };
 
@@ -1173,18 +1348,33 @@ fn run(
         }
         let overlay_visible =
             overlay.is_some() && origin.is_some() && in_front && !marks.is_empty();
-        live.record_frame(FrameObservation {
+        if let Some(rates) = live.record_frame(FrameObservation {
             origin,
             size,
             in_front,
             backend,
-            frame_changed,
+            frame_changed: diff_changed,
+            inspected,
             now,
             screen,
             marks: &marks,
             overlay_visible,
             diagnostics: frame_changed.then(|| diagnostics_for(&last_read)),
-        });
+        }) && last_stats_trail
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= STATS_TRAIL_INTERVAL)
+        {
+            trail.note(
+                clock(),
+                format!(
+                    "stats: backend {} frames {}/s diff {}/s inspect {}/s",
+                    backend.as_str(),
+                    rates.frames_per_sec,
+                    rates.diff_changed_per_sec,
+                    rates.inspect_per_sec
+                ),
+            );
+            last_stats_trail = Some(now);
+        }
         tell(Status::Watching(screen), &mut status);
     }
 }
@@ -2091,6 +2281,216 @@ mod tests {
             store.known(&plate(2)).unwrap(),
             None,
             "faint misread frame must not create player records"
+        );
+    }
+
+    #[test]
+    fn diff_areas_scope_modals_and_leave_other_full_frame() {
+        use super::{ReadScreen, diff_areas_for_screen};
+        use crate::{
+            formation::{Formation, Tab},
+            opponent::Front,
+            standby::Place,
+        };
+
+        assert!(
+            diff_areas_for_screen(&ReadScreen::Other).is_empty(),
+            "ReadScreen::Other uses full-frame diff to catch any screen fade-in"
+        );
+        let list_areas = diff_areas_for_screen(&ReadScreen::List {
+            rows: Vec::new(),
+            picture: Vec::new(),
+            pressed: None,
+        });
+        assert_eq!(
+            list_areas,
+            &[crate::list::TITLE, crate::list::BAND],
+            "list modal restricts diff to title and list band"
+        );
+        assert!(
+            !diff_areas_for_screen(&ReadScreen::Record { battle: None }).is_empty(),
+            "record modal scopes diff to modal interior"
+        );
+        assert!(
+            !diff_areas_for_screen(&ReadScreen::Opponent {
+                front: Front {
+                    first: 1,
+                    specials: [2, 3],
+                },
+                name: None,
+            })
+            .is_empty(),
+            "opponent modal scopes diff to modal interior"
+        );
+        assert!(
+            !diff_areas_for_screen(&ReadScreen::Formation(Formation {
+                front: Front {
+                    first: 1,
+                    specials: [2, 3],
+                },
+                tab: Tab::Striker,
+                placed: [None; 6],
+                cards: Vec::new(),
+            }))
+            .is_empty(),
+            "formation modal scopes diff to title, roster, and team regions"
+        );
+        assert!(
+            !diff_areas_for_screen(&ReadScreen::Standby {
+                team: [Place::Untold; 6],
+                turned: false,
+            })
+            .is_empty(),
+            "standby scopes diff away from animated 3D figures"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn static_list_modal_skips_inspect_and_sqlite_while_background_animates() {
+        use image::{Rgb, RgbImage};
+
+        use super::{ReadScreen, Standing, diff_areas_for_screen, inspect_gpu};
+        use crate::history::Reader;
+
+        let reader = Reader::new();
+        let Ok(mut gpu) = reader.gpu() else {
+            return;
+        };
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut standing = Standing::default();
+        let mut listing = Listing::default();
+        let start = Instant::now();
+
+        let list_path = Path::new("tests/fixtures/list.png");
+        let base_frame = if list_path.exists() {
+            image::open(list_path).unwrap().to_rgb8()
+        } else {
+            RgbImage::from_pixel(2370, 1333, Rgb([30, 40, 50]))
+        };
+
+        // Frame 1: initial list frame triggers diff and recognition.
+        let mut last_read = ReadScreen::Other;
+        let diff1 = gpu
+            .ingest_rgb_in_areas(&base_frame, diff_areas_for_screen(&last_read))
+            .unwrap();
+        assert!(diff1, "first frame must trigger diff");
+
+        if list_path.exists() {
+            last_read = inspect_gpu(&reader, &mut standing, &mut gpu, listing.tops());
+            assert!(
+                matches!(last_read, ReadScreen::List { .. }),
+                "fixture must classify as List"
+            );
+            // Settle listing on frame 1 + frame 2 (2-frame confirmation).
+            if let ReadScreen::List { rows, picture, .. } = &last_read {
+                let _ = listing
+                    .see(&store, rows, picture, Some(1000), 1000, start)
+                    .unwrap();
+                let told = listing
+                    .see(
+                        &store,
+                        rows,
+                        picture,
+                        Some(1000),
+                        1000,
+                        start + Duration::from_millis(16),
+                    )
+                    .unwrap();
+                assert!(told.is_some(), "settled list returns marks");
+                assert!(listing.settled(), "listing must be settled");
+            }
+        } else {
+            last_read = ReadScreen::List {
+                rows: vec![shown(398.0, 5, 1), shown(572.0, 7, 9)],
+                picture: Vec::new(),
+                pressed: None,
+            };
+            if let ReadScreen::List { rows, picture, .. } = &last_read {
+                let _ = listing
+                    .see(&store, rows, picture, Some(1000), 1000, start)
+                    .unwrap();
+                let _ = listing
+                    .see(
+                        &store,
+                        rows,
+                        picture,
+                        Some(1000),
+                        1000,
+                        start + Duration::from_millis(16),
+                    )
+                    .unwrap();
+                assert!(listing.settled());
+            }
+        }
+
+        let mut last_list_marks = Some(vec![crate::guide::Mark::Say {
+            words: crate::guide::Words::Unread,
+            at: (1635.0, 420.0),
+            tall: 40.0,
+        }]);
+        let mut inspect_calls = 0usize;
+        let mut listing_see_calls = 0usize;
+
+        // Frames 2..7: outer lobby background animates and header countdown ticks every frame,
+        // while modal title + list band remain static -> diff_changed == false, inspect_gpu
+        // and listing.see / SQLite queries are completely skipped.
+        for tick in 0..6u8 {
+            let mut bg_anim = base_frame.clone();
+            let v = 40u8.wrapping_add(tick * 35);
+            bg_anim.put_pixel(12, 12, Rgb([v, 255 - v, v]));
+            bg_anim.put_pixel(2340, 1280, Rgb([255 - v, v, 128]));
+            // Header area right of `list::TITLE` and above `list::BAND` (countdown timer zone).
+            bg_anim.put_pixel(1550, 325, Rgb([v, v, 255]));
+
+            let diff_changed = gpu
+                .ingest_rgb_in_areas(&bg_anim, diff_areas_for_screen(&last_read))
+                .unwrap();
+            assert!(
+                !diff_changed,
+                "tick {tick}: outer background and countdown changes must not trigger diff"
+            );
+            if diff_changed {
+                inspect_calls += 1;
+                last_read = inspect_gpu(&reader, &mut standing, &mut gpu, listing.tops());
+                last_list_marks = None;
+            }
+            if let ReadScreen::List { rows, picture, .. } = &last_read
+                && (diff_changed || last_list_marks.is_none() || !listing.settled())
+            {
+                listing_see_calls += 1;
+                let _ = listing.see(&store, rows, picture, Some(1000), 1000, start);
+            }
+        }
+        assert_eq!(
+            inspect_calls, 0,
+            "inspect_gpu must be skipped on static modal"
+        );
+        assert_eq!(
+            listing_see_calls, 0,
+            "listing.see / SQLite must be skipped once settled on static modal"
+        );
+
+        // Now mutate a pixel inside the modal list band -> diff_changed == true immediately.
+        let mut modal_changed = base_frame.clone();
+        let px = *modal_changed.get_pixel(900, 600);
+        modal_changed.put_pixel(900, 600, Rgb([px[0] ^ 0x40, px[1], px[2]]));
+        let diff_inner = gpu
+            .ingest_rgb_in_areas(&modal_changed, diff_areas_for_screen(&last_read))
+            .unwrap();
+        assert!(
+            diff_inner,
+            "change inside list modal band must trigger diff_changed == true immediately"
+        );
+
+        // Close modal (replace with blank lobby) -> diff_changed == true immediately.
+        let closed = RgbImage::from_pixel(2370, 1333, Rgb([10, 10, 10]));
+        let diff_closed = gpu
+            .ingest_rgb_in_areas(&closed, diff_areas_for_screen(&last_read))
+            .unwrap();
+        assert!(
+            diff_closed,
+            "closing list modal must trigger diff_changed == true immediately"
         );
     }
 }

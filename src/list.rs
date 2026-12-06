@@ -96,6 +96,9 @@ pub const ROW_TALL: f32 = 165.0;
 const ROW_SLACK: f32 = 2.5;
 /// A row from its left edge to its right.
 pub const ROW_ACROSS: (f32, f32) = (463.0, 1907.0);
+/// The visible rows viewport of the battle-history list modal (excludes header countdown
+/// and outer lobby background).
+pub(crate) const BAND: Area = (ROW_ACROSS.0, SIGHT.0, ROW_ACROSS.1, SIGHT.1);
 /// The button "履歴" that opens a row's record, in the row.
 pub const BUTTON: Area = (1625.0, 18.0, 1885.0, 146.0);
 /// From a row's top to the next row's.
@@ -671,24 +674,15 @@ impl Reader {
     ) -> Option<(Vec<Shown>, Vec<Band>, Option<usize>)> {
         with_list_band(gpu, |roi| {
             let row_tops = self.row_tops_from_roi(roi)?;
-            let (rows, picture, pressed) = std::thread::scope(|s| {
-                let pic_handle = s.spawn(|| roi.picture().unwrap_or_default());
-                let row_handles: Vec<_> = row_tops
-                    .iter()
-                    .map(|&row_top| s.spawn(move || self.row_from_roi(roi, row_top)))
-                    .collect();
-                let pressed = roi.pressed(listing_tops);
-                let rows: Vec<Shown> = row_tops
-                    .into_iter()
-                    .zip(row_handles)
-                    .map(|(top, h)| Shown {
-                        top,
-                        row: h.join().expect("list row worker"),
-                    })
-                    .collect();
-                let picture = pic_handle.join().expect("list picture worker");
-                (rows, picture, pressed)
-            });
+            let picture = roi.picture().unwrap_or_default();
+            let pressed = roi.pressed(listing_tops);
+            let rows: Vec<Shown> = row_tops
+                .into_iter()
+                .map(|top| Shown {
+                    top,
+                    row: self.row_from_roi(roi, top),
+                })
+                .collect();
             Some((rows, picture, pressed))
         })
     }
@@ -724,31 +718,15 @@ impl Reader {
     #[cfg(windows)]
     fn rows_from_roi(&self, roi: &ListRoi<'_>) -> Option<Vec<Shown>> {
         let row_tops = self.row_tops_from_roi(roi)?;
-        if row_tops.len() <= 1 {
-            return Some(
-                row_tops
-                    .into_iter()
-                    .map(|top| Shown {
-                        top,
-                        row: self.row_from_roi(roi, top),
-                    })
-                    .collect(),
-            );
-        }
-        Some(std::thread::scope(|s| {
-            let handles: Vec<_> = row_tops
-                .iter()
-                .map(|&top| s.spawn(move || self.row_from_roi(roi, top)))
-                .collect();
+        Some(
             row_tops
                 .into_iter()
-                .zip(handles)
-                .map(|(top, h)| Shown {
+                .map(|top| Shown {
                     top,
-                    row: h.join().expect("list row worker"),
+                    row: self.row_from_roi(roi, top),
                 })
-                .collect()
-        }))
+                .collect(),
+        )
     }
 
     #[cfg(windows)]

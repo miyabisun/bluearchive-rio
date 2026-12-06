@@ -634,7 +634,7 @@ pub(crate) fn plate(line: &RgbImage, scale: f32) -> Option<Plate> {
 }
 
 /// Two plates of one name may differ this much in width, and in this many strays.
-const PLATE_SLACK: u32 = 3;
+pub(crate) const PLATE_SLACK: u32 = 3;
 const PLATE_STRAYS: u32 = 4;
 
 impl Plate {
@@ -646,8 +646,18 @@ impl Plate {
         if a.height() != b.height() || a.width().abs_diff(b.width()) > PLATE_SLACK {
             return false;
         }
-        let b = imageops::resize(b, a.width(), a.height(), FilterType::Triangle);
-        strays(a, &b) + strays(&b, a) <= PLATE_STRAYS
+        let resized;
+        let b = if a.width() == b.width() {
+            b
+        } else {
+            resized = imageops::resize(b, a.width(), a.height(), FilterType::Triangle);
+            &resized
+        };
+        let first = strays_up_to(a, b, PLATE_STRAYS);
+        if first > PLATE_STRAYS {
+            return false;
+        }
+        first + strays_up_to(b, a, PLATE_STRAYS - first) <= PLATE_STRAYS
     }
 
     /// Whether the plate draws no player's name but "匿名", the word the game writes in the
@@ -681,23 +691,42 @@ impl Plate {
     }
 }
 
-/// The clearly inked pixels of `a` with no ink of `b` on or beside them.
-fn strays(a: &GrayImage, b: &GrayImage) -> u32 {
-    let (width, height) = (a.width() as i64, a.height() as i64);
-    let near = |x: i64, y: i64| {
-        (y - 1..=y + 1).any(|y| {
-            (x - 1..=x + 1).any(|x| {
-                x >= 0
-                    && y >= 0
-                    && x < width
-                    && y < height
-                    && b.get_pixel(x as u32, y as u32).0[0] >= 64
-            })
-        })
-    };
-    a.enumerate_pixels()
-        .filter(|(x, y, pixel)| pixel.0[0] >= 160 && !near(i64::from(*x), i64::from(*y)))
-        .count() as u32
+/// Counts clearly inked pixels of `a` with no ink of `b` on or beside them, stopping early
+/// once the count exceeds `limit` (exact early-exit equivalent to `strays(a, b) <= limit`).
+fn strays_up_to(a: &GrayImage, b: &GrayImage, limit: u32) -> u32 {
+    let (width, height) = (a.width() as usize, a.height() as usize);
+    let a_raw = a.as_raw();
+    let b_raw = b.as_raw();
+    let mut count = 0u32;
+    for y in 0..height {
+        let y0 = y.saturating_sub(1);
+        let y1 = (y + 1).min(height - 1);
+        let a_row = &a_raw[y * width..(y + 1) * width];
+        for (x, &px) in a_row.iter().enumerate() {
+            if px < 160 {
+                continue;
+            }
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(width - 1);
+            let mut has_neighbor = false;
+            'neighbor: for ny in y0..=y1 {
+                let b_row = &b_raw[ny * width..(ny + 1) * width];
+                for &bpx in &b_row[x0..=x1] {
+                    if bpx >= 64 {
+                        has_neighbor = true;
+                        break 'neighbor;
+                    }
+                }
+            }
+            if !has_neighbor {
+                count += 1;
+                if count > limit {
+                    return count;
+                }
+            }
+        }
+    }
+    count
 }
 
 /// "Win" is a fifth yellow and "Lose" has none; "Lose" is an eighth dark grey (its
@@ -1369,7 +1398,8 @@ impl Reader {
             return None;
         }
 
-        // Read all 12 damage label columns in ONE GPU sync and decode both sides in parallel.
+        // Read all 12 damage label columns in ONE GPU sync and decode sequentially on the
+        // watch thread without per-frame OS thread spawning.
         let mut col_areas = Vec::with_capacity(12);
         for right in [false, true] {
             for slot in 0..6 {
@@ -1381,31 +1411,18 @@ impl Reader {
             }
         }
         let cols = gpu.crop_areas(&col_areas)?;
-        let damages: Vec<Option<u32>> = std::thread::scope(|s| {
-            let handles: Vec<_> = cols
-                .chunks(3)
-                .map(|chunk| {
-                    s.spawn(move || {
-                        chunk
-                            .iter()
-                            .map(|col| {
-                                let cuts = digit_cuts_from_column(
-                                    col.as_raw(),
-                                    col.width() as usize * 3,
-                                    (0, 0, col.width(), col.height()),
-                                    scale,
-                                )?;
-                                self.damage_from_cuts(&cuts)
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .flat_map(|h| h.join().expect("damage worker"))
-                .collect()
-        });
+        let damages: Vec<Option<u32>> = cols
+            .iter()
+            .map(|col| {
+                let cuts = digit_cuts_from_column(
+                    col.as_raw(),
+                    col.width() as usize * 3,
+                    (0, 0, col.width(), col.height()),
+                    scale,
+                )?;
+                self.damage_from_cuts(&cuts)
+            })
+            .collect();
 
         let [left_plate, right_plate] = plates;
         let plate_arr = [left_plate, right_plate];

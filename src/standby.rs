@@ -386,33 +386,13 @@ impl Sight {
                 }
             }
         }
-        if pending.len() > 1 {
+        if !pending.is_empty() {
             let names = name::names();
-            let computed: Vec<(usize, Inked, Option<i64>)> = std::thread::scope(|s| {
-                let handles: Vec<_> = pending
-                    .into_iter()
-                    .map(|(place, crop, ink)| {
-                        s.spawn(move || {
-                            let student =
-                                lines_of(&crop).and_then(|lines| names.told(&lines, squad(place)));
-                            (place, ink, student)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("standby plate worker"))
-                    .collect()
-            });
-            for (place, ink, student) in computed {
+            for (place, crop, ink) in pending {
+                let student = lines_of(&crop).and_then(|lines| names.told(&lines, squad(place)));
                 self.seen[place] = Some((ink, student));
                 results[place] = student;
             }
-        } else if let Some((place, crop, ink)) = pending.into_iter().next() {
-            let student =
-                lines_of(&crop).and_then(|lines| name::names().told(&lines, squad(place)));
-            self.seen[place] = Some((ink, student));
-            results[place] = student;
         }
         for (place, shown) in team.iter_mut().enumerate() {
             *shown = match results[place] {
@@ -462,33 +442,13 @@ impl Sight {
                 }
             }
         }
-        if pending.len() > 1 {
+        if !pending.is_empty() {
             let names = name::names();
-            let computed: Vec<(usize, Inked, Option<i64>)> = std::thread::scope(|s| {
-                let handles: Vec<_> = pending
-                    .into_iter()
-                    .map(|(place, crop, ink)| {
-                        s.spawn(move || {
-                            let student =
-                                lines_of(&crop).and_then(|lines| names.told(&lines, squad(place)));
-                            (place, ink, student)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("standby plate worker"))
-                    .collect()
-            });
-            for (place, ink, student) in computed {
+            for (place, crop, ink) in pending {
+                let student = lines_of(&crop).and_then(|lines| names.told(&lines, squad(place)));
                 self.seen[place] = Some((ink, student));
                 results[place] = student;
             }
-        } else if let Some((place, crop, ink)) = pending.into_iter().next() {
-            let student =
-                lines_of(&crop).and_then(|lines| name::names().told(&lines, squad(place)));
-            self.seen[place] = Some((ink, student));
-            results[place] = student;
         }
         for (place, shown) in team.iter_mut().enumerate() {
             *shown = match results[place] {

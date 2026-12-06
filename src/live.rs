@@ -13,7 +13,7 @@ use std::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use image::{
@@ -49,6 +49,83 @@ impl CaptureBackend {
     }
 }
 
+/// Per-second frame, diff-changed, and inspect statistics observed by the watch loop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameRates {
+    pub frames_per_sec: u64,
+    pub diff_changed_per_sec: u64,
+    pub inspect_per_sec: u64,
+}
+
+/// Tracks 1-second rolling rates of captured frames, GPU diff hits, and full inspections.
+#[derive(Debug, Clone, Default)]
+pub struct FrameRateTracker {
+    window_start: Option<Instant>,
+    window_frames: u64,
+    window_diff_changed: u64,
+    window_inspects: u64,
+    last_rates: FrameRates,
+    has_completed_window: bool,
+}
+
+impl FrameRateTracker {
+    /// Records one frame at `now` and returns `Some(rates)` when a 1-second window rolls over.
+    pub fn record(
+        &mut self,
+        now: Instant,
+        diff_changed: bool,
+        inspected: bool,
+    ) -> Option<FrameRates> {
+        let start = *self.window_start.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(start);
+        let rolled = if elapsed >= Duration::from_secs(1) {
+            let secs = elapsed.as_secs_f64();
+            let scale = |count: u64| ((count as f64) / secs).round() as u64;
+            let rates = FrameRates {
+                frames_per_sec: scale(self.window_frames),
+                diff_changed_per_sec: scale(self.window_diff_changed),
+                inspect_per_sec: scale(self.window_inspects),
+            };
+            self.last_rates = rates;
+            self.has_completed_window = true;
+            self.window_start = Some(now);
+            self.window_frames = 0;
+            self.window_diff_changed = 0;
+            self.window_inspects = 0;
+            Some(rates)
+        } else {
+            None
+        };
+        self.window_frames = self.window_frames.saturating_add(1);
+        if diff_changed {
+            self.window_diff_changed = self.window_diff_changed.saturating_add(1);
+        }
+        if inspected {
+            self.window_inspects = self.window_inspects.saturating_add(1);
+        }
+        rolled
+    }
+
+    /// Returns the most recently completed 1-second rates, or the in-progress counts before
+    /// the first full second completes.
+    pub fn current_rates(&self) -> FrameRates {
+        if self.has_completed_window {
+            self.last_rates
+        } else {
+            FrameRates {
+                frames_per_sec: self.window_frames,
+                diff_changed_per_sec: self.window_diff_changed,
+                inspect_per_sec: self.window_inspects,
+            }
+        }
+    }
+
+    /// Resets window counters (e.g. when paused or the game window closes).
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// Captured game window geometry and cadence metadata.
 #[derive(Debug, Clone, Default)]
 pub struct GameWindowState {
@@ -57,10 +134,14 @@ pub struct GameWindowState {
     pub size: Option<(u32, u32)>,
     pub in_front: bool,
     pub backend: Option<CaptureBackend>,
+    pub gpu_adapter: Option<String>,
+    pub gpu_fallback_reason: Option<String>,
     pub last_frame_epoch_ms: Option<u64>,
     pub last_frame_at: Option<Instant>,
     pub frame_count: u64,
     pub changed_frame_count: u64,
+    pub inspect_count: u64,
+    pub frame_stats: FrameRates,
 }
 
 /// Compact summary of a predicted defense behind the opponent's visible front.
@@ -157,6 +238,7 @@ pub struct FrameObservation<'a> {
     pub in_front: bool,
     pub backend: CaptureBackend,
     pub frame_changed: bool,
+    pub inspected: bool,
     pub now: Instant,
     pub screen: Option<Screen>,
     pub marks: &'a [Mark],
@@ -235,6 +317,7 @@ pub trait WindowSource: Send + Sync {
 #[derive(Clone, Default)]
 pub struct LiveState {
     observation: Arc<Mutex<LiveObservation>>,
+    rate_tracker: Arc<Mutex<FrameRateTracker>>,
     #[cfg(windows)]
     gpu_frame: Arc<Mutex<Option<crate::capture::LatestFrame>>>,
     cpu_frame: Arc<Mutex<Option<Arc<RgbImage>>>>,
@@ -334,14 +417,32 @@ impl LiveState {
         });
     }
 
+    /// Records the D3D11 adapter name and optional CPU fallback reason without wiping
+    /// an already-known adapter name when `adapter` is `None`.
+    pub fn set_gpu_backend_info(&self, adapter: Option<String>, fallback_reason: Option<String>) {
+        self.update(|obs| {
+            if let Some(name) = adapter {
+                obs.window.gpu_adapter = Some(name);
+            }
+            obs.window.gpu_fallback_reason = fallback_reason;
+        });
+    }
+
     /// Records that `BlueArchive.exe` closed and drops any retained CPU fallback frame.
     pub fn note_window_gone(&self) {
         self.set_cpu_frame(None);
+        self.rate_tracker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reset();
         self.update(|obs| {
             obs.window.found = false;
             obs.window.origin = None;
             obs.window.size = None;
             obs.window.in_front = false;
+            obs.window.gpu_adapter = None;
+            obs.window.gpu_fallback_reason = None;
+            obs.window.frame_stats = FrameRates::default();
             obs.screen = None;
             obs.overlay_visible = false;
             obs.marks.clear();
@@ -361,10 +462,15 @@ impl LiveState {
 
     /// Updates state on a watch-loop timeout or paused tick.
     pub fn note_idle_or_paused(&self, status: Status, paused: bool) {
+        self.rate_tracker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reset();
         self.update(|obs| {
             obs.paused = paused;
             obs.overlay_visible = false;
             obs.marks.clear();
+            obs.window.frame_stats = FrameRates::default();
             if !paused {
                 obs.window.found = false;
                 obs.window.in_front = false;
@@ -374,10 +480,19 @@ impl LiveState {
         });
     }
 
-    /// Records lightweight metadata from one 60fps watch-loop frame.
+    /// Records lightweight metadata from one 60fps watch-loop frame and returns
+    /// `Some(FrameRates)` whenever a 1-second stats window rolls over.
     /// Avoids allocations on unchanged frames by reusing existing `marks` and `diagnostics`.
-    pub fn record_frame(&self, frame: FrameObservation<'_>) {
+    pub fn record_frame(&self, frame: FrameObservation<'_>) -> Option<FrameRates> {
         let epoch_ms = now_epoch_ms();
+        let (rolled, current_rates) = {
+            let mut tracker = self
+                .rate_tracker
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let rolled = tracker.record(frame.now, frame.frame_changed, frame.inspected);
+            (rolled, tracker.current_rates())
+        };
         let mut obs = self
             .observation
             .lock()
@@ -395,6 +510,10 @@ impl LiveState {
         if frame.frame_changed {
             obs.window.changed_frame_count = obs.window.changed_frame_count.saturating_add(1);
         }
+        if frame.inspected {
+            obs.window.inspect_count = obs.window.inspect_count.saturating_add(1);
+        }
+        obs.window.frame_stats = current_rates;
         obs.screen = frame.screen;
         obs.overlay_visible = frame.overlay_visible;
         if obs.marks.as_slice() != frame.marks {
@@ -405,6 +524,7 @@ impl LiveState {
             diag.capture_error = obs.diagnostics.capture_error.take();
             obs.diagnostics = diag;
         }
+        rolled
     }
 
     /// Returns whether a game frame is currently available for on-demand readback without
@@ -917,11 +1037,19 @@ fn observation_to_json(
             "size": size,
             "in_front": obs.window.in_front,
             "backend": obs.window.backend.map(CaptureBackend::as_str),
+            "gpu_adapter": obs.window.gpu_adapter,
+            "gpu_fallback_reason": obs.window.gpu_fallback_reason,
             "frame_available": frame_available,
             "last_frame_epoch_ms": obs.window.last_frame_epoch_ms,
             "frame_age_ms": frame_age_ms,
             "frame_count": obs.window.frame_count,
             "changed_frame_count": obs.window.changed_frame_count,
+            "inspect_count": obs.window.inspect_count,
+            "frame_stats": {
+                "frames_per_sec": obs.window.frame_stats.frames_per_sec,
+                "diff_changed_per_sec": obs.window.frame_stats.diff_changed_per_sec,
+                "inspect_per_sec": obs.window.frame_stats.inspect_per_sec,
+            },
         },
         "screen": screen_json(obs.screen),
         "opponent": opponent,
@@ -1359,14 +1487,20 @@ mod tests {
 
         let frame = Arc::new(RgbImage::from_pixel(160, 90, Rgb([10, 20, 30])));
         state.set_cpu_frame(Some(frame));
+        state.set_gpu_backend_info(
+            Some("NVIDIA GeForce RTX 4070".to_owned()),
+            Some("gpu init failed: test fallback".to_owned()),
+        );
         let marks = vec![Mark::Pick((100.0, 100.0, 200.0, 200.0), Shape::Rounded)];
+        let start = Instant::now();
         state.record_frame(FrameObservation {
             origin: Some((50, 80)),
             size: (160, 90),
             in_front: true,
             backend: CaptureBackend::Cpu,
             frame_changed: true,
-            now: Instant::now(),
+            inspected: true,
+            now: start,
             screen: Some(Screen::Opponent),
             marks: &marks,
             overlay_visible: true,
@@ -1375,19 +1509,68 @@ mod tests {
                 ..Default::default()
             }),
         });
+        // Add 2 unchanged frames and roll over the 1-second window.
+        state.record_frame(FrameObservation {
+            origin: Some((50, 80)),
+            size: (160, 90),
+            in_front: true,
+            backend: CaptureBackend::Cpu,
+            frame_changed: false,
+            inspected: false,
+            now: start + std::time::Duration::from_millis(500),
+            screen: Some(Screen::Opponent),
+            marks: &marks,
+            overlay_visible: true,
+            diagnostics: None,
+        });
+        let rolled = state.record_frame(FrameObservation {
+            origin: Some((50, 80)),
+            size: (160, 90),
+            in_front: true,
+            backend: CaptureBackend::Cpu,
+            frame_changed: false,
+            inspected: false,
+            now: start + std::time::Duration::from_secs(1),
+            screen: Some(Screen::Opponent),
+            marks: &marks,
+            overlay_visible: true,
+            diagnostics: None,
+        });
+        assert!(rolled.is_some(), "1-second window rolled over");
         assert!(state.has_game_frame());
         let json = state.state_json();
         assert_eq!(json["status"], "watching");
         assert_eq!(json["game_window"]["found"], true);
         assert_eq!(json["game_window"]["backend"], "cpu");
+        assert_eq!(
+            json["game_window"]["gpu_adapter"],
+            "NVIDIA GeForce RTX 4070"
+        );
+        assert_eq!(
+            json["game_window"]["gpu_fallback_reason"],
+            "gpu init failed: test fallback"
+        );
         assert_eq!(json["game_window"]["origin"]["x"], 50);
         assert_eq!(json["game_window"]["size"]["width"], 160);
+        assert_eq!(json["game_window"]["frame_count"], 3);
+        assert_eq!(json["game_window"]["changed_frame_count"], 1);
+        assert_eq!(json["game_window"]["inspect_count"], 1);
+        assert_eq!(json["game_window"]["frame_stats"]["frames_per_sec"], 2);
+        assert_eq!(
+            json["game_window"]["frame_stats"]["diff_changed_per_sec"],
+            1
+        );
+        assert_eq!(json["game_window"]["frame_stats"]["inspect_per_sec"], 1);
         assert_eq!(json["screen"]["kind"], "opponent");
         assert_eq!(json["overlay"]["mark_count"], 1);
         assert_eq!(json["diagnostics"]["last_read_kind"], "opponent");
 
         state.note_window_gone();
         assert!(!state.has_game_frame());
-        assert_eq!(state.state_json()["status"], "no_game");
+        let gone_json = state.state_json();
+        assert_eq!(gone_json["status"], "no_game");
+        assert!(gone_json["game_window"]["gpu_adapter"].is_null());
+        assert!(gone_json["game_window"]["gpu_fallback_reason"].is_null());
+        assert_eq!(gone_json["game_window"]["frame_stats"]["frames_per_sec"], 0);
     }
 }

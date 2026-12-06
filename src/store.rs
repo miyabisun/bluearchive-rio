@@ -12,12 +12,12 @@
 //! tells roughly when its battle was, and a record opened from a row is that row's battle.
 //! A row is kept with the row seen right above it; nothing else orders the rows.
 
-use std::path::Path;
+use std::{cell::RefCell, path::Path};
 
 use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value};
 
 use crate::{
-    history::{Battle, Party, Plate},
+    history::{Battle, PLATE_SLACK, Party, Plate},
     list::Row,
     listing::{self, Fight, Listed, Match, Sight, Sighting, Sights, Told},
     opponent::Front,
@@ -438,7 +438,24 @@ fn likely(
     likely.into_iter().map(|(likely, _)| likely).collect()
 }
 
-pub struct Store(Connection);
+/// Decoded player plate cached in memory to avoid re-reading and PNG-decoding every
+/// `players` row on each `Store::known` lookup.
+struct CachedPlayer {
+    id: i64,
+    width: u32,
+    height: u32,
+    plate: Plate,
+}
+
+#[derive(Default)]
+struct PlayerCache {
+    loaded: bool,
+    data_version: i64,
+    loads: u64,
+    entries: Vec<CachedPlayer>,
+}
+
+pub struct Store(Connection, RefCell<PlayerCache>);
 
 impl Store {
     /// The database at `path`, made if it is not there.
@@ -565,7 +582,7 @@ impl Store {
                  COMMIT;",
             )?;
         }
-        Ok(Self(connection))
+        Ok(Self(connection, RefCell::new(PlayerCache::default())))
     }
 
     /// Keeps a battle; `false` for one kept before.
@@ -620,7 +637,22 @@ impl Store {
         }
         self.0
             .execute("INSERT INTO players (plate) VALUES (?1)", [plate.png()])?;
-        Ok(Some(self.0.last_insert_rowid()))
+        let id = self.0.last_insert_rowid();
+        let mut cache = self.1.borrow_mut();
+        if cache.loaded {
+            let (width, height) = plate.0.dimensions();
+            let entry = CachedPlayer {
+                id,
+                width,
+                height,
+                plate: plate.clone(),
+            };
+            match cache.entries.binary_search_by_key(&id, |e| e.id) {
+                Ok(pos) => cache.entries[pos] = entry,
+                Err(pos) => cache.entries.insert(pos, entry),
+            }
+        }
+        Ok(Some(id))
     }
 
     /// The rows of the game's list kept whose time reaches `from` (seconds since 1970) or
@@ -760,16 +792,56 @@ impl Store {
         Ok(())
     }
 
-    /// The player kept whose plate draws the same name.
-    pub fn known(&self, plate: &Plate) -> rusqlite::Result<Option<i64>> {
+    fn data_version(&self) -> rusqlite::Result<i64> {
+        self.0
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+    }
+
+    fn ensure_player_cache(&self) -> rusqlite::Result<()> {
+        let version = self.data_version()?;
+        {
+            let cache = self.1.borrow();
+            if cache.loaded && cache.data_version == version {
+                return Ok(());
+            }
+        }
         let mut players = self
             .0
             .prepare("SELECT id, plate FROM players ORDER BY id")?;
         let mut rows = players.query([])?;
+        let mut entries = Vec::new();
         while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
             let kept: Vec<u8> = row.get(1)?;
-            if Plate::from_png(&kept).is_some_and(|kept| kept.same(plate)) {
-                return row.get(0).map(Some);
+            if let Some(plate) = Plate::from_png(&kept) {
+                let (width, height) = plate.0.dimensions();
+                entries.push(CachedPlayer {
+                    id,
+                    width,
+                    height,
+                    plate,
+                });
+            }
+        }
+        let mut cache = self.1.borrow_mut();
+        cache.entries = entries;
+        cache.data_version = version;
+        cache.loaded = true;
+        cache.loads += 1;
+        Ok(())
+    }
+
+    /// The player kept whose plate draws the same name.
+    pub fn known(&self, plate: &Plate) -> rusqlite::Result<Option<i64>> {
+        self.ensure_player_cache()?;
+        let (target_w, target_h) = plate.0.dimensions();
+        let cache = self.1.borrow();
+        for entry in &cache.entries {
+            if entry.height == target_h
+                && entry.width.abs_diff(target_w) <= PLATE_SLACK
+                && entry.plate.same(plate)
+            {
+                return Ok(Some(entry.id));
             }
         }
         Ok(None)
@@ -2870,5 +2942,111 @@ mod tests {
             Store::prepared(store.0).unwrap().listed(0).unwrap().len(),
             2
         );
+    }
+
+    #[test]
+    fn known_caches_decoded_plates_in_memory_and_syncs_on_inserts() {
+        let store = store();
+        let p1 = plate(2);
+        let p2 = plate(5);
+        let p3 = plate(6);
+
+        // Initial lookup loads empty cache once.
+        assert_eq!(store.known(&p1).unwrap(), None);
+        assert_eq!(store.1.borrow().loads, 1);
+
+        // Inserting through `opponent` updates the cache in place without reloading from SQLite.
+        let id1 = store.opponent(Some(&p1)).unwrap().expect("inserted p1");
+        let id2 = store.opponent(Some(&p2)).unwrap().expect("inserted p2");
+        assert_eq!(
+            store.1.borrow().loads,
+            1,
+            "inserts sync cache incrementally"
+        );
+
+        // Repeated lookups (hits and misses) stay purely in memory.
+        for _ in 0..10 {
+            assert_eq!(store.known(&p1).unwrap(), Some(id1));
+            assert_eq!(store.known(&p2).unwrap(), Some(id2));
+            assert_eq!(store.known(&p3).unwrap(), None);
+        }
+        assert_eq!(
+            store.1.borrow().loads,
+            1,
+            "repeated known() calls must not re-query SQLite"
+        );
+
+        // Naming a player keeps plate lookups intact.
+        assert!(store.name(id1, "player-one").unwrap());
+        assert_eq!(store.known(&p1).unwrap(), Some(id1));
+
+        // Width slack check must still allow plates differing within `PLATE_SLACK` pixels
+        // and reject plates outside `PLATE_SLACK` without changing recognition thresholds.
+        let mut slightly_wider = GrayImage::new(82, 32);
+        for y in 0..32 {
+            for x in 0..80 {
+                slightly_wider.put_pixel(x, y, *p1.0.get_pixel(x, y));
+            }
+        }
+        let wide_plate = Plate(slightly_wider);
+        assert_eq!(
+            store.known(&wide_plate).unwrap(),
+            p1.same(&wide_plate).then_some(id1),
+            "cached lookup matches direct Plate::same semantics"
+        );
+    }
+
+    #[test]
+    fn known_cache_reloads_when_another_connection_modifies_players() {
+        let dir = std::env::temp_dir().join(format!(
+            "bluearchive-rio-store-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("rio.db");
+
+        let reader_store = Store::open(&db_path).unwrap();
+        let writer_store = Store::open(&db_path).unwrap();
+
+        let p_a = plate(2);
+        let p_b = plate(4);
+        let p_c = plate(6);
+
+        let id_a = reader_store.opponent(Some(&p_a)).unwrap().unwrap();
+        assert_eq!(reader_store.known(&p_a).unwrap(), Some(id_a));
+        assert_eq!(reader_store.known(&p_b).unwrap(), None);
+        let loads_initial = reader_store.1.borrow().loads;
+
+        // Another connection inserts a new player.
+        let id_b = writer_store.opponent(Some(&p_b)).unwrap().unwrap();
+        assert_eq!(
+            reader_store.known(&p_b).unwrap(),
+            Some(id_b),
+            "cross-connection insert invalidates cache via PRAGMA data_version"
+        );
+        assert_eq!(reader_store.1.borrow().loads, loads_initial + 1);
+
+        // Another connection updates a player's plate in place.
+        writer_store
+            .0
+            .execute(
+                "UPDATE players SET plate = ?1 WHERE id = ?2",
+                rusqlite::params![p_c.png(), id_b],
+            )
+            .unwrap();
+        assert_eq!(reader_store.known(&p_b).unwrap(), None);
+        assert_eq!(reader_store.known(&p_c).unwrap(), Some(id_b));
+
+        // Another connection deletes a player row.
+        writer_store
+            .0
+            .execute("DELETE FROM players WHERE id = ?1", [id_b])
+            .unwrap();
+        assert_eq!(reader_store.known(&p_c).unwrap(), None);
+
+        drop(reader_store);
+        drop(writer_store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

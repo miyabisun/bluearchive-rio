@@ -1474,12 +1474,14 @@ mod tests {
                 tall: 56.0,
             },
         ];
+        live.set_gpu_backend_info(Some("Test D3D11 Adapter".to_owned()), None);
         live.record_frame(FrameObservation {
             origin: Some((120, 40)),
             size: (1920, 1080),
             in_front: true,
             backend: CaptureBackend::Gpu,
             frame_changed: true,
+            inspected: true,
             now: Instant::now(),
             screen: Some(Screen::Formation),
             marks: &marks,
@@ -1506,6 +1508,15 @@ mod tests {
         );
         assert_eq!(state["game_window"]["in_front"], true);
         assert_eq!(state["game_window"]["backend"], "gpu");
+        assert_eq!(state["game_window"]["gpu_adapter"], "Test D3D11 Adapter");
+        assert!(state["game_window"]["gpu_fallback_reason"].is_null());
+        assert_eq!(state["game_window"]["inspect_count"], 1);
+        assert_eq!(state["game_window"]["frame_stats"]["frames_per_sec"], 1);
+        assert_eq!(
+            state["game_window"]["frame_stats"]["diff_changed_per_sec"],
+            1
+        );
+        assert_eq!(state["game_window"]["frame_stats"]["inspect_per_sec"], 1);
         assert_eq!(state["screen"]["kind"], "formation");
         assert_eq!(state["opponent"]["front"]["d1"]["id"], 10005);
         assert_eq!(state["choice"]["rest"][0]["id"], 10037);
