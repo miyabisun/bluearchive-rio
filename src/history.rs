@@ -90,7 +90,7 @@ const SIDE: f32 = 1179.0;
 /// A part of the measured screen: left, top, right, bottom.
 pub(crate) type Area = (f32, f32, f32, f32);
 /// "戦闘履歴".
-const TITLE: Area = (1070.0, 190.0, 1300.0, 260.0);
+pub(crate) const TITLE: Area = (1070.0, 190.0, 1300.0, 260.0);
 /// The sword of the attacker or the shield of the defender. The right side's lies
 /// `ROLE_SHORT` short of `SIDE` to the right: on three screens the sword spanned 112 to 190
 /// on the left and 108 to 186 past `SIDE` on the right, the shield 120 to 182 and 116 to
@@ -1305,7 +1305,7 @@ impl Reader {
     }
 
     #[cfg(windows)]
-    fn read_gpu_body(&self, gpu: &mut crate::gpu::GpuEngine) -> Option<Battle> {
+    pub(crate) fn read_gpu_body(&self, gpu: &mut crate::gpu::GpuEngine) -> Option<Battle> {
         let scale = gpu.frame_scale()?;
         // Read both roles, both results, both icons, and both names in ONE GPU sync.
         let meta = gpu.crop_areas(&[

@@ -144,20 +144,27 @@ pub struct Listing {
     over: Pointed,
     picture: Vec<Band>,
     pressed: Option<(Instant, f32)>,
+    settled: bool,
 }
 
 impl Listing {
+    /// Whether the last frame ran the confirmed two-frame path with every readable row
+    /// already told (so subsequent static frames can safely skip SQLite re-queries).
+    pub fn settled(&self) -> bool {
+        self.settled
+    }
+
     /// A frame of the list read at `now`: its rows in full sight, the list up `since` (see
     /// `listing::Up`), `clock` the seconds since 1970. The rows are told by the rows the
     /// frame before showed too, wherever the list moved between the two
-    /// (`listing::shift`): a row kept is told as it comes into sight, a row not kept yet
-    /// is kept once two frames in a row read it the same (a list that comes up or goes is
-    /// drawn faint for a few frames; see `Store::see`). A row that reads otherwise than a
+    /// (`listing::shifts`, or `listing::shifts_one` validated by `picture` on fast scrolls):
+    /// a row kept is told as it comes into sight, a row not kept yet is kept once two frames
+    /// in a row read it the same (a list that comes up or goes is drawn faint for a few
+    /// frames; see `Store::see`). On a multi-row jump with zero overlap, a read-only lookup
+    /// (`twice = false`, zero DB inserts) immediately tells already-known rows while brand-new
+    /// unseen rows or dimmed misreads still return `None`. A row that reads otherwise than a
     /// frame ago is the row it was then: the ring a press draws lies over it. For each row
-    /// whose record is known to be read or not: its top, and which. `None` for a frame
-    /// that tells nothing, and leaves what was told as it is: one that shows no row in
-    /// full (a record coming up over the list dims it), or none of the rows the frame
-    /// before showed (the list jumped, or is drawn faint).
+    /// whose record is known to be read or not: its top, and which.
     pub fn see(
         &mut self,
         store: &Store,
@@ -178,7 +185,8 @@ impl Listing {
         );
         // How far the list moved: by the rows both frames show; where those tell the same
         // (several moves fit them), it stood if they kept their tops, or else by the
-        // pictures, which show the rows cut by the list's edges too.
+        // pictures, which show the rows cut by the list's edges too. When fast scrolling
+        // leaves only 1 overlapping full row, validate 1-row candidates via `picture`.
         let stood = || listing::still((&self.tops, &tops), &before, &read, Row::same);
         let down = |by: isize| {
             let both = (0..tops.len()).filter_map(|row| {
@@ -195,7 +203,16 @@ impl Listing {
         let moved = match moves[..] {
             [(only, _)] => Some(only),
             _ if stood() => Some(0),
-            _ => listing::moved(&moves, &self.picture, picture),
+            _ => listing::moved(&moves, &self.picture, picture).or_else(|| {
+                if !moves.is_empty() {
+                    return None;
+                }
+                let one_moves: Vec<(isize, f32)> = listing::shifts_one(&before, &read, Row::same)
+                    .into_iter()
+                    .map(down)
+                    .collect();
+                listing::moved_one(&one_moves, &self.picture, picture)
+            }),
         };
         self.picture = picture.to_vec();
         // The row of the frame before that a row of this one is, and the row as both
@@ -208,12 +225,31 @@ impl Listing {
             let (before, now) = (before[earlier(row)?].as_ref()?, read[row].as_ref()?);
             before.same(now).then(|| now.clone())
         };
-        // A frame that shares no row with the one before tells nothing, and leaves what was
-        // told last: the list jumped (its rows are told a frame on), or it is drawn faint
-        // as a record comes up over it, and the record is of a row told before.
+        // Zero overlap against the previous frame (fast multi-row jump, first frame, or
+        // dimmed misread): run a read-only lookup (`twice = false` -> zero DB inserts). If
+        // known rows match, return their badges on frame 1; otherwise return `None` without
+        // disturbing `self.told`.
         if !(0..rows.len()).any(|row| earlier(row).is_some()) {
-            (self.before, self.tops, self.known) = (read, tops, vec![None; rows.len()]);
-            return Ok(None);
+            let none_carried = vec![None; rows.len()];
+            let no_twice = vec![false; rows.len()];
+            let sights = store.see(&read, &none_carried, &no_twice, since, clock)?;
+            let mut known = vec![None; rows.len()];
+            let mut marks = Vec::new();
+            for (row, sight) in sights.rows.iter().enumerate() {
+                known[row] = sight.row;
+                let told = known[row].map(|told| told.battle.is_some());
+                if let Some(is_read) = sight.read.or(told) {
+                    marks.push((rows[row].top, is_read));
+                }
+            }
+            self.settled = false;
+            if marks.is_empty() {
+                (self.before, self.tops, self.known) = (read, tops, vec![None; rows.len()]);
+                return Ok(None);
+            }
+            self.told = Some((now, known.clone(), tops.clone()));
+            (self.before, self.tops, self.known) = (read, tops, known);
+            return Ok(Some(marks));
         }
         // A row the frame before showed counts as both frames read it (not at all where
         // they differ: the ring a press draws lies over it); a row that came into sight,
@@ -250,6 +286,11 @@ impl Listing {
         let full = tops.iter().copied().zip(known.iter().copied());
         let told = ends[0].into_iter().chain(full).chain(ends[1]);
         let (shown, told): (Vec<f32>, Vec<Option<Told>>) = told.unzip();
+        self.settled = stayed.iter().all(|&s| s)
+            && read
+                .iter()
+                .zip(&known)
+                .all(|(r, k)| r.is_none() || k.is_some());
         self.told = Some((now, told, shown));
         (self.before, self.tops, self.known) = (read, tops, known);
         Ok(Some(marks))
@@ -261,6 +302,7 @@ impl Listing {
         if !record {
             self.before.clear();
             self.known.clear();
+            self.settled = false;
         }
     }
 
@@ -353,6 +395,16 @@ impl Standing {
         gpu: &mut crate::gpu::GpuEngine,
     ) -> Option<(Team, bool)> {
         self.sight.read_gpu(reader, gpu)
+    }
+
+    /// GPU-resident version of `read` assuming the attack screen title ROI was already matched.
+    #[cfg(windows)]
+    pub(crate) fn read_gpu_body(
+        &mut self,
+        reader: &Reader,
+        gpu: &mut crate::gpu::GpuEngine,
+    ) -> Option<(Team, bool)> {
+        self.sight.read_gpu_body(reader, gpu)
     }
 
     /// The marks for a `team` the attack screen shows and the `attack` the user chose
@@ -505,6 +557,140 @@ fn run(
     Err("ゲームのウィンドウを読めるのは Windows だけです。".to_owned())
 }
 
+/// Result of classifying and reading a single changed frame with title short-circuiting.
+#[derive(Debug, PartialEq)]
+pub enum ReadScreen {
+    Record {
+        battle: Option<crate::history::Battle>,
+    },
+    List {
+        rows: Vec<Shown>,
+        picture: Vec<Band>,
+        pressed: Option<usize>,
+    },
+    Opponent {
+        front: Front,
+        name: Option<Plate>,
+    },
+    Formation(crate::formation::Formation),
+    Standby {
+        team: Team,
+        turned: bool,
+    },
+    Other,
+}
+
+/// Classifies and reads a GPU-resident frame using batched Phase 1 title readback
+/// (1 GPU sync for all screen titles) and batched Phase 2 screen reading (at most 1 GPU
+/// sync for the entire battle-history list rectangle, totaling <= 2 GPU syncs on `list`).
+#[cfg(windows)]
+pub fn inspect_gpu(
+    reader: &Reader,
+    standing: &mut Standing,
+    gpu: &mut crate::gpu::GpuEngine,
+    listing_tops: &[f32],
+) -> ReadScreen {
+    use crate::{
+        history::{self, LIKE, TITLE_SIZE, ink, likeness, shape},
+        opponent, standby,
+    };
+
+    // Phase 1: read record, list, opponent/formation, and standby title ROIs in ONE GPU sync.
+    let titles = gpu.crop_areas_opt(&[
+        (history::TITLE, 0.0),
+        (list::TITLE, 0.0),
+        (opponent::TITLE, 0.0),
+        (standby::TITLE, 0.0),
+    ]);
+
+    if let Some(title) = &titles[0]
+        && likeness(&shape(title, ink, TITLE_SIZE), &reader.title) >= LIKE
+    {
+        return ReadScreen::Record {
+            battle: reader.read_gpu_body(gpu),
+        };
+    }
+    if let Some(title) = &titles[1]
+        && likeness(&shape(title, ink, TITLE_SIZE), &reader.title) >= LIKE
+        && let Some((rows, picture, pressed)) = reader.list_screen_gpu_body(gpu, listing_tops)
+    {
+        return ReadScreen::List {
+            rows,
+            picture,
+            pressed,
+        };
+    }
+    // Opponent and formation share the exact same title ROI.
+    if let Some(title) = &titles[2] {
+        let shaped = shape(title, ink, TITLE_SIZE);
+        if likeness(&shaped, &reader.front) >= LIKE {
+            if let Some(front) = reader.front_gpu_body(gpu) {
+                return ReadScreen::Opponent {
+                    front,
+                    name: opponent::name_gpu(gpu),
+                };
+            }
+        } else if likeness(&shaped, &reader.forming) >= LIKE
+            && let Some(shown) = reader.formation_gpu_body(gpu)
+        {
+            return ReadScreen::Formation(shown);
+        }
+    }
+    if let Some(title) = &titles[3]
+        && standby::title_matches(reader, title)
+        && let Some((team, turned)) = standing.read_gpu_body(reader, gpu)
+    {
+        return ReadScreen::Standby { team, turned };
+    }
+    ReadScreen::Other
+}
+
+/// CPU fallback screen classifier with the same short-circuiting title order.
+pub fn inspect_cpu(
+    reader: &Reader,
+    standing: &mut Standing,
+    frame: &RgbImage,
+    listing_tops: &[f32],
+) -> ReadScreen {
+    use crate::{
+        history::{LIKE, likeness},
+        opponent,
+    };
+
+    if reader.titled(frame) {
+        return ReadScreen::Record {
+            battle: reader.read(frame),
+        };
+    }
+    if let Some(rows) = reader.list(frame) {
+        let picture = list::picture(frame).unwrap_or_default();
+        let pressed = list::pressed(frame, listing_tops);
+        return ReadScreen::List {
+            rows,
+            picture,
+            pressed,
+        };
+    }
+    if let Some(title) = opponent::title_shape(frame) {
+        if likeness(&title, &reader.front) >= LIKE {
+            if let Some(front) = reader.front(frame) {
+                return ReadScreen::Opponent {
+                    front,
+                    name: opponent::name(frame),
+                };
+            }
+        } else if likeness(&title, &reader.forming) >= LIKE
+            && let Some(shown) = reader.formation(frame)
+        {
+            return ReadScreen::Formation(shown);
+        }
+    }
+    if let Some((team, turned)) = standing.read(reader, frame) {
+        return ReadScreen::Standby { team, turned };
+    }
+    ReadScreen::Other
+}
+
 #[cfg(windows)]
 fn run(
     database: &std::path::Path,
@@ -522,121 +708,14 @@ fn run(
     use crate::{
         aoi,
         capture::{self, FrameEvent, LatestFrame, Seen},
-        formation::Formation,
         gpu::GpuEngine,
         guide::{self, Visit, Words},
-        history::{self, Battle, LIKE, Steady, likeness},
+        history::{self, Battle, Steady},
         listing::{Shows, Up},
         live::{CaptureBackend, FrameObservation, RecognitionDiagnostics},
-        opponent,
         overlay::Overlay,
         trail::Trail,
     };
-
-    /// Result of classifying and reading a single changed frame with title short-circuiting.
-    enum ReadScreen {
-        Record {
-            battle: Option<Battle>,
-        },
-        List {
-            rows: Vec<Shown>,
-            picture: Vec<Band>,
-            pressed: Option<usize>,
-        },
-        Opponent {
-            front: Front,
-            name: Option<Plate>,
-        },
-        Formation(Formation),
-        Standby {
-            team: Team,
-            turned: bool,
-        },
-        Other,
-    }
-
-    /// Classifies and reads a GPU-resident frame using short-circuiting title checks
-    /// (shared dialog title between opponent and formation) and batched GPU face compute.
-    fn inspect_gpu(
-        reader: &Reader,
-        standing: &mut Standing,
-        gpu: &mut GpuEngine,
-        listing_tops: &[f32],
-    ) -> ReadScreen {
-        let (titled, battle) = reader.read_gpu(gpu);
-        if titled {
-            return ReadScreen::Record { battle };
-        }
-        if let Some(rows) = reader.list_gpu(gpu) {
-            let picture = list::picture_gpu(gpu).unwrap_or_default();
-            let pressed = list::pressed_gpu(gpu, listing_tops);
-            return ReadScreen::List {
-                rows,
-                picture,
-                pressed,
-            };
-        }
-        // Opponent and formation share the exact same title ROI; read it once.
-        if let Some(title) = opponent::title_shape_gpu(gpu) {
-            if likeness(&title, &reader.front) >= LIKE {
-                if let Some(front) = reader.front_gpu_body(gpu) {
-                    return ReadScreen::Opponent {
-                        front,
-                        name: opponent::name_gpu(gpu),
-                    };
-                }
-            } else if likeness(&title, &reader.forming) >= LIKE
-                && let Some(shown) = reader.formation_gpu_body(gpu)
-            {
-                return ReadScreen::Formation(shown);
-            }
-        }
-        if let Some((team, turned)) = standing.read_gpu(reader, gpu) {
-            return ReadScreen::Standby { team, turned };
-        }
-        ReadScreen::Other
-    }
-
-    /// CPU fallback screen classifier with the same short-circuiting title order.
-    fn inspect_cpu(
-        reader: &Reader,
-        standing: &mut Standing,
-        frame: &RgbImage,
-        listing_tops: &[f32],
-    ) -> ReadScreen {
-        if reader.titled(frame) {
-            return ReadScreen::Record {
-                battle: reader.read(frame),
-            };
-        }
-        if let Some(rows) = reader.list(frame) {
-            let picture = list::picture(frame).unwrap_or_default();
-            let pressed = list::pressed(frame, listing_tops);
-            return ReadScreen::List {
-                rows,
-                picture,
-                pressed,
-            };
-        }
-        if let Some(title) = opponent::title_shape(frame) {
-            if likeness(&title, &reader.front) >= LIKE {
-                if let Some(front) = reader.front(frame) {
-                    return ReadScreen::Opponent {
-                        front,
-                        name: opponent::name(frame),
-                    };
-                }
-            } else if likeness(&title, &reader.forming) >= LIKE
-                && let Some(shown) = reader.formation(frame)
-            {
-                return ReadScreen::Formation(shown);
-            }
-        }
-        if let Some((team, turned)) = standing.read(reader, frame) {
-            return ReadScreen::Standby { team, turned };
-        }
-        ReadScreen::Other
-    }
 
     /// Where the pointer is on the measured screen, if it is over the game's screen. The
     /// pointer is only asked for: nothing is sent to the game.
@@ -693,10 +772,7 @@ fn run(
     if let Some(dir) = database.parent() {
         std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     }
-    let (reader, store) = (
-        Arc::new(Reader::new()),
-        Store::open(database).map_err(records)?,
-    );
+    let (reader, store) = (Reader::new(), Store::open(database).map_err(records)?);
     let mut trail = Trail::open(database.parent().unwrap_or(std::path::Path::new(".")));
     report(
         Status::NoGame,
@@ -726,6 +802,10 @@ fn run(
     // The attack screen, from frame to frame.
     let mut standing = Standing::default();
 
+    // Watch-thread-exclusive GPU compute engine (never shared under a mutex with WGC).
+    let mut gpu: Option<GpuEngine> = None;
+    let gpu_disabled = Arc::new(AtomicBool::new(false));
+
     // Cached screen state reused across static (GPU diff == 0) frames.
     let mut last_read = ReadScreen::Other;
     let mut last_list_marks: Option<Vec<Mark>> = None;
@@ -737,7 +817,7 @@ fn run(
     live.attach_gpu_frame(latest.clone());
 
     let (seen, window) = channel();
-    let frames = capture::frames(reader.clone(), latest.clone(), move |what| {
+    let frames = capture::frames(latest.clone(), Arc::clone(&gpu_disabled), move |what| {
         let _ = seen.send(what);
     });
     let (mut status, mut trouble) = (Status::NoGame, None);
@@ -765,6 +845,9 @@ fn run(
                 }
                 Seen::Gone => {
                     resync.mark_stale();
+                    if let Some(mut engine) = gpu.take() {
+                        engine.clear_frame();
+                    }
                     live.note_window_gone();
                     None
                 }
@@ -773,12 +856,39 @@ fn run(
         let event = match frames.recv_timeout(Duration::from_secs(1)) {
             Ok(event) if !paused.load(Ordering::Relaxed) => event,
             // Paused, or no frame for a while (no window, or one hidden): nothing to lie over.
-            Ok(_) | Err(RecvTimeoutError::Timeout) => {
+            Ok(dropped) => {
+                if let FrameEvent::Gpu { frame, .. } = dropped {
+                    latest.recycle(frame.into_inner());
+                }
                 resync.mark_stale();
                 if let Some(overlay) = &mut overlay {
                     overlay.hide();
                 }
                 if idle_trim.should_trim_on_idle() {
+                    if let Some(engine) = &mut gpu {
+                        engine.trim_scratch();
+                    }
+                    latest.trim_idle();
+                }
+                let is_paused = paused.load(Ordering::Relaxed);
+                let now = if is_paused {
+                    Status::Paused
+                } else {
+                    trouble.clone().map_or(Status::NoGame, Status::Failed)
+                };
+                live.note_idle_or_paused(now.clone(), is_paused);
+                tell(now, &mut status);
+                continue;
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                resync.mark_stale();
+                if let Some(overlay) = &mut overlay {
+                    overlay.hide();
+                }
+                if idle_trim.should_trim_on_idle() {
+                    if let Some(engine) = &mut gpu {
+                        engine.trim_scratch();
+                    }
                     latest.trim_idle();
                 }
                 let is_paused = paused.load(Ordering::Relaxed);
@@ -796,31 +906,63 @@ fn run(
         idle_trim.note_active();
         let now = Instant::now();
         let (origin, in_front, size, frame_changed, backend) = match event {
-            FrameEvent::Changed {
+            FrameEvent::Gpu {
                 origin,
                 in_front,
                 size,
-            }
-            | FrameEvent::Unchanged {
-                origin,
-                in_front,
-                size,
+                frame,
             } => {
-                let is_changed = matches!(event, FrameEvent::Changed { .. });
-                if resync.should_inspect(is_changed) {
-                    let tops = listing.tops().to_vec();
-                    if let Some(read) =
-                        latest.with_engine(|gpu| inspect_gpu(&reader, &mut standing, gpu, &tops))
-                    {
-                        last_read = read;
-                        resync.mark_synced();
-                    } else {
-                        last_read = ReadScreen::Other;
+                let tex = frame.into_inner();
+                let needs_init = gpu.as_ref().is_none_or(|e| !e.same_device(&tex.device));
+                if needs_init {
+                    match reader.gpu_on_device(tex.device.clone(), tex.context.clone()) {
+                        Ok(engine) => {
+                            gpu = Some(engine);
+                            resync.mark_stale();
+                        }
+                        Err(_) => {
+                            gpu = None;
+                            gpu_disabled.store(true, Ordering::Relaxed);
+                        }
                     }
-                    last_list_marks = None;
-                    (origin, in_front, size, true, CaptureBackend::Gpu)
-                } else {
-                    (origin, in_front, size, false, CaptureBackend::Gpu)
+                }
+                let diff_outcome = gpu
+                    .as_mut()
+                    .map(|engine| engine.accept_incoming(Arc::clone(&tex)));
+                match diff_outcome {
+                    Some(Ok((diff_changed, prev))) => {
+                        if let Some(prev) = prev {
+                            latest.recycle(prev);
+                        }
+                        if resync.should_inspect(diff_changed) {
+                            let tops = listing.tops().to_vec();
+                            let engine = gpu.as_mut().expect("gpu engine initialized");
+                            last_read = inspect_gpu(&reader, &mut standing, engine, &tops);
+                            resync.mark_synced();
+                            last_list_marks = None;
+                            (origin, in_front, size, true, CaptureBackend::Gpu)
+                        } else {
+                            (origin, in_front, size, false, CaptureBackend::Gpu)
+                        }
+                    }
+                    Some(Err(_)) | None => {
+                        gpu = None;
+                        gpu_disabled.store(true, Ordering::Relaxed);
+                        if let Ok(img) = tex.readback_full_rgb() {
+                            let frame = Arc::new(img);
+                            live.set_cpu_frame(Some(Arc::clone(&frame)));
+                            let size = frame.dimensions();
+                            let tops = listing.tops().to_vec();
+                            last_read = inspect_cpu(&reader, &mut standing, &frame, &tops);
+                            last_list_marks = None;
+                            resync.mark_synced();
+                            (origin, in_front, size, true, CaptureBackend::Cpu)
+                        } else {
+                            last_read = ReadScreen::Other;
+                            last_list_marks = None;
+                            (origin, in_front, size, false, CaptureBackend::Cpu)
+                        }
+                    }
                 }
             }
             FrameEvent::Cpu(shot) => {
@@ -915,8 +1057,9 @@ fn run(
         {
             screen = Some(Screen::List);
             // On unchanged frames where the list already settled, reuse cached badges without
-            // re-querying SQLite; if still settling (first frame), advance `listing.see`.
-            if frame_changed || last_list_marks.is_none() {
+            // re-querying SQLite; if still settling (first frame or after jump/scroll onto
+            // new rows), advance `listing.see` on the next tick.
+            if frame_changed || last_list_marks.is_none() || !listing.settled() {
                 let told = listing.see(&store, rows, picture, since, clock(), now);
                 if let Some(read) = told.map_err(records)? {
                     let list_marks = guide::for_list(&read, since.is_some());
@@ -1737,6 +1880,208 @@ mod tests {
         assert!(
             !trim.should_trim_on_idle(),
             "stays suppressed again until the next active frame"
+        );
+    }
+
+    #[test]
+    fn fast_scroll_with_one_row_overlap_tracks_when_confirmed_by_picture() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let start = Instant::now();
+        let after = |ms: u64| start + Duration::from_millis(ms);
+        let mut listing = Listing::default();
+
+        // Populate DB with the first 6 rows of `LIST` (including row 0) and mark row 2 as read.
+        let seed = [0.0; 3].into_iter().chain(scrolled(0.0, 600.0, 25.0));
+        look(&mut listing, &store, &LIST, 0, seed);
+        let listed_before = store.listed(0).unwrap();
+        let count_before = listed_before.len();
+        let battle = store.keep(&record(2)).unwrap();
+        store.link(listed_before[2].id, battle.id).unwrap();
+
+        // Reopen at top (rows 0, 1, 2 in full sight) and settle.
+        listing.miss(false);
+        let top_rows = sight(&LIST, 0, 0.0);
+        let top_pic = drawn(&LIST, 0.0);
+        assert_eq!(top_rows.len(), 3, "rows 0, 1, 2 in full sight");
+        listing
+            .see(&store, &top_rows, &top_pic, Some(FIRST), FIRST, after(100))
+            .unwrap();
+        let settled = listing
+            .see(&store, &top_rows, &top_pic, Some(FIRST), FIRST, after(116))
+            .unwrap()
+            .expect("top rows told");
+        assert_eq!(settled.len(), 3);
+        assert!(settled[2].1, "row 2 is read");
+
+        // Fast mouse-wheel scroll by 2 full rows (349.4 px) in a single frame:
+        // now rows 2, 3, 4 are in full sight -> ONLY row 2 overlaps with [0, 1, 2].
+        let jumped_rows = sight(&LIST, 0, 349.4);
+        let jumped_pic = drawn(&LIST, 0.0 + 349.4);
+        assert_eq!(jumped_rows.len(), 3, "rows 2, 3, 4 in full sight");
+        let told = listing
+            .see(
+                &store,
+                &jumped_rows,
+                &jumped_pic,
+                Some(FIRST),
+                FIRST,
+                after(132),
+            )
+            .unwrap()
+            .expect("1-row overlap confirmed by picture tracks immediately on frame 1");
+        assert_eq!(told.len(), 3, "all three known rows carry badges at once");
+        assert_eq!(
+            told.iter().map(|&(_, read)| read).collect::<Vec<_>>(),
+            vec![true, false, false],
+            "row 2 keeps read badge while rows 3 and 4 show unread"
+        );
+        assert_eq!(
+            store.listed(0).unwrap().len(),
+            count_before,
+            "zero extra DB rows inserted"
+        );
+    }
+
+    #[test]
+    fn multi_row_jump_onto_known_rows_marks_immediately_without_db_writes() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let start = Instant::now();
+        let after = |ms: u64| start + Duration::from_millis(ms);
+        let mut listing = Listing::default();
+
+        // Populate DB with the first 12 rows of `LIST` (including row 0), and link a battle to row 7.
+        let seed = [0.0; 3].into_iter().chain(scrolled(0.0, 1500.0, 40.0));
+        look(&mut listing, &store, &LIST, 0, seed);
+        let listed = store.listed(0).unwrap();
+        let db_rows_before = listed.len();
+        assert!(db_rows_before >= 10);
+        let battle = store.keep(&record(5)).unwrap();
+        store.link(listed[7].id, battle.id).unwrap();
+
+        // Start settled at the top (rows 0, 1, 2).
+        listing.miss(false);
+        let top_rows = sight(&LIST, 0, 0.0);
+        let top_pic = drawn(&LIST, 0.0);
+        listing
+            .see(&store, &top_rows, &top_pic, Some(FIRST), FIRST, after(100))
+            .unwrap();
+        listing
+            .see(&store, &top_rows, &top_pic, Some(FIRST), FIRST, after(116))
+            .unwrap();
+        assert!(listing.settled());
+
+        // Jump 7 rows down (zero overlap with [0, 1, 2]) straight onto known rows [7, 8, 9].
+        let jump_down = 7.0 * 174.7;
+        let jump_rows = sight(&LIST, 0, jump_down);
+        let jump_pic = drawn(&LIST, jump_down);
+        assert_eq!(jump_rows.len(), 3, "rows 7, 8, 9 in full sight");
+        let told = listing
+            .see(
+                &store,
+                &jump_rows,
+                &jump_pic,
+                Some(FIRST),
+                FIRST,
+                after(132),
+            )
+            .unwrap()
+            .expect("known rows on jump frame return marks immediately");
+        assert_eq!(
+            told.iter().map(|&(_, read)| read).collect::<Vec<_>>(),
+            vec![true, false, false],
+            "row 7 read badge tracks on frame 1 of multi-row jump"
+        );
+        assert!(
+            !listing.settled(),
+            "jump frame remains unsettled so the next static frame runs confirmation"
+        );
+        assert_eq!(
+            store.listed(0).unwrap().len(),
+            db_rows_before,
+            "read-only jump lookup inserts zero DB rows"
+        );
+    }
+
+    #[test]
+    fn multi_row_jump_onto_unseen_rows_returns_none_with_zero_db_inserts() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let start = Instant::now();
+        let after = |ms: u64| start + Duration::from_millis(ms);
+        let mut listing = Listing::default();
+
+        // Settle on rows 0, 1, 2 only (rows 6.. are never in DB).
+        let top_rows = sight(&LIST, 0, 0.0);
+        let top_pic = drawn(&LIST, 0.0);
+        listing
+            .see(&store, &top_rows, &top_pic, Some(FIRST), FIRST, after(100))
+            .unwrap();
+        listing
+            .see(&store, &top_rows, &top_pic, Some(FIRST), FIRST, after(116))
+            .unwrap();
+        let db_rows_before = store.listed(0).unwrap().len();
+        assert_eq!(db_rows_before, 3);
+
+        // Jump onto brand-new unseen rows [6, 7, 8] -> must return None and insert nothing.
+        let jump_down = 6.0 * 174.7;
+        let unseen_rows = sight(&LIST, 0, jump_down);
+        let unseen_pic = drawn(&LIST, jump_down);
+        let told = listing
+            .see(
+                &store,
+                &unseen_rows,
+                &unseen_pic,
+                Some(FIRST),
+                FIRST,
+                after(132),
+            )
+            .unwrap();
+        assert_eq!(told, None, "brand-new unseen rows require 2 frames");
+        assert_eq!(
+            store.listed(0).unwrap().len(),
+            db_rows_before,
+            "zero DB inserts on single-frame unseen jump"
+        );
+        assert_eq!(
+            store.known(&named(4)).unwrap(),
+            None,
+            "zero player rows inserted for unseen opponent"
+        );
+    }
+
+    #[test]
+    fn dimmed_faint_misread_frame_returns_none_and_does_not_pollute_db() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let start = Instant::now();
+        let after = |ms: u64| start + Duration::from_millis(ms);
+        let mut listing = Listing::default();
+
+        let rows = [shown(398.0, 5, 1), shown(572.0, 7, 9)];
+        let pic = drawn(&LIST, 0.0);
+        listing
+            .see(&store, &rows, &pic, Some(1000), 1000, after(100))
+            .unwrap();
+        let settled = listing
+            .see(&store, &rows, &pic, Some(1000), 1000, after(116))
+            .unwrap();
+        assert_eq!(settled, Some(vec![(398.0, false), (572.0, false)]));
+        let db_rows_before = store.listed(0).unwrap().len();
+
+        // Dimmed frame misreads rows completely (and dims the picture by 50%).
+        let faint = [shown(398.0, 2, 3), shown(572.0, 3, 4)];
+        let dimmed_pic: Vec<Band> = pic.iter().map(|b| b.map(|v| v / 2)).collect();
+        let told = listing
+            .see(&store, &faint, &dimmed_pic, Some(1000), 1000, after(132))
+            .unwrap();
+        assert_eq!(told, None, "faint misread frame must return None");
+        assert_eq!(
+            store.listed(0).unwrap().len(),
+            db_rows_before,
+            "faint misread frame must not insert into DB"
+        );
+        assert_eq!(
+            store.known(&plate(2)).unwrap(),
+            None,
+            "faint misread frame must not create player records"
         );
     }
 }

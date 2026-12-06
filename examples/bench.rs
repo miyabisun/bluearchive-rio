@@ -599,6 +599,16 @@ fn main() {
         bench("list (2370x1333)", 2, 10, || {
             std::hint::black_box(reader.list(&frame));
         });
+        let mut standing = bluearchive_rio::watch::Standing::default();
+        let tops = [398.0, 573.0, 747.0, 922.0];
+        bench("inspect_cpu list (2370x1333)", 3, 20, || {
+            std::hint::black_box(bluearchive_rio::watch::inspect_cpu(
+                &reader,
+                &mut standing,
+                &frame,
+                &tops,
+            ));
+        });
     }
     if let Some(frame) = load_fixture("opponent") {
         assert!(reader.front(&frame).is_some());
@@ -703,6 +713,25 @@ fn main() {
             assert_eq!(gpu_res, cpu_res, "GPU == CPU on list");
             bench("GPU list (2370x1333)", 3, 20, || {
                 std::hint::black_box(reader.list_gpu(&mut gpu));
+            });
+            let mut standing_gpu = bluearchive_rio::watch::Standing::default();
+            let mut standing_cpu = bluearchive_rio::watch::Standing::default();
+            let tops = [398.0, 573.0, 747.0, 922.0];
+            let syncs_before = gpu.readback_sync_count();
+            let gpu_screen =
+                bluearchive_rio::watch::inspect_gpu(&reader, &mut standing_gpu, &mut gpu, &tops);
+            let syncs_used = gpu.readback_sync_count() - syncs_before;
+            let cpu_screen =
+                bluearchive_rio::watch::inspect_cpu(&reader, &mut standing_cpu, &frame, &tops);
+            assert_eq!(gpu_screen, cpu_screen, "inspect_gpu == inspect_cpu on list");
+            println!("     inspect_gpu list GPU syncs: {syncs_used}");
+            bench("GPU inspect_gpu list (2370x1333)", 5, 40, || {
+                std::hint::black_box(bluearchive_rio::watch::inspect_gpu(
+                    &reader,
+                    &mut standing_gpu,
+                    &mut gpu,
+                    &tops,
+                ));
             });
         }
         if let Some(frame) = load_fixture("opponent") {

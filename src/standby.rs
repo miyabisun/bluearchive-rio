@@ -40,7 +40,7 @@ pub enum Place {
 pub type Team = [Place; 6];
 
 /// "攻撃編成", in the screen's top left corner.
-const TITLE: Area = (187.0, 14.0, 401.0, 74.5);
+pub(crate) const TITLE: Area = (187.0, 14.0, 401.0, 74.5);
 /// The bar the title stands on is white: this share of the title's place at least is
 /// light. Under the formation dialog the screen is dimmed and the title still shows (0.97
 /// like itself); the plates are not to be read then. Measured on 2026-12-02 over the
@@ -325,6 +325,17 @@ pub struct Sight {
     seen: [Option<(Inked, Option<i64>)>; 6],
 }
 
+/// Returns whether a cropped standby title ROI matches the bright "攻撃編成" title bar.
+#[cfg(windows)]
+pub(crate) fn title_matches(reader: &Reader, title: &RgbImage) -> bool {
+    let light = title
+        .pixels()
+        .filter(|pixel| pixel.0.into_iter().min().unwrap_or(0) >= 200)
+        .count();
+    (light as f32) >= LIGHT * (title.width() * title.height()) as f32
+        && likeness(&shape(title, ink, TITLE_SIZE), &reader.standing) >= LIKE
+}
+
 impl Sight {
     /// GPU-resident version of `Sight::read`: reads only the title, turn button, and 6 name
     /// ROIs directly from the GPU-resident frame without copying the full screen.
@@ -335,15 +346,20 @@ impl Sight {
         gpu: &mut crate::gpu::GpuEngine,
     ) -> Option<(Team, bool)> {
         let title = gpu.crop_area(TITLE, 0.0)?;
-        let light = title
-            .pixels()
-            .filter(|pixel| pixel.0.into_iter().min().unwrap_or(0) >= 200)
-            .count();
-        if (light as f32) < LIGHT * (title.width() * title.height()) as f32
-            || likeness(&shape(&title, ink, TITLE_SIZE), &reader.standing) < LIKE
-        {
+        if !title_matches(reader, &title) {
             return None;
         }
+        self.read_gpu_body(reader, gpu)
+    }
+
+    /// Reads the attack screen body from the GPU-resident frame assuming its title ROI has
+    /// already been matched.
+    #[cfg(windows)]
+    pub(crate) fn read_gpu_body(
+        &mut self,
+        reader: &Reader,
+        gpu: &mut crate::gpu::GpuEngine,
+    ) -> Option<(Team, bool)> {
         let mut team = [Place::Untold; 6];
         // Read turn button + all 6 name plate areas in ONE GPU sync.
         let mut reqs = Vec::with_capacity(7);

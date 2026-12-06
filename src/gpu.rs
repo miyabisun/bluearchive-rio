@@ -4,7 +4,15 @@
 //! - Batched L1 distance matrix against pre-uploaded student face templates (`match_faces_cs`)
 //! - Small ROI CPU readback and on-demand full-frame readback for MCP screenshots.
 
-use std::{ffi::c_void, mem::size_of, ptr};
+use std::{
+    ffi::c_void,
+    mem::size_of,
+    ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use image::RgbImage;
 use windows::{
@@ -258,14 +266,288 @@ struct MatchJob {
     use_cand_list: u32,
 }
 
-struct FramePair {
+/// Enables D3D11 multithread protection on an immediate device context so concurrent
+/// calls from `windows-capture`, the watch thread, and MCP readbacks serialize safely.
+pub(crate) fn enable_multithread_protection(context: &ID3D11DeviceContext) {
+    if let Ok(multithread) = context.cast::<ID3D11Multithread>() {
+        // SAFETY: `multithread` is a valid COM interface queried from `context`.
+        // The return value is the previous protection state, which we do not need.
+        unsafe {
+            let _ = multithread.SetMultithreadProtected(true);
+        }
+    }
+}
+
+/// GPU-resident RGBA8 client-area texture and its shader resource view.
+///
+/// Writers acquire exclusive ownership (`&mut GpuTex`, via fresh creation or `Arc::try_unwrap`)
+/// before issuing `CopySubresourceRegion` / `UpdateSubresource`. Once shared in an `Arc<GpuTex>`,
+/// the texture is strictly read-only for watch-thread compute/ROI reads and MCP screenshots.
+pub(crate) struct GpuTex {
+    pub(crate) device: ID3D11Device,
+    pub(crate) context: ID3D11DeviceContext,
+    pub(crate) tex: ID3D11Texture2D,
+    pub(crate) srv: ID3D11ShaderResourceView,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+// SAFETY: `ID3D11Device` is free-threaded, `ID3D11Multithread` protection is enabled on
+// `context` before any `GpuTex` is shared across threads, and writes require `&mut GpuTex`.
+unsafe impl Send for GpuTex {}
+unsafe impl Sync for GpuTex {}
+
+impl GpuTex {
+    /// Allocates a new GPU-resident RGBA8 texture and SRV on `device`.
+    pub(crate) fn new(
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        let (tex, srv) = create_frame_tex(&device, width, height)?;
+        Ok(Self {
+            device,
+            context,
+            tex,
+            srv,
+            width,
+            height,
+        })
+    }
+
+    /// Returns whether this texture resides on `device` with dimensions `(width, height)`.
+    pub(crate) fn same_device_and_size(
+        &self,
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        &self.device == device && self.width == width && self.height == height
+    }
+
+    /// Copies the client sub-rectangle `(left, top, width, height)` of a live capture texture
+    /// into this GPU texture asynchronously without stalling the caller on `Map(READ)`.
+    pub(crate) fn copy_from(
+        &mut self,
+        src: &ID3D11Texture2D,
+        (left, top, width, height): (u32, u32, u32, u32),
+    ) {
+        let src_box = D3D11_BOX {
+            left,
+            top,
+            front: 0,
+            right: left + width,
+            bottom: top + height,
+            back: 1,
+        };
+        // SAFETY: `self.tex` and `src` reside on the same D3D11 device, `&mut self` guarantees
+        // exclusive write access, and `(left, top, width, height)` was bounds-checked by caller.
+        unsafe {
+            self.context
+                .CopySubresourceRegion(&self.tex, 0, 0, 0, 0, src, 0, Some(&src_box));
+        }
+    }
+
+    /// Flushes deferred D3D11 destructions and asks DXGI to trim driver-retained scratch pools.
+    pub(crate) fn trim_device(&self) {
+        trim_d3d11_device(&self.device, &self.context);
+    }
+
+    /// Reads back the entire GPU-resident texture as tightly packed RGB8 using a temporary
+    /// staging texture that is released immediately after mapping.
+    pub(crate) fn readback_full_rgb(&self) -> Result<RgbImage, String> {
+        let staging = create_staging_tex(&self.device, self.width, self.height)?;
+        let src_box = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: self.width,
+            bottom: self.height,
+            back: 1,
+        };
+        // SAFETY: `staging` is `width x height` RGBA8 with `D3D11_CPU_ACCESS_READ`.
+        let rgb = unsafe {
+            self.context
+                .CopySubresourceRegion(&staging, 0, 0, 0, 0, &self.tex, 0, Some(&src_box));
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| format!("Map(full rgb staging) failed: {e}"))?;
+            let rgb = copy_rgba_to_rgb(
+                mapped.pData.cast::<u8>(),
+                mapped.RowPitch as usize,
+                0,
+                0,
+                self.width as usize,
+                self.height as usize,
+            );
+            self.context.Unmap(&staging, 0);
+            rgb
+        };
+        drop(staging);
+        // SAFETY: flushing allows D3D11 to reclaim the dropped staging texture immediately.
+        unsafe { self.context.Flush() };
+        RgbImage::from_raw(self.width, self.height, rgb)
+            .ok_or_else(|| "full RGB buffer size mismatch".to_owned())
+    }
+
+    /// Reads back the entire GPU-resident texture as tightly packed RGBA8 using a temporary
+    /// staging texture that is released immediately after mapping.
+    pub(crate) fn readback_full_rgba(&self) -> Result<(u32, u32, Vec<u8>), String> {
+        let staging = create_staging_tex(&self.device, self.width, self.height)?;
+        let src_box = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: self.width,
+            bottom: self.height,
+            back: 1,
+        };
+        let row_bytes = self.width as usize * 4;
+        let mut rgba = vec![0u8; row_bytes * self.height as usize];
+        // SAFETY: `staging` is `width x height` RGBA8 with `D3D11_CPU_ACCESS_READ`.
+        unsafe {
+            self.context
+                .CopySubresourceRegion(&staging, 0, 0, 0, 0, &self.tex, 0, Some(&src_box));
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| format!("Map(full rgba staging) failed: {e}"))?;
+            let pitch = mapped.RowPitch as usize;
+            let base = mapped.pData.cast::<u8>();
+            for y in 0..self.height as usize {
+                ptr::copy_nonoverlapping(
+                    base.add(y * pitch),
+                    rgba.as_mut_ptr().add(y * row_bytes),
+                    row_bytes,
+                );
+            }
+            self.context.Unmap(&staging, 0);
+        }
+        drop(staging);
+        // SAFETY: flushing allows D3D11 to reclaim the dropped staging texture immediately.
+        unsafe { self.context.Flush() };
+        Ok((self.width, self.height, rgba))
+    }
+}
+
+fn trim_d3d11_device(device: &ID3D11Device, context: &ID3D11DeviceContext) {
+    // SAFETY: immediate context and DXGI device belong to `device`.
+    unsafe {
+        context.Flush();
+        if let Ok(dxgi) = device.cast::<IDXGIDevice3>() {
+            dxgi.Trim();
+        }
+    }
+}
+
+/// Read-only view over a mapped D3D11 RGBA8 staging texture sub-rectangle.
+pub(crate) struct MappedRgba<'a> {
+    data: &'a [u8],
+    pitch: usize,
     width: u32,
     height: u32,
-    tex: [ID3D11Texture2D; 2],
-    srv: [ID3D11ShaderResourceView; 2],
-    /// Index of the most recently accepted resident frame.
-    latest: usize,
-    has_latest: bool,
+}
+
+impl<'a> MappedRgba<'a> {
+    #[inline]
+    pub(crate) fn width(&self) -> u32 {
+        self.width
+    }
+
+    #[inline]
+    pub(crate) fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Returns the RGBA8 bytes for row `y` (`width * 4` bytes).
+    #[inline]
+    pub(crate) fn row(&self, y: u32) -> &'a [u8] {
+        let start = y as usize * self.pitch;
+        &self.data[start..start + self.width as usize * 4]
+    }
+
+    /// Returns `[r, g, b]` at `(x, y)`.
+    #[inline]
+    pub(crate) fn rgb(&self, x: u32, y: u32) -> [u8; 3] {
+        let off = y as usize * self.pitch + x as usize * 4;
+        [self.data[off], self.data[off + 1], self.data[off + 2]]
+    }
+
+    /// Copies a small sub-rectangle `(rx, ry, w, h)` into a tightly packed `RgbImage`.
+    pub(crate) fn crop_rgb(&self, (rx, ry, w, h): (u32, u32, u32, u32)) -> Option<RgbImage> {
+        if w == 0 || h == 0 || rx + w > self.width || ry + h > self.height {
+            return None;
+        }
+        let mut rgb = vec![0u8; (w as usize) * (h as usize) * 3];
+        let dst_row_bytes = w as usize * 3;
+        for y in 0..h as usize {
+            let src_start = (ry as usize + y) * self.pitch + rx as usize * 4;
+            let src_row = &self.data[src_start..src_start + w as usize * 4];
+            let dst_row = &mut rgb[y * dst_row_bytes..(y + 1) * dst_row_bytes];
+            for (dst, src) in dst_row
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(src_row.as_chunks::<4>().0)
+            {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+            }
+        }
+        RgbImage::from_raw(w, h, rgb)
+    }
+}
+
+/// Panic-safe RAII guard that unmaps a D3D11 staging texture on drop.
+struct StagingMapGuard<'a> {
+    context: &'a ID3D11DeviceContext,
+    staging: &'a ID3D11Texture2D,
+}
+
+impl Drop for StagingMapGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `staging` was successfully mapped on `context` when this guard was created.
+        unsafe {
+            self.context.Unmap(self.staging, 0);
+        }
+    }
+}
+
+/// Unpacks RGBA8 pixels from a pitched D3D11 staging texture sub-rectangle into tightly
+/// packed RGB8 bytes.
+///
+/// # Safety
+/// `base` must be valid for reads up to `(dy + height - 1) * pitch + (dx + width) * 4` bytes.
+unsafe fn copy_rgba_to_rgb(
+    base: *const u8,
+    pitch: usize,
+    dx: usize,
+    dy: usize,
+    width: usize,
+    height: usize,
+) -> Vec<u8> {
+    let mut rgb = vec![0u8; width * height * 3];
+    let dst_row_bytes = width * 3;
+    for y in 0..height {
+        // SAFETY: guaranteed by caller's staging surface bounds contract.
+        let src_row =
+            unsafe { std::slice::from_raw_parts(base.add((dy + y) * pitch + dx * 4), width * 4) };
+        let dst_row = &mut rgb[y * dst_row_bytes..(y + 1) * dst_row_bytes];
+        for (dst, src) in dst_row
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(src_row.as_chunks::<4>().0)
+        {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+        }
+    }
+    rgb
 }
 
 struct StagingTex {
@@ -321,8 +603,10 @@ pub struct GpuEngine {
     cand_indices_buf: Option<DynamicBuf>,
     sums_buf: Option<RwBuf>,
     sums_staging: Option<ReadbackBuf>,
-    frames: Option<FramePair>,
+    current: Option<Arc<GpuTex>>,
+    upload_spare: Option<GpuTex>,
     staging: Option<StagingTex>,
+    readback_syncs: AtomicU64,
 }
 
 // SAFETY: `ID3D11Device` is free-threaded, `ID3D11Multithread` protection is enabled on the
@@ -711,13 +995,7 @@ impl GpuEngine {
     ) -> Result<Self, String> {
         // Protect the shared immediate context against concurrent calls from `windows-capture`,
         // the watch thread, and on-demand readback callers.
-        if let Ok(multithread) = context.cast::<ID3D11Multithread>() {
-            // SAFETY: `multithread` is a valid COM interface queried from `context`.
-            // The return value is the previous protection state, which we do not need.
-            unsafe {
-                let _ = multithread.SetMultithreadProtected(true);
-            }
-        }
+        enable_multithread_protection(&context);
 
         let diff_cs = compile_cs(&device, DIFF_HLSL)?;
         let extract_cs = compile_cs(&device, EXTRACT_HLSL)?;
@@ -791,21 +1069,23 @@ impl GpuEngine {
             cand_indices_buf: None,
             sums_buf: None,
             sums_staging: None,
-            frames: None,
+            current: None,
+            upload_spare: None,
             staging: None,
+            readback_syncs: AtomicU64::new(0),
         })
     }
 
     /// Flushes deferred D3D11 destructions and asks DXGI to trim driver-retained scratch
     /// memory (internal upload/staging pools) so Private Bytes stay minimal.
     pub fn trim(&self) {
-        // SAFETY: immediate context and DXGI device belong to `self.device`.
-        unsafe {
-            self.context.Flush();
-            if let Ok(dxgi) = self.device.cast::<IDXGIDevice3>() {
-                dxgi.Trim();
-            }
-        }
+        trim_d3d11_device(&self.device, &self.context);
+    }
+
+    /// Total number of synchronous `Map(D3D11_MAP_READ)` GPU readback barriers executed
+    /// by this engine since creation (used by tests and benchmarks).
+    pub fn readback_sync_count(&self) -> u64 {
+        self.readback_syncs.load(Ordering::Relaxed)
     }
 
     /// Returns whether this engine shares the same underlying D3D11 device as `other`.
@@ -813,17 +1093,15 @@ impl GpuEngine {
         &self.device == other
     }
 
-    /// Current GPU-resident frame dimensions, if any frame has been ingested.
+    /// Current GPU-resident frame dimensions, if any frame has been accepted.
     pub(crate) fn frame_dimensions(&self) -> Option<(u32, u32)> {
-        self.frames
-            .as_ref()
-            .filter(|f| f.has_latest)
-            .map(|f| (f.width, f.height))
+        self.current.as_ref().map(|f| (f.width, f.height))
     }
 
     /// Releases transient staging and compute scratch buffers and trims DXGI driver pools
-    /// while keeping the resident frame pair intact (e.g. when paused or idle).
+    /// while keeping the resident current frame intact (e.g. when paused or idle).
     pub fn trim_scratch(&mut self) {
+        self.upload_spare = None;
         self.staging = None;
         self.patches_buf = None;
         self.sums_buf = None;
@@ -834,7 +1112,7 @@ impl GpuEngine {
     /// Releases resident frames, staging textures, and transient scratch buffers (e.g. when
     /// the game window closes).
     pub(crate) fn clear_frame(&mut self) {
-        self.frames = None;
+        self.current = None;
         self.trim_scratch();
     }
 
@@ -847,107 +1125,45 @@ impl GpuEngine {
         (0, staging)
     }
 
-    fn ensure_frames(&mut self, width: u32, height: u32) -> Result<&mut FramePair, String> {
-        let recreate = self
-            .frames
-            .as_ref()
-            .is_none_or(|f| f.width != width || f.height != height);
-        if recreate {
-            let had_old = self.frames.take().is_some();
-            if had_old {
-                self.trim();
-            }
-            let (tex0, srv0) = create_frame_tex(&self.device, width, height)?;
-            let (tex1, srv1) = create_frame_tex(&self.device, width, height)?;
-            self.frames = Some(FramePair {
-                width,
-                height,
-                tex: [tex0, tex1],
-                srv: [srv0, srv1],
-                latest: 0,
-                has_latest: false,
-            });
-        }
-        Ok(self.frames.as_mut().expect("allocated above"))
-    }
-
-    /// Copies the client sub-rectangle `(left, top, width, height)` of a live capture
-    /// `ID3D11Texture2D` into VRAM and checks for pixel changes against the previous frame
-    /// entirely on the GPU. Returns `Ok(true)` when the frame changed (or is the first frame)
-    /// and `Ok(false)` when identical to the previous frame.
-    pub(crate) fn ingest_texture(
+    /// Accepts an incoming GPU-resident texture from the async WGC capture pipeline, runs
+    /// `diff_cs` against the last-inspected resident texture on the watch thread, promotes
+    /// `incoming` to current, and returns `(changed, previous_texture)` so the caller can
+    /// recycle `previous_texture` back into the capture spare pool.
+    pub(crate) fn accept_incoming(
         &mut self,
-        src: &ID3D11Texture2D,
-        (left, top, width, height): (u32, u32, u32, u32),
-    ) -> Result<bool, String> {
-        if width == 0 || height == 0 {
-            return Ok(false);
-        }
-        self.ensure_frames(width, height)?;
-        let (target_idx, prev_idx, had_prev) = {
-            let f = self.frames.as_ref().expect("exists");
-            if f.has_latest {
-                (1 - f.latest, f.latest, true)
-            } else {
-                (0, 0, false)
-            }
+        incoming: Arc<GpuTex>,
+    ) -> Result<(bool, Option<Arc<GpuTex>>), String> {
+        let Some(prev) = self.current.take() else {
+            self.current = Some(incoming);
+            return Ok((true, None));
         };
-
-        let src_box = D3D11_BOX {
-            left,
-            top,
-            front: 0,
-            right: left + width,
-            bottom: top + height,
-            back: 1,
-        };
-        {
-            let f = self.frames.as_ref().expect("exists");
-            // SAFETY: valid D3D11 textures on the same device and verified crop box.
-            unsafe {
-                self.context.CopySubresourceRegion(
-                    &f.tex[target_idx],
-                    0,
-                    0,
-                    0,
-                    0,
-                    src,
-                    0,
-                    Some(&src_box),
-                );
-            }
+        if prev.width != incoming.width || prev.height != incoming.height {
+            self.current = Some(incoming);
+            drop(prev);
+            self.trim();
+            return Ok((true, None));
         }
-
-        if !had_prev {
-            let f = self.frames.as_mut().expect("exists");
-            f.latest = target_idx;
-            f.has_latest = true;
-            return Ok(true);
-        }
-
-        let changed = self.dispatch_diff(target_idx, prev_idx, width, height)?;
-        if changed {
-            let f = self.frames.as_mut().expect("exists");
-            f.latest = target_idx;
-        }
-        Ok(changed)
+        let changed =
+            self.dispatch_diff_srvs(&incoming.srv, &prev.srv, incoming.width, incoming.height)?;
+        self.current = Some(incoming);
+        Ok((changed, Some(prev)))
     }
 
-    /// Uploads a CPU `RgbImage` into the resident GPU texture and runs GPU diff against
-    /// the previous resident frame. Returns `Ok(true)` if changed or first frame.
+    /// Uploads a CPU `RgbImage` into a GPU texture and runs GPU diff against the previous
+    /// resident frame. Returns `Ok(true)` if changed or first frame.
     pub fn ingest_rgb(&mut self, frame: &RgbImage) -> Result<bool, String> {
         let (width, height) = frame.dimensions();
         if width == 0 || height == 0 {
             return Ok(false);
         }
-        self.ensure_frames(width, height)?;
-        let (target_idx, prev_idx, had_prev) = {
-            let f = self.frames.as_ref().expect("exists");
-            if f.has_latest {
-                (1 - f.latest, f.latest, true)
-            } else {
-                (0, 0, false)
+        let target = match self.upload_spare.take() {
+            Some(tex) if tex.width == width && tex.height == height => tex,
+            Some(old) => {
+                drop(old);
+                self.trim();
+                GpuTex::new(self.device.clone(), self.context.clone(), width, height)?
             }
+            None => GpuTex::new(self.device.clone(), self.context.clone(), width, height)?,
         };
 
         let rgba_len = (width as usize) * (height as usize) * 4;
@@ -962,56 +1178,47 @@ impl GpuEngine {
             dst[1] = src[1];
             dst[2] = src[2];
         }
-        {
-            let f = self.frames.as_ref().expect("exists");
-            // SAFETY: `upload_rgba` holds `width * height * 4` RGBA8 bytes matching `tex`.
-            unsafe {
-                self.context.UpdateSubresource(
-                    &f.tex[target_idx],
-                    0,
-                    None,
-                    upload_rgba.as_ptr().cast(),
-                    width * 4,
-                    0,
-                );
-            }
+        // SAFETY: `upload_rgba` holds `width * height * 4` RGBA8 bytes matching `target.tex`.
+        unsafe {
+            self.context.UpdateSubresource(
+                &target.tex,
+                0,
+                None,
+                upload_rgba.as_ptr().cast(),
+                width * 4,
+                0,
+            );
         }
         drop(upload_rgba);
 
-        if !had_prev {
-            let f = self.frames.as_mut().expect("exists");
-            f.latest = target_idx;
-            f.has_latest = true;
-            return Ok(true);
-        }
-
-        let changed = self.dispatch_diff(target_idx, prev_idx, width, height)?;
-        if changed {
-            let f = self.frames.as_mut().expect("exists");
-            f.latest = target_idx;
+        let (changed, prev) = self.accept_incoming(Arc::new(target))?;
+        if let Some(prev) = prev
+            && prev.width == width
+            && prev.height == height
+            && let Ok(owned) = Arc::try_unwrap(prev)
+        {
+            self.upload_spare = Some(owned);
         }
         Ok(changed)
     }
 
-    /// Runs only the GPU diff shader between the two resident frame slots without re-uploading.
+    /// Runs only the GPU diff shader on the current resident frame without re-uploading.
     /// Useful for benchmarking pure GPU-resident static-frame diff latency.
     pub fn diff_resident_frames(&self) -> Result<bool, String> {
         let f = self
-            .frames
+            .current
             .as_ref()
-            .filter(|f| f.has_latest)
             .ok_or_else(|| "no resident frame".to_owned())?;
-        self.dispatch_diff(f.latest, f.latest, f.width, f.height)
+        self.dispatch_diff_srvs(&f.srv, &f.srv, f.width, f.height)
     }
 
-    fn dispatch_diff(
+    fn dispatch_diff_srvs(
         &self,
-        curr_idx: usize,
-        prev_idx: usize,
+        curr_srv: &ID3D11ShaderResourceView,
+        prev_srv: &ID3D11ShaderResourceView,
         width: u32,
         height: u32,
     ) -> Result<bool, String> {
-        let f = self.frames.as_ref().expect("frames exist");
         let params = DiffParams {
             width,
             height,
@@ -1039,7 +1246,7 @@ impl GpuEngine {
             self.context.CSSetShader(&self.diff_cs, None);
             let cbs = [Some(self.diff_cb.clone())];
             self.context.CSSetConstantBuffers(0, Some(&cbs));
-            let srvs = [Some(f.srv[curr_idx].clone()), Some(f.srv[prev_idx].clone())];
+            let srvs = [Some(curr_srv.clone()), Some(prev_srv.clone())];
             self.context.CSSetShaderResources(0, Some(&srvs));
             let uavs = [Some(self.diff_out.uav.clone())];
             self.context
@@ -1066,6 +1273,7 @@ impl GpuEngine {
                     Some(&mut read),
                 )
                 .map_err(|e| format!("Map(diff_staging) failed: {e}"))?;
+            self.readback_syncs.fetch_add(1, Ordering::Relaxed);
             let flag = ptr::read(read.pData.cast::<u32>());
             self.context.Unmap(&self.diff_staging.buf, 0);
             flag
@@ -1096,13 +1304,19 @@ impl GpuEngine {
                 .as_ref()
                 .map_or(height, |s| s.height.max(height));
             let combined_bytes = new_w as usize * new_h as usize * 4;
-            if combined_bytes > MAX_PERSISTENT_STAGING_BYTES {
-                return Ok((create_staging_tex(&self.device, width, height)?, true));
-            }
-            let tex = create_staging_tex(&self.device, new_w, new_h)?;
+            // If combining past and current dimensions exceeds the 4 MiB persistent cap
+            // (e.g. transitioning between 1656x485 damage columns and 1444x662 battle list),
+            // replace the persistent staging texture with the exact requested size instead
+            // of churning a temporary texture every frame.
+            let (alloc_w, alloc_h) = if combined_bytes <= MAX_PERSISTENT_STAGING_BYTES {
+                (new_w, new_h)
+            } else {
+                (width, height)
+            };
+            let tex = create_staging_tex(&self.device, alloc_w, alloc_h)?;
             self.staging = Some(StagingTex {
-                width: new_w,
-                height: new_h,
+                width: alloc_w,
+                height: alloc_h,
                 tex,
             });
         }
@@ -1112,19 +1326,20 @@ impl GpuEngine {
         ))
     }
 
-    /// Reads back a sub-rectangle `(left, top, width, height)` of the latest GPU-resident
-    /// frame into an `RgbImage` without copying the full screen.
-    pub(crate) fn read_roi_rgb(
+    /// Copies `(left, top, width, height)` of the latest GPU-resident frame into the staging
+    /// texture, maps it with a single `Map(D3D11_MAP_READ)` barrier, and passes a zero-copy
+    /// `MappedRgba` view to `f` before unmapping via RAII guard.
+    pub(crate) fn with_mapped_roi<R>(
         &mut self,
         (left, top, width, height): (u32, u32, u32, u32),
-    ) -> Result<RgbImage, String> {
+        f: impl FnOnce(MappedRgba<'_>) -> R,
+    ) -> Result<R, String> {
         let (frame_tex, fw, fh) = {
-            let f = self
-                .frames
+            let cur = self
+                .current
                 .as_ref()
-                .filter(|f| f.has_latest)
                 .ok_or_else(|| "no resident frame".to_owned())?;
-            (f.tex[f.latest].clone(), f.width, f.height)
+            (cur.tex.clone(), cur.width, cur.height)
         };
         if width == 0 || height == 0 || left + width > fw || top + height > fh {
             return Err("ROI out of resident frame bounds".to_owned());
@@ -1138,25 +1353,94 @@ impl GpuEngine {
             bottom: top + height,
             back: 1,
         };
-        let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+        let result = {
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            // SAFETY: `staging` is at least `width x height` RGBA8 with `D3D11_CPU_ACCESS_READ`.
+            unsafe {
+                self.context.CopySubresourceRegion(
+                    &staging,
+                    0,
+                    0,
+                    0,
+                    0,
+                    &frame_tex,
+                    0,
+                    Some(&src_box),
+                );
+                self.context
+                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .map_err(|e| format!("Map(roi staging) failed: {e}"))?;
+            }
+            self.readback_syncs.fetch_add(1, Ordering::Relaxed);
+            let _guard = StagingMapGuard {
+                context: &self.context,
+                staging: &staging,
+            };
+            let pitch = mapped.RowPitch as usize;
+            // SAFETY: D3D11 guarantees `mapped.pData` is valid for at least
+            // `(height - 1) * pitch + width * 4` bytes until `Unmap` runs on `_guard` drop.
+            let slice_len = (height as usize - 1) * pitch + width as usize * 4;
+            let data = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), slice_len) };
+            f(MappedRgba {
+                data,
+                pitch,
+                width,
+                height,
+            })
+        };
+        drop(staging);
+        if temporary {
+            // SAFETY: flushing allows D3D11 to reclaim the dropped staging texture immediately.
+            unsafe { self.context.Flush() };
+        }
+        Ok(result)
+    }
+
+    /// Reads back a sub-rectangle `(left, top, width, height)` of the latest GPU-resident
+    /// frame into an `RgbImage` without copying the full screen.
+    pub(crate) fn read_roi_rgb(
+        &mut self,
+        (left, top, width, height): (u32, u32, u32, u32),
+    ) -> Result<RgbImage, String> {
+        let (frame_tex, fw, fh) = {
+            let f = self
+                .current
+                .as_ref()
+                .ok_or_else(|| "no resident frame".to_owned())?;
+            (f.tex.clone(), f.width, f.height)
+        };
+        if width == 0 || height == 0 || left + width > fw || top + height > fh {
+            return Err("ROI out of resident frame bounds".to_owned());
+        }
+        let (staging, temporary) = self.acquire_staging(width, height)?;
+        let src_box = D3D11_BOX {
+            left,
+            top,
+            front: 0,
+            right: left + width,
+            bottom: top + height,
+            back: 1,
+        };
         // SAFETY: `staging` is at least `width x height` RGBA8 with `D3D11_CPU_ACCESS_READ`.
-        unsafe {
+        let rgb = unsafe {
             self.context
                 .CopySubresourceRegion(&staging, 0, 0, 0, 0, &frame_tex, 0, Some(&src_box));
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .map_err(|e| format!("Map(roi staging) failed: {e}"))?;
-            let pitch = mapped.RowPitch as usize;
-            let base = mapped.pData.cast::<u8>();
-            for y in 0..height as usize {
-                let row = std::slice::from_raw_parts(base.add(y * pitch), width as usize * 4);
-                for px in row.as_chunks::<4>().0 {
-                    rgb.extend_from_slice(&px[..3]);
-                }
-            }
+            self.readback_syncs.fetch_add(1, Ordering::Relaxed);
+            let rgb = copy_rgba_to_rgb(
+                mapped.pData.cast::<u8>(),
+                mapped.RowPitch as usize,
+                0,
+                0,
+                width as usize,
+                height as usize,
+            );
             self.context.Unmap(&staging, 0);
-        }
+            rgb
+        };
         drop(staging);
         if temporary {
             // SAFETY: flushing allows D3D11 to reclaim the dropped staging texture immediately.
@@ -1182,11 +1466,10 @@ impl GpuEngine {
         }
         let (frame_tex, fw, fh) = {
             let f = self
-                .frames
+                .current
                 .as_ref()
-                .filter(|f| f.has_latest)
                 .ok_or_else(|| "no resident frame".to_owned())?;
-            (f.tex[f.latest].clone(), f.width, f.height)
+            (f.tex.clone(), f.width, f.height)
         };
         // Pack rectangles into rows capped at `max_row_w` inside the reusable staging texture.
         let max_row_w = fw.max(2048);
@@ -1237,19 +1520,18 @@ impl GpuEngine {
             self.context
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .map_err(|e| format!("Map(batch roi staging) failed: {e}"))?;
+            self.readback_syncs.fetch_add(1, Ordering::Relaxed);
             let pitch = mapped.RowPitch as usize;
             let base = mapped.pData.cast::<u8>();
             for &(dx, dy, w, h) in &placements {
-                let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-                for y in 0..h as usize {
-                    let row = std::slice::from_raw_parts(
-                        base.add((dy as usize + y) * pitch + dx as usize * 4),
-                        w as usize * 4,
-                    );
-                    for px in row.as_chunks::<4>().0 {
-                        rgb.extend_from_slice(&px[..3]);
-                    }
-                }
+                let rgb = copy_rgba_to_rgb(
+                    base,
+                    pitch,
+                    dx as usize,
+                    dy as usize,
+                    w as usize,
+                    h as usize,
+                );
                 out.push(
                     RgbImage::from_raw(w, h, rgb)
                         .ok_or_else(|| "ROI buffer size mismatch".to_owned())?,
@@ -1290,6 +1572,29 @@ impl GpuEngine {
         self.read_rois_rgb(&rects).ok()
     }
 
+    /// Reads back multiple measured-screen areas in one GPU sync, returning `None` for any
+    /// area that falls outside the resident frame bounds without failing the remaining areas.
+    pub(crate) fn crop_areas_opt(&mut self, areas: &[(Area, f32)]) -> Vec<Option<RgbImage>> {
+        let mut out = vec![None; areas.len()];
+        let mut indices = Vec::with_capacity(areas.len());
+        let mut rects = Vec::with_capacity(areas.len());
+        for (idx, &(area, shift)) in areas.iter().enumerate() {
+            if let Some(rect) = self.area_rect(area, shift) {
+                indices.push(idx);
+                rects.push(rect);
+            }
+        }
+        if rects.is_empty() {
+            return out;
+        }
+        if let Ok(images) = self.read_rois_rgb(&rects) {
+            for (idx, img) in indices.into_iter().zip(images) {
+                out[idx] = Some(img);
+            }
+        }
+        out
+    }
+
     /// Reads back a measured-screen `area` (shifted by `shift` horizontally) from the latest
     /// GPU-resident frame as an `RgbImage`.
     pub(crate) fn crop_area(&mut self, area: Area, shift: f32) -> Option<RgbImage> {
@@ -1300,56 +1605,23 @@ impl GpuEngine {
     /// Reads back the entire latest GPU-resident frame as an `RgbImage` on demand
     /// (for MCP screenshot capture). Returns `Ok(None)` when no frame is resident.
     pub fn readback_full_rgb(&mut self) -> Result<Option<RgbImage>, String> {
-        let Some((w, h)) = self.frame_dimensions() else {
+        let Some(tex) = self.current.as_ref() else {
             return Ok(None);
         };
-        self.read_roi_rgb((0, 0, w, h)).map(Some)
+        let img = tex.readback_full_rgb()?;
+        self.readback_syncs.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(img))
     }
 
     /// Reads back the entire latest GPU-resident frame as tightly packed RGBA8 bytes + `(w, h)`
     /// on demand (for PNG/JPEG encoding in MCP tools).
-    pub(crate) fn readback_full_rgba(&mut self) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
-        let Some((w, h)) = self.frame_dimensions() else {
+    pub fn readback_full_rgba(&mut self) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+        let Some(tex) = self.current.as_ref() else {
             return Ok(None);
         };
-        let frame_tex = {
-            let f = self.frames.as_ref().expect("has_latest");
-            f.tex[f.latest].clone()
-        };
-        let staging = create_staging_tex(&self.device, w, h)?;
-        let src_box = D3D11_BOX {
-            left: 0,
-            top: 0,
-            front: 0,
-            right: w,
-            bottom: h,
-            back: 1,
-        };
-        let row_bytes = w as usize * 4;
-        let mut rgba = vec![0u8; row_bytes * h as usize];
-        // SAFETY: `staging` is `w x h` RGBA8 with `D3D11_CPU_ACCESS_READ`.
-        unsafe {
-            self.context
-                .CopySubresourceRegion(&staging, 0, 0, 0, 0, &frame_tex, 0, Some(&src_box));
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context
-                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .map_err(|e| format!("Map(full staging) failed: {e}"))?;
-            let pitch = mapped.RowPitch as usize;
-            let base = mapped.pData.cast::<u8>();
-            for y in 0..h as usize {
-                ptr::copy_nonoverlapping(
-                    base.add(y * pitch),
-                    rgba.as_mut_ptr().add(y * row_bytes),
-                    row_bytes,
-                );
-            }
-            self.context.Unmap(&staging, 0);
-        }
-        drop(staging);
-        // SAFETY: flushing allows D3D11 to reclaim the dropped staging texture immediately.
-        unsafe { self.context.Flush() };
-        Ok(Some((w, h, rgba)))
+        let rgba = tex.readback_full_rgba()?;
+        self.readback_syncs.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(rgba))
     }
 
     /// Resolves a batch of face queries on the latest GPU-resident frame in two GPU passes:
@@ -1368,11 +1640,10 @@ impl GpuEngine {
         }
         let (frame_srv, frame_size) = {
             let f = self
-                .frames
+                .current
                 .as_ref()
-                .filter(|f| f.has_latest)
                 .ok_or_else(|| "no resident frame".to_owned())?;
-            (f.srv[f.latest].clone(), (f.width, f.height))
+            (f.srv.clone(), (f.width, f.height))
         };
 
         let mut results: Vec<Option<i64>> = vec![None; queries.len()];
@@ -1638,13 +1909,17 @@ impl GpuEngine {
             self.context.CSSetShaderResources(0, Some(&empty_srv4));
         }
 
-        readback_u32(
+        let out = readback_u32(
             &self.device,
             &self.context,
             &sums_buf,
             &mut self.sums_staging,
             total_sums,
-        )
+        )?;
+        if !out.is_empty() {
+            self.readback_syncs.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(out)
     }
 }
 
@@ -1858,6 +2133,42 @@ mod tests {
         if let Some(frame) = load("list") {
             gpu.ingest_rgb(&frame).unwrap();
             assert_eq!(reader.list_gpu(&mut gpu), reader.list(&frame));
+            let mut standing_gpu = crate::watch::Standing::default();
+            let mut standing_cpu = crate::watch::Standing::default();
+            let listing_tops = [398.0, 573.0, 747.0, 922.0];
+            let syncs_before = gpu.readback_sync_count();
+            let gpu_screen =
+                crate::watch::inspect_gpu(&reader, &mut standing_gpu, &mut gpu, &listing_tops);
+            let syncs_used = gpu.readback_sync_count() - syncs_before;
+            let cpu_screen =
+                crate::watch::inspect_cpu(&reader, &mut standing_cpu, &frame, &listing_tops);
+            assert_eq!(gpu_screen, cpu_screen, "inspect_gpu == inspect_cpu on list");
+            assert!(
+                syncs_used <= 2,
+                "inspect_gpu on list must use <= 2 GPU syncs, used {syncs_used}"
+            );
+        }
+        for name in ["list-scrolled", "list-pressed"] {
+            if let Some(frame) = load(name) {
+                gpu.ingest_rgb(&frame).unwrap();
+                let mut standing_gpu = crate::watch::Standing::default();
+                let mut standing_cpu = crate::watch::Standing::default();
+                let listing_tops = [398.0, 551.0, 573.0, 726.0, 747.0];
+                let syncs_before = gpu.readback_sync_count();
+                let gpu_screen =
+                    crate::watch::inspect_gpu(&reader, &mut standing_gpu, &mut gpu, &listing_tops);
+                let syncs_used = gpu.readback_sync_count() - syncs_before;
+                let cpu_screen =
+                    crate::watch::inspect_cpu(&reader, &mut standing_cpu, &frame, &listing_tops);
+                assert_eq!(
+                    gpu_screen, cpu_screen,
+                    "inspect_gpu == inspect_cpu on {name}"
+                );
+                assert!(
+                    syncs_used <= 2,
+                    "inspect_gpu on {name} must use <= 2 GPU syncs, used {syncs_used}"
+                );
+            }
         }
         if let Some(frame) = load("opponent") {
             gpu.ingest_rgb(&frame).unwrap();
@@ -1894,5 +2205,129 @@ mod tests {
         // SAFETY: `mt` is a valid COM interface queried from `gpu.context`.
         let protected = unsafe { mt.GetMultithreadProtected() }.as_bool();
         assert!(protected, "D3D11 multithread protection must be enabled");
+    }
+
+    #[test]
+    fn async_incoming_pipeline_recycles_textures_and_serves_mcp_snapshots() {
+        let reader = Reader::new();
+        let Ok(mut gpu) = reader.gpu() else {
+            return;
+        };
+        let latest = crate::capture::LatestFrame::new();
+        let mut img_a = RgbImage::from_pixel(320, 180, Rgb([20, 40, 60]));
+        let img_b = {
+            let mut b = img_a.clone();
+            b.put_pixel(10, 10, Rgb([25, 40, 60]));
+            b
+        };
+
+        let upload = |tex: &mut super::GpuTex, img: &RgbImage| {
+            let mut rgba = vec![255u8; (img.width() * img.height() * 4) as usize];
+            for (dst, src) in rgba
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(img.as_raw().as_chunks::<3>().0)
+            {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+            }
+            // SAFETY: `rgba` matches `tex` RGBA8 dimensions.
+            unsafe {
+                tex.context.UpdateSubresource(
+                    &tex.tex,
+                    0,
+                    None,
+                    rgba.as_ptr().cast(),
+                    img.width() * 4,
+                    0,
+                );
+            }
+        };
+
+        // Frame 1 (A): WGC acquires write slot, copies, publishes to LatestFrame.
+        let mut slot1 = latest
+            .acquire_write_slot(&gpu.device, &gpu.context, 320, 180)
+            .unwrap();
+        upload(&mut slot1, &img_a);
+        let arc1 = std::sync::Arc::new(slot1);
+        latest.publish(std::sync::Arc::clone(&arc1));
+        assert_eq!(latest.dimensions(), Some((320, 180)));
+        assert_eq!(latest.snapshot_rgb().unwrap(), Some(img_a.clone()));
+
+        // Watch accepts Frame 1 -> first frame is changed.
+        let (changed1, prev1) = gpu.accept_incoming(arc1).unwrap();
+        assert!(changed1, "first incoming GPU frame is changed");
+        assert!(prev1.is_none());
+
+        // Frame 2 (identical A): watch diffs on watch thread -> unchanged, recycles prev.
+        let mut slot2 = latest
+            .acquire_write_slot(&gpu.device, &gpu.context, 320, 180)
+            .unwrap();
+        upload(&mut slot2, &img_a);
+        let arc2 = std::sync::Arc::new(slot2);
+        latest.publish(std::sync::Arc::clone(&arc2));
+        let (changed2, prev2) = gpu.accept_incoming(arc2).unwrap();
+        assert!(!changed2, "identical incoming GPU frame skips recognition");
+        latest.recycle(prev2.expect("previous texture returned for recycling"));
+
+        // Frame 3 (changed B): reuses recycled slot, watch detects single-pixel change.
+        let mut slot3 = latest
+            .acquire_write_slot(&gpu.device, &gpu.context, 320, 180)
+            .unwrap();
+        upload(&mut slot3, &img_b);
+        let arc3 = std::sync::Arc::new(slot3);
+        latest.publish(std::sync::Arc::clone(&arc3));
+        let (changed3, prev3) = gpu.accept_incoming(arc3).unwrap();
+        assert!(changed3, "modified incoming GPU frame detected");
+        latest.recycle(prev3.expect("previous texture returned for recycling"));
+        assert_eq!(latest.snapshot_rgb().unwrap(), Some(img_b));
+
+        // Window close clears both LatestFrame and watch GpuEngine; reopen starts fresh.
+        latest.clear();
+        gpu.clear_frame();
+        assert_eq!(latest.dimensions(), None);
+        assert_eq!(latest.snapshot_rgb().unwrap(), None);
+
+        img_a.put_pixel(0, 0, Rgb([99, 88, 77]));
+        let mut slot4 = latest
+            .acquire_write_slot(&gpu.device, &gpu.context, 320, 180)
+            .unwrap();
+        upload(&mut slot4, &img_a);
+        let arc4 = std::sync::Arc::new(slot4);
+        latest.publish(std::sync::Arc::clone(&arc4));
+        let (changed4, _) = gpu.accept_incoming(arc4).unwrap();
+        assert!(
+            changed4,
+            "first frame after window reopen always triggers inspect"
+        );
+    }
+
+    #[test]
+    fn persistent_staging_replaces_without_exceeding_cap_across_history_and_list() {
+        let reader = Reader::new();
+        let Ok(mut gpu) = reader.gpu() else {
+            return;
+        };
+        let frame = RgbImage::from_pixel(2370, 1333, Rgb([10, 20, 30]));
+        gpu.ingest_rgb(&frame).unwrap();
+        // History damage columns batch (~1656 x 485 = 3.06 MiB)
+        let _ = gpu.read_roi_rgb((0, 0, 1656, 485)).unwrap();
+        let (_, staging_history) = gpu.retained_cpu_bytes();
+        assert!(staging_history <= super::MAX_PERSISTENT_STAGING_BYTES);
+        // Battle list band (~1444 x 662 = 3.65 MiB); combined 1656x662 would exceed 4 MiB,
+        // so acquire_staging replaces the persistent staging texture instead of churning.
+        let _ = gpu.read_roi_rgb((463, 387, 1444, 662)).unwrap();
+        let (_, staging_list) = gpu.retained_cpu_bytes();
+        assert!(
+            staging_list <= super::MAX_PERSISTENT_STAGING_BYTES,
+            "persistent staging must stay <= 4 MiB: {staging_list}"
+        );
+        assert_eq!(
+            staging_list,
+            1444 * 662 * 4,
+            "persistent staging replaced with exact list band size for reuse"
+        );
     }
 }

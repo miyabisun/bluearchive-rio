@@ -22,7 +22,7 @@ pub struct Front {
 }
 
 /// "対戦相手", measured on a 2370×1333 window as the record's parts are.
-const TITLE: Area = (1070.0, 145.0, 1300.0, 215.0);
+pub(crate) const TITLE: Area = (1070.0, 145.0, 1300.0, 215.0);
 /// The middle of the icon on the first card of the opponent's row, the step to the next
 /// card and the side of the square the icon is drawn in: on 2026-11-17 nine cards fitted
 /// their students' icons 100 to 107 wide, 61 to 62 right and 48 to 51 below a card's corner.

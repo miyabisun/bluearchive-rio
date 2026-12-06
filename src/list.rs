@@ -84,7 +84,7 @@ pub struct Shown {
 /// "戦闘履歴", lower than the record's own title and its letters a little farther apart (they
 /// start at 1077, 1134, 1187 and 1242 here, at 1080, 1136, 1187 and 1240 there): looked for
 /// over these columns, it was 0.990 like the record's; over as many as the record's, 0.861.
-const TITLE: Area = (1066.0, 288.0, 1303.0, 358.0);
+pub(crate) const TITLE: Area = (1066.0, 288.0, 1303.0, 358.0);
 /// The rows of the screen the list shows its rows in.
 const SIGHT: (f32, f32) = (387.0, 1049.0);
 /// A column right of every row's button: white across a row, grey between two rows.
@@ -427,18 +427,191 @@ fn title_shape(sheet: &Sheet) -> Option<GrayImage> {
     Some(shape(&sheet.crop(TITLE, 0.0)?, ink, TITLE_SIZE))
 }
 
-/// GPU-resident version of `pressed`: reads only each candidate button's face ROI.
+/// A single-sync zero-copy view over `(ROW_ACROSS.0, SIGHT.0)..(ROW_ACROSS.1, SIGHT.1)` in
+/// the mapped D3D11 RGBA8 staging texture, allowing `tops`, every visible row's fields,
+/// `picture`, and `pressed` to be parsed directly with zero full-band copy or allocation.
+#[cfg(windows)]
+struct ListRoi<'a> {
+    mapped: crate::gpu::MappedRgba<'a>,
+    origin: (u32, u32),
+    frame_size: (u32, u32),
+    scale: f32,
+}
+
+#[cfg(windows)]
+impl<'a> ListRoi<'a> {
+    fn rect(&self, (left, top, right, bottom): Area) -> Option<(u32, u32, u32, u32)> {
+        let (x0, y0) = crate::history::spot(self.frame_size, self.scale, (left, top));
+        let (x1, y1) = crate::history::spot(self.frame_size, self.scale, (right, bottom));
+        let (x0, y0, x1, y1) = (x0.round(), y0.round(), x1.round(), y1.round());
+        let inside = x0 >= 0.0
+            && y0 >= 0.0
+            && x1 <= self.frame_size.0 as f32
+            && y1 <= self.frame_size.1 as f32
+            && x1 > x0
+            && y1 > y0;
+        if !inside {
+            return None;
+        }
+        let (x0, y0, x1, y1) = (x0 as u32, y0 as u32, x1 as u32, y1 as u32);
+        let (bx0, by0) = self.origin;
+        if x0 < bx0 || y0 < by0 || x1 > bx0 + self.mapped.width() || y1 > by0 + self.mapped.height()
+        {
+            return None;
+        }
+        Some((x0 - bx0, y0 - by0, x1 - x0, y1 - y0))
+    }
+
+    fn crop(&self, area: Area) -> Option<RgbImage> {
+        self.mapped.crop_rgb(self.rect(area)?)
+    }
+
+    fn shape_area(
+        &self,
+        area: Area,
+        of: fn(&Rgb<u8>) -> u8,
+        size: (u32, u32),
+    ) -> Option<GrayImage> {
+        let (rx, ry, w, h) = self.rect(area)?;
+        let mut buf = Vec::with_capacity((w * h) as usize);
+        for y in ry..ry + h {
+            let row = &self.mapped.row(y)[rx as usize * 4..(rx + w) as usize * 4];
+            for px in row.as_chunks::<4>().0 {
+                buf.push(of(&Rgb([px[0], px[1], px[2]])));
+            }
+        }
+        let drawn = GrayImage::from_raw(w, h, buf)?;
+        Some(image::imageops::resize(
+            &drawn,
+            size.0,
+            size.1,
+            image::imageops::FilterType::Triangle,
+        ))
+    }
+
+    fn picture(&self) -> Option<Vec<Band>> {
+        let (left, top) =
+            crate::history::spot(self.frame_size, self.scale, (ROW_ACROSS.0, SIGHT.0));
+        let (right, bottom) =
+            crate::history::spot(self.frame_size, self.scale, (BUTTON.0, SIGHT.1));
+        if left < 0.0
+            || top < 0.0
+            || right > self.frame_size.0 as f32
+            || bottom > self.frame_size.1 as f32
+        {
+            return None;
+        }
+        let wide = (right - left) / 12.0;
+        let (bx0, by0) = self.origin;
+        let max_y = self.mapped.height() - 1;
+        let part_fn = |y: u32, part: usize| {
+            let (from, to) = (left + part as f32 * wide, left + (part + 1) as f32 * wide);
+            let row = self.mapped.row(y);
+            let pixels = (from as u32..to as u32).step_by(2);
+            let (count, sum) = pixels.fold((0u32, 0u32), |(count, sum), x| {
+                let rx = (x - bx0) as usize;
+                (count + 1, sum + u32::from(row[rx * 4 + 1]))
+            });
+            sum / count.max(1)
+        };
+        let lines = (SIGHT.1 - SIGHT.0) as usize;
+        let sharp: Vec<[u32; 12]> = (0..lines)
+            .map(|line| {
+                let abs_y =
+                    ((top + (line as f32 + 0.5) * self.scale) as u32).min(self.frame_size.1 - 1);
+                let y = abs_y.saturating_sub(by0).min(max_y);
+                std::array::from_fn(|at| part_fn(y, at))
+            })
+            .collect();
+        let even = |line: usize| {
+            let near = &sharp[line.saturating_sub(EVEN / 2)..(line + EVEN / 2 + 1).min(lines)];
+            std::array::from_fn(|at| {
+                (near.iter().map(|line| line[at]).sum::<u32>() / near.len() as u32) as u8
+            })
+        };
+        Some((0..lines).map(even).collect())
+    }
+
+    fn pressed(&self, tops: &[f32]) -> Option<usize> {
+        let whole = (FACE.2 - FACE.0) * (FACE.3 - FACE.1) * self.scale * self.scale;
+        let mut found = None;
+        for (idx, &top) in tops.iter().enumerate() {
+            let (left, up, right, down) = part(FACE, top);
+            let white = self
+                .rect((left, up.max(SIGHT.0), right, down.min(SIGHT.1)))
+                .map_or(0usize, |(rx, ry, w, h)| {
+                    let mut count = 0usize;
+                    for y in ry..ry + h {
+                        let row = &self.mapped.row(y)[rx as usize * 4..(rx + w) as usize * 4];
+                        for px in row.as_chunks::<4>().0 {
+                            if px[0].min(px[1]).min(px[2]) >= RING_WHITE {
+                                count += 1;
+                            }
+                        }
+                    }
+                    count
+                });
+            if white as f32 >= RING * whole {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(idx);
+            }
+        }
+        found
+    }
+}
+
+/// Maps `(ROW_ACROSS.0, SIGHT.0)..(ROW_ACROSS.1, SIGHT.1)` from the GPU-resident frame in a
+/// single `Map(D3D11_MAP_READ)` barrier and runs `f` on the zero-copy `ListRoi` view.
+#[cfg(windows)]
+fn with_list_band<R>(
+    gpu: &mut crate::gpu::GpuEngine,
+    f: impl FnOnce(&ListRoi<'_>) -> Option<R>,
+) -> Option<R> {
+    let size = gpu.frame_dimensions()?;
+    let scale = gpu.frame_scale()?;
+    let (left, top) = crate::history::spot(size, scale, (ROW_ACROSS.0, SIGHT.0));
+    let (right, bottom) = crate::history::spot(size, scale, (ROW_ACROSS.1, SIGHT.1));
+    let bx0 = (left.floor().max(0.0) as u32).min(size.0);
+    let by0 = (top.floor().max(0.0) as u32).min(size.1);
+    let bx1 = (right.ceil().max(0.0) as u32).min(size.0);
+    let by1 = (bottom.ceil().max(0.0) as u32).min(size.1);
+    if bx1 <= bx0 || by1 <= by0 {
+        return None;
+    }
+    gpu.with_mapped_roi((bx0, by0, bx1 - bx0, by1 - by0), |mapped| {
+        let roi = ListRoi {
+            mapped,
+            origin: (bx0, by0),
+            frame_size: size,
+            scale,
+        };
+        f(&roi)
+    })
+    .ok()?
+}
+
+/// GPU-resident version of `pressed`: reads all candidate button face ROIs in one GPU sync.
 #[cfg(windows)]
 pub fn pressed_gpu(gpu: &mut crate::gpu::GpuEngine, tops: &[f32]) -> Option<usize> {
+    if tops.is_empty() {
+        return None;
+    }
     let scale = gpu.frame_scale()?;
     let whole = (FACE.2 - FACE.0) * (FACE.3 - FACE.1) * scale * scale;
+    let areas: Vec<(Area, f32)> = tops
+        .iter()
+        .map(|&top| {
+            let (left, up, right, down) = part(FACE, top);
+            ((left, up.max(SIGHT.0), right, down.min(SIGHT.1)), 0.0)
+        })
+        .collect();
+    let faces = gpu.crop_areas_opt(&areas);
     let ring = |pixel: &&Rgb<u8>| pixel.0.into_iter().min().unwrap_or(0) >= RING_WHITE;
     let mut found = None;
-    for (idx, &top) in tops.iter().enumerate() {
-        let (left, up, right, down) = part(FACE, top);
-        let white = gpu
-            .crop_area((left, up.max(SIGHT.0), right, down.min(SIGHT.1)), 0.0)
-            .map_or(0, |face| face.pixels().filter(ring).count());
+    for (idx, face) in faces.into_iter().enumerate() {
+        let white = face.map_or(0, |face| face.pixels().filter(ring).count());
         if white as f32 >= RING * whole {
             if found.is_some() {
                 return None;
@@ -449,7 +622,7 @@ pub fn pressed_gpu(gpu: &mut crate::gpu::GpuEngine, tops: &[f32]) -> Option<usiz
     found
 }
 
-/// GPU-resident version of `picture`: reads only the list scroll region ROI.
+/// GPU-resident version of `picture`: reads only the list scroll region ROI in one GPU sync.
 #[cfg(windows)]
 pub fn picture_gpu(gpu: &mut crate::gpu::GpuEngine) -> Option<Vec<Band>> {
     let size = gpu.frame_dimensions()?;
@@ -461,107 +634,165 @@ pub fn picture_gpu(gpu: &mut crate::gpu::GpuEngine) -> Option<Vec<Band>> {
     }
     let (x0, y0) = (left.floor() as u32, top.floor() as u32);
     let (x1, y1) = (right.ceil() as u32, bottom.ceil() as u32);
-    let roi = gpu.read_roi_rgb((x0, y0, x1 - x0, y1 - y0)).ok()?;
-    let wide = (right - left) / 12.0;
-    let lx = left - x0 as f32;
-    let ly = top - y0 as f32;
-    let part_fn = |y: u32, part: usize| {
-        let (from, to) = (lx + part as f32 * wide, lx + (part + 1) as f32 * wide);
-        let pixels = (from as u32..to as u32).step_by(2);
-        let (count, sum) = pixels.fold((0, 0), |(count, sum), x| {
-            (count + 1, sum + u32::from(roi.get_pixel(x, y).0[1]))
-        });
-        sum / count.max(1)
-    };
-    let lines = (SIGHT.1 - SIGHT.0) as usize;
-    let sharp: Vec<[u32; 12]> = (0..lines)
-        .map(|line| {
-            let y = (ly + (line as f32 + 0.5) * scale) as u32;
-            std::array::from_fn(|at| part_fn(y.min(roi.height() - 1), at))
-        })
-        .collect();
-    let even = |line: usize| {
-        let near = &sharp[line.saturating_sub(EVEN / 2)..(line + EVEN / 2 + 1).min(lines)];
-        std::array::from_fn(|at| {
-            (near.iter().map(|line| line[at]).sum::<u32>() / near.len() as u32) as u8
-        })
-    };
-    Some((0..lines).map(even).collect())
+    gpu.with_mapped_roi((x0, y0, x1 - x0, y1 - y0), |mapped| {
+        let roi = ListRoi {
+            mapped,
+            origin: (x0, y0),
+            frame_size: size,
+            scale,
+        };
+        roi.picture()
+    })
+    .ok()?
 }
 
 /// The rows in full sight of a frame's list of battle records, read directly from the
-/// GPU-resident frame via small ROI readbacks.
+/// GPU-resident frame with batched single-ROI readback.
 impl Reader {
+    /// Checks the list title and reads all visible rows in at most 2 GPU syncs (1 for title,
+    /// 1 for the entire list band).
     #[cfg(windows)]
     pub fn list_gpu(&self, gpu: &mut crate::gpu::GpuEngine) -> Option<Vec<Shown>> {
         let title = gpu.crop_area(TITLE, 0.0)?;
         if likeness(&shape(&title, ink, TITLE_SIZE), &self.title) < LIKE {
             return None;
         }
-        let size = gpu.frame_dimensions()?;
-        let scale = gpu.frame_scale()?;
-        let (x, top) = crate::history::spot(size, scale, (ROW_X, SIGHT.0));
-        let (_, bottom) = crate::history::spot(size, scale, (ROW_X, SIGHT.1));
+        with_list_band(gpu, |roi| self.rows_from_roi(roi))
+    }
+
+    /// Reads the entire battle-history list screen (`rows`, `picture`, and `pressed`) in a
+    /// single GPU sync (`(ROW_ACROSS.0, SIGHT.0)..(ROW_ACROSS.1, SIGHT.1)`), assuming the
+    /// list title ROI was already matched in Phase 1.
+    #[cfg(windows)]
+    pub(crate) fn list_screen_gpu_body(
+        &self,
+        gpu: &mut crate::gpu::GpuEngine,
+        listing_tops: &[f32],
+    ) -> Option<(Vec<Shown>, Vec<Band>, Option<usize>)> {
+        with_list_band(gpu, |roi| {
+            let row_tops = self.row_tops_from_roi(roi)?;
+            let (rows, picture, pressed) = std::thread::scope(|s| {
+                let pic_handle = s.spawn(|| roi.picture().unwrap_or_default());
+                let row_handles: Vec<_> = row_tops
+                    .iter()
+                    .map(|&row_top| s.spawn(move || self.row_from_roi(roi, row_top)))
+                    .collect();
+                let pressed = roi.pressed(listing_tops);
+                let rows: Vec<Shown> = row_tops
+                    .into_iter()
+                    .zip(row_handles)
+                    .map(|(top, h)| Shown {
+                        top,
+                        row: h.join().expect("list row worker"),
+                    })
+                    .collect();
+                let picture = pic_handle.join().expect("list picture worker");
+                (rows, picture, pressed)
+            });
+            Some((rows, picture, pressed))
+        })
+    }
+
+    #[cfg(windows)]
+    fn row_tops_from_roi(&self, roi: &ListRoi<'_>) -> Option<Vec<f32>> {
+        let (x, top) = crate::history::spot(roi.frame_size, roi.scale, (ROW_X, SIGHT.0));
+        let (_, bottom) = crate::history::spot(roi.frame_size, roi.scale, (ROW_X, SIGHT.1));
         let (x, top, bottom) = (x.round() as u32, top.round() as u32, bottom.round() as u32);
-        if x >= size.0 || bottom > size.1 || bottom <= top {
+        if x >= roi.frame_size.0 || bottom > roi.frame_size.1 || bottom <= top {
             return None;
         }
-        let col_img = gpu.read_roi_rgb((x, top, 1, bottom - top)).ok()?;
-        let column: Vec<bool> = (0..col_img.height())
-            .map(|y| white(col_img.get_pixel(0, y)))
+        let (bx0, by0) = roi.origin;
+        if x < bx0
+            || top < by0
+            || x >= bx0 + roi.mapped.width()
+            || bottom > by0 + roi.mapped.height()
+        {
+            return None;
+        }
+        let rx = x - bx0;
+        let column: Vec<bool> = (top - by0..bottom - by0)
+            .map(|y| white(&Rgb(roi.mapped.rgb(rx, y))))
             .collect();
-        let rows = tops(&column, ROW_TALL * scale, ROW_SLACK);
         Some(
-            rows.into_iter()
-                .map(|row| {
-                    let row_top = SIGHT.0 + row / scale;
-                    Shown {
-                        top: row_top,
-                        row: self.row_gpu(gpu, scale, row_top),
-                    }
-                })
+            tops(&column, ROW_TALL * roi.scale, ROW_SLACK)
+                .into_iter()
+                .map(|row| SIGHT.0 + row / roi.scale)
                 .collect(),
         )
     }
 
     #[cfg(windows)]
-    fn row_gpu(&self, gpu: &mut crate::gpu::GpuEngine, scale: f32, top: f32) -> Option<Row> {
-        let role = shape(&gpu.crop_area(part(ROLE, top), 0.0)?, blue, ROLE_SIZE);
+    fn rows_from_roi(&self, roi: &ListRoi<'_>) -> Option<Vec<Shown>> {
+        let row_tops = self.row_tops_from_roi(roi)?;
+        if row_tops.len() <= 1 {
+            return Some(
+                row_tops
+                    .into_iter()
+                    .map(|top| Shown {
+                        top,
+                        row: self.row_from_roi(roi, top),
+                    })
+                    .collect(),
+            );
+        }
+        Some(std::thread::scope(|s| {
+            let handles: Vec<_> = row_tops
+                .iter()
+                .map(|&top| s.spawn(move || self.row_from_roi(roi, top)))
+                .collect();
+            row_tops
+                .into_iter()
+                .zip(handles)
+                .map(|(top, h)| Shown {
+                    top,
+                    row: h.join().expect("list row worker"),
+                })
+                .collect()
+        }))
+    }
+
+    #[cfg(windows)]
+    fn row_from_roi(&self, roi: &ListRoi<'_>, top: f32) -> Option<Row> {
+        let role = roi.shape_area(part(ROLE, top), blue, ROLE_SIZE)?;
         let [attack, defense] = self.roles.each_ref().map(|known| likeness(&role, known));
         if attack.max(defense) < LIKE || attack.min(defense) >= LIKE {
             return None;
         }
-        let icon = shape(&gpu.crop_area(part(ICON, top), 0.0)?, blue, ICON_SIZE);
+        let icon = roi.shape_area(part(ICON, top), blue, ICON_SIZE)?;
         let hidden = likeness(&icon, &self.anonymous);
         let opponent = if hidden >= LIKE {
             None
         } else if hidden <= UNLIKE {
-            Some(plate(&gpu.crop_area(part(NAME, top), 0.0)?, scale)?)
+            Some(plate(&roi.crop(part(NAME, top))?, roi.scale)?)
         } else {
             return None;
         };
-        let ago_area = gpu.crop_area(part(AGO, top), 0.0)?;
+        let ago_rect = roi.rect(part(AGO, top))?;
+        let line = Line::from_mapped(&roi.mapped, ago_rect, roi.scale)?;
         Some(Row {
             attacked: attack > defense,
-            won: won(&gpu.crop_area(part(RESULT, top), 0.0)?)?,
+            won: won(&roi.crop(part(RESULT, top))?)?,
             opponent,
-            ago: self.ago_from_area(&ago_area, scale)?,
+            ago: self.ago_from_line(&line)?,
         })
-    }
-
-    #[cfg(windows)]
-    fn ago_from_area(&self, area: &RgbImage, scale: f32) -> Option<Ago> {
-        let line = Line::from_area(area, scale)?;
-        self.ago_from_line(&line)
     }
 }
 
 impl Line {
     #[cfg(windows)]
-    fn from_area(area: &RgbImage, scale: f32) -> Option<Self> {
-        let ink = GrayImage::from_fn(area.width(), area.height(), |x, y| {
-            image::Luma([ink(area.get_pixel(x, y))])
-        });
+    fn from_mapped(
+        mapped: &crate::gpu::MappedRgba<'_>,
+        (rx, ry, w, h): (u32, u32, u32, u32),
+        scale: f32,
+    ) -> Option<Self> {
+        let mut ink_buf = Vec::with_capacity((w * h) as usize);
+        for y in ry..ry + h {
+            let row = &mapped.row(y)[rx as usize * 4..(rx + w) as usize * 4];
+            for px in row.as_chunks::<4>().0 {
+                ink_buf.push(ink(&Rgb([px[0], px[1], px[2]])));
+            }
+        }
+        let ink = GrayImage::from_raw(w, h, ink_buf)?;
         let inked = |x: u32, y: u32| ink.get_pixel(x, y).0[0] >= INKED;
         let column = |x: &u32| (0..ink.height()).any(|y| inked(*x, y));
         let row = |y: &u32| (0..ink.width()).any(|x| inked(x, *y));

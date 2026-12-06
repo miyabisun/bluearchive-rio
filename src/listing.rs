@@ -332,18 +332,15 @@ pub fn align(kept: &[Listed], seen: &[Option<Sighting>], carried: &[Option<i64>]
     matches
 }
 
-/// The moves of the list between two frames that their rows allow, the least first: `by`
-/// where every row of `now` is the row `by` further down in `before` (`same` tells two
-/// readings of one row), going by two rows read in both, or by all there are of fewer. None
-/// if the frames share too little: the list jumped, or it is another list. Several where
-/// the rows both frames show tell the same: such rows do not tell how far the list moved.
-pub fn shifts<T>(
+fn shifts_min<T>(
     before: &[Option<T>],
     now: &[Option<T>],
+    needed: usize,
     same: impl Fn(&T, &T) -> bool,
 ) -> Vec<isize> {
-    let read = |rows: &[Option<T>]| rows.iter().flatten().count();
-    let needed = read(before).min(read(now)).min(2);
+    if needed == 0 {
+        return Vec::new();
+    }
     let fits = |by: &isize| {
         let mut alike = 0;
         for (row, now) in now.iter().enumerate() {
@@ -357,8 +354,39 @@ pub fn shifts<T>(
         alike >= needed
     };
     let far = before.len().max(now.len()) as isize;
-    let moves = (0..far).flat_map(|by| [by, -by]).skip(1).filter(fits);
-    moves.filter(|_| needed > 0).collect()
+    (0..far)
+        .flat_map(|by| [by, -by])
+        .skip(1)
+        .filter(fits)
+        .collect()
+}
+
+/// The moves of the list between two frames that their rows allow, the least first: `by`
+/// where every row of `now` is the row `by` further down in `before` (`same` tells two
+/// readings of one row), going by two rows read in both, or by all there are of fewer. None
+/// if the frames share too little: the list jumped, or it is another list. Several where
+/// the rows both frames show tell the same: such rows do not tell how far the list moved.
+pub fn shifts<T>(
+    before: &[Option<T>],
+    now: &[Option<T>],
+    same: impl Fn(&T, &T) -> bool,
+) -> Vec<isize> {
+    let read = |rows: &[Option<T>]| rows.iter().flatten().count();
+    let needed = read(before).min(read(now)).min(2);
+    shifts_min(before, now, needed, same)
+}
+
+/// Single-row overlap move candidates when `shifts` (requiring 2 rows) finds none during a
+/// fast scroll: every overlapping pair of read rows must agree, with at least 1 row shared.
+/// Callers must validate these candidates against the scroll pictures via `moved_one`.
+pub fn shifts_one<T>(
+    before: &[Option<T>],
+    now: &[Option<T>],
+    same: impl Fn(&T, &T) -> bool,
+) -> Vec<isize> {
+    let read = |rows: &[Option<T>]| rows.iter().flatten().count();
+    let needed = read(before).min(read(now)).min(1);
+    shifts_min(before, now, needed, same)
 }
 
 /// A line of the list's picture: how bright its parts are, from the left (see
@@ -391,6 +419,9 @@ pub fn unlike(before: &[Band], now: &[Band], down: f32) -> Option<f32> {
 const SHARED: u32 = 165;
 /// A move's pictures are clearly more alike than another's at this much of its unlikeness.
 const CLEARLY: f32 = 0.6;
+/// Maximum mean channel brightness difference (out of 255) for a 1-row overlap scroll
+/// candidate to be confirmed by the list's scroll band pictures.
+const ONE_ROW_UNLIKE: f32 = 4.0;
 
 /// Which of the moves the rows allow (each with how far down it takes the rows) the list
 /// made: the only one; of several, the one whose pictures are clearly more alike than any
@@ -407,6 +438,29 @@ pub fn moved(moves: &[(isize, f32)], before: &[Band], now: &[Band]) -> Option<is
     seen.sort_by(|a, b| a.0.total_cmp(&b.0));
     match seen[..] {
         [(least, by), (next, _), ..] if least <= next * CLEARLY && next > 0.0 => Some(by),
+        _ => None,
+    }
+}
+
+/// Validates 1-row overlap move candidates (`shifts_one`) against the scroll band pictures
+/// (`unlike`). Even a single candidate must be physically confirmed (`unlike <= ONE_ROW_UNLIKE`)
+/// so a dimmed or unrelated frame is never mistaken for a fast scroll.
+pub fn moved_one(moves: &[(isize, f32)], before: &[Band], now: &[Band]) -> Option<isize> {
+    if moves.is_empty() {
+        return None;
+    }
+    let mut seen: Vec<(f32, isize)> = moves
+        .iter()
+        .filter_map(|&(by, down)| Some((unlike(before, now, down)?, by)))
+        .collect();
+    seen.sort_by(|a, b| a.0.total_cmp(&b.0));
+    match seen[..] {
+        [(least, by)] if least <= ONE_ROW_UNLIKE => Some(by),
+        [(least, by), (next, _), ..]
+            if least <= ONE_ROW_UNLIKE && least <= next * CLEARLY && next > 0.0 =>
+        {
+            Some(by)
+        }
         _ => None,
     }
 }
@@ -993,6 +1047,50 @@ mod tests {
         // One move allowed is the move; none is none.
         assert_eq!(moved(&[(1, 30.0)], &[], &[]), Some(1));
         assert_eq!(moved(&[], &before, &now), None);
+    }
+
+    #[test]
+    fn single_row_overlap_moves_require_picture_confirmation() {
+        let same = |a: &u8, b: &u8| a == b;
+        let rows = |rows: &[u8]| rows.iter().map(|row| Some(*row)).collect::<Vec<_>>();
+        // 3 rows scrolling by 2 rows shares only 1 full row: `shifts` returns empty,
+        // `shifts_one` finds +2.
+        assert!(super::shifts(&rows(&[1, 2, 3]), &rows(&[3, 4, 5]), same).is_empty());
+        assert_eq!(
+            super::shifts_one(&rows(&[1, 2, 3]), &rows(&[3, 4, 5]), same),
+            [2]
+        );
+        // 2 rows scrolling by 1 row also shares only 1 full row.
+        assert!(super::shifts(&rows(&[1, 2]), &rows(&[2, 3]), same).is_empty());
+        assert_eq!(super::shifts_one(&rows(&[1, 2]), &rows(&[2, 3]), same), [1]);
+
+        let list = [10, 40, 80, 120, 160, 200, 240];
+        let before = picture(&list, 0);
+        let fast_scrolled = picture(&list, 350);
+        // Physical displacement (-350 px) matches picture -> confirmed.
+        assert_eq!(
+            super::moved_one(&[(2, -350.0)], &before, &fast_scrolled),
+            Some(2)
+        );
+        // Wrong displacement or missing picture -> rejected.
+        assert_eq!(
+            super::moved_one(&[(2, -175.0)], &before, &fast_scrolled),
+            None
+        );
+        assert_eq!(super::moved_one(&[(2, -350.0)], &[], &[]), None);
+        // Dimmed screen (brightness halved) -> rejected even at matching offset.
+        let dimmed: Vec<Band> = fast_scrolled
+            .iter()
+            .map(|band| band.map(|v| v / 2))
+            .collect();
+        assert_eq!(super::moved_one(&[(2, -350.0)], &before, &dimmed), None);
+        // Monotone identical rows with ambiguous candidates -> rejected.
+        let same_rows = [70; 7];
+        let (flat_before, flat_now) = (picture(&same_rows, 0), picture(&same_rows, 350));
+        assert_eq!(
+            super::moved_one(&[(2, -350.0), (-2, 350.0)], &flat_before, &flat_now),
+            None
+        );
     }
 
     #[test]
