@@ -210,6 +210,12 @@ impl Core {
         store.registered().map_err(not_kept)
     }
 
+    /// Reads a single registered formation by its record id.
+    pub fn registration(&self, id: i64) -> Result<Option<Registered>, String> {
+        let store = Store::open(&self.places.database).map_err(not_kept)?;
+        store.registration(id).map_err(not_kept)
+    }
+
     /// Changes the registrations in the records, and asks them anew what they counsel
     /// against the opponent shown.
     fn registering<T>(
@@ -222,6 +228,17 @@ impl Core {
         Ok(done)
     }
 
+    /// Registers an attack as told to win against a defense, returning `(id, is_new)` and
+    /// refreshing live counsel for any currently recognized opponent.
+    pub fn register_with_id(
+        &self,
+        attack: [i64; 6],
+        defense: [i64; 6],
+        source: &Source,
+    ) -> Result<(i64, bool), String> {
+        self.registering(|store| store.register(attack, defense, source))
+    }
+
     /// Registers an attack as told to win against a defense, with what it was told with;
     /// whether it is new.
     pub fn register(
@@ -230,7 +247,8 @@ impl Core {
         defense: [i64; 6],
         source: &Source,
     ) -> Result<bool, String> {
-        self.registering(|store| Ok(store.register(attack, defense, source)?.1))
+        self.register_with_id(attack, defense, source)
+            .map(|(_, new)| new)
     }
 
     /// Changes a registration's teams and what it was told with.
@@ -315,6 +333,11 @@ impl Core {
     /// The snapshot now.
     pub fn snapshot(&self) -> Snapshot {
         (**self.latest.lock().unwrap_or_else(PoisonError::into_inner)).clone()
+    }
+
+    /// Whether reading is currently paused.
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
     }
 
     /// Pauses reading the game, or resumes it. The status says so at once; resumed, the

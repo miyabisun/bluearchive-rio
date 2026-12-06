@@ -233,7 +233,7 @@ impl McpRouter {
                 "name": "bluearchive-rio",
                 "version": app::VERSION,
             },
-            "instructions": "実行中の Rio からブルーアーカイブのウィンドウ捕捉状態・認識結果・オーバーレイマーク一覧と、ゲーム画面／オーバーレイ合成／Rio 本体ウィンドウのスクリーンショットを取得します。",
+            "instructions": "実行中の Rio からブルーアーカイブのウィンドウ捕捉状態・認識結果・オーバーレイマーク一覧・スクリーンショットを取得し、さらに Rio 本体の画面状態把握、タブ切替・設定変更、一時停止、対戦編成選択、編成登録・編集・削除・編成NG・Tier 設定をライブ反映できます。",
         })
     }
 
@@ -855,6 +855,24 @@ pub fn start(port: PortConfig, router: Arc<McpRouter>) -> Result<Option<ServerHa
 pub fn start_live_default(live: LiveState) -> Option<ServerHandle> {
     let config = PortConfig::from_env();
     let router = Arc::new(McpRouter::new().with_provider(Arc::new(LiveTools::new(live))));
+    match start(config, router) {
+        Ok(handle) => handle,
+        Err(err) => {
+            eprintln!("[rio-mcp] {err}");
+            None
+        }
+    }
+}
+
+/// Starts Rio's full local HTTP MCP server (`LiveTools` + `UiTools`) using `RIO_MCP_PORT`.
+/// Bind failures are logged to stderr and return `None` so the GUI never crashes.
+pub fn start_app_default(live: LiveState, ui_bridge: crate::ui::UiBridge) -> Option<ServerHandle> {
+    let config = PortConfig::from_env();
+    let router = Arc::new(
+        McpRouter::new()
+            .with_provider(Arc::new(LiveTools::new(live)))
+            .with_provider(Arc::new(crate::ui::UiTools::new(ui_bridge))),
+    );
     match start(config, router) {
         Ok(handle) => handle,
         Err(err) => {

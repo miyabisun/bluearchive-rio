@@ -731,7 +731,7 @@ pub fn screen_json(screen: Option<Screen>) -> Value {
     }
 }
 
-fn student_json(id: i64) -> Value {
+pub(crate) fn student_json(id: i64) -> Value {
     let name = crate::cached_students()
         .iter()
         .find(|s| s.id == id)
@@ -742,7 +742,7 @@ fn student_json(id: i64) -> Value {
     })
 }
 
-fn front_json(front: Front) -> Value {
+pub(crate) fn front_json(front: Front) -> Value {
     json!({
         "d1": student_json(front.first),
         "specials": [
@@ -752,7 +752,7 @@ fn front_json(front: Front) -> Value {
     })
 }
 
-fn ground_str(ground: Ground) -> &'static str {
+pub(crate) fn ground_str(ground: Ground) -> &'static str {
     match ground {
         Ground::Again => "again",
         Ground::Theirs => "theirs",

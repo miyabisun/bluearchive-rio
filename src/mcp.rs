@@ -113,6 +113,11 @@ fn initialize(params: &Value) -> Value {
 
 /// The tools, as the client lists them.
 fn tools() -> Value {
+    Value::Array(formation_tool_schemas())
+}
+
+/// Shared MCP tool definitions for formation management (used by both stdio and HTTP MCP).
+pub(crate) fn formation_tool_schemas() -> Vec<Value> {
     let student = json!({
         "type": ["string", "integer"],
         "description": "生徒の名前（例: ホシノ（水着））か、SchaleDB の ID（例: 10045）",
@@ -132,8 +137,8 @@ fn tools() -> Value {
     let wins = "紹介された戦績の勝数（0〜battles）";
     let url = "元になったページの URL（http:// か https://）";
     let id = json!({ "type": "integer", "description": "登録の ID（list_formations で分かる）" });
-    json!([
-        {
+    vec![
+        json!({
             "name": "find_students",
             "description": "生徒を名前の一部で探す（ひらがなでもよい）。同じ名前の生徒の ID を調べるのに使う。",
             "inputSchema": {
@@ -141,13 +146,13 @@ fn tools() -> Value {
                 "properties": { "name": { "type": "string", "description": "名前の一部" } },
                 "required": ["name"],
             },
-        },
-        {
+        }),
+        json!({
             "name": "list_formations",
             "description": "登録した編成（攻めと防衛の組）を、新しい順にすべて返す。",
             "inputSchema": { "type": "object", "properties": {} },
-        },
-        {
+        }),
+        json!({
             "name": "register_formation",
             "description": "「この防衛にはこの攻め」を 1 組登録する。紹介された戦績と URL も付けられる。",
             "inputSchema": {
@@ -161,8 +166,8 @@ fn tools() -> Value {
                 },
                 "required": ["attack", "defense"],
             },
-        },
-        {
+        }),
+        json!({
             "name": "edit_formation",
             "description": "登録した編成を変える。指定した項目だけが変わる。battles と wins、url は null で消せる。",
             "inputSchema": {
@@ -177,8 +182,8 @@ fn tools() -> Value {
                 },
                 "required": ["id"],
             },
-        },
-        {
+        }),
+        json!({
             "name": "delete_formation",
             "description": "登録した編成を 1 組消す。",
             "inputSchema": {
@@ -186,8 +191,8 @@ fn tools() -> Value {
                 "properties": { "id": id },
                 "required": ["id"],
             },
-        },
-    ])
+        }),
+    ]
 }
 
 /// Calls a tool: what it tells is a text of JSON, marked where it did nothing.
@@ -216,6 +221,62 @@ fn call(store: &Store, roster: &[Student], params: &Value) -> Result<Value, (i64
     }))
 }
 
+/// Structured validation failure shared between stdio MCP and HTTP UI MCP.
+#[derive(Debug, Clone)]
+pub(crate) struct ValidationError {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+    pub(crate) candidates: Option<Vec<Value>>,
+}
+
+impl ValidationError {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            candidates: None,
+        }
+    }
+
+    pub(crate) fn with_candidates(
+        code: &'static str,
+        message: impl Into<String>,
+        candidates: Vec<Value>,
+    ) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            candidates: Some(candidates),
+        }
+    }
+
+    /// Formats the error for the stdio MCP (`{ "error": message, ... }`).
+    fn to_stdio_value(&self) -> Value {
+        match &self.candidates {
+            Some(candidates) => json!({
+                "error": self.message,
+                "candidates": candidates,
+            }),
+            None => json!({ "error": self.message }),
+        }
+    }
+
+    /// Formats the error for the HTTP MCP (`{ "error": code, "message": message, ... }`).
+    pub(crate) fn to_http_value(&self) -> Value {
+        match &self.candidates {
+            Some(candidates) => json!({
+                "error": self.code,
+                "message": self.message,
+                "candidates": candidates,
+            }),
+            None => json!({
+                "error": self.code,
+                "message": self.message,
+            }),
+        }
+    }
+}
+
 /// Why a tool did nothing, in words.
 fn refusal(why: impl Into<String>) -> Value {
     json!({ "error": why.into() })
@@ -227,7 +288,7 @@ fn records(error: rusqlite::Error) -> Value {
 }
 
 /// A student as a tool tells of her: what tells her from another of the same name too.
-fn told(student: &Student) -> Value {
+pub(crate) fn format_student(student: &Student) -> Value {
     let squad = match student.squad {
         Squad::Main => "ストライカー",
         Squad::Support => "スペシャル",
@@ -250,16 +311,24 @@ fn plain(name: &str) -> String {
 
 /// The student a client names: by the number, or by the whole name. A name several students
 /// have, or none has, is refused with the students it may mean.
-fn student<'a>(roster: &'a [Student], named: &Value) -> Result<&'a Student, Value> {
+pub(crate) fn resolve_student<'a>(
+    roster: &'a [Student],
+    named: &Value,
+) -> Result<&'a Student, ValidationError> {
     let by_id = |id: i64| {
         let found = roster.iter().find(|student| student.id == id);
-        found.ok_or_else(|| refusal(format!("ID {id} の生徒はいません")))
+        found.ok_or_else(|| {
+            ValidationError::new("unknown_student", format!("ID {id} の生徒はいません"))
+        })
     };
     if let Some(id) = named.as_i64() {
         return by_id(id);
     }
     let Some(name) = named.as_str() else {
-        return Err(refusal("生徒は名前（文字列）か ID（整数）で指定します"));
+        return Err(ValidationError::new(
+            "invalid_student",
+            "生徒は名前（文字列）か ID（整数）で指定します",
+        ));
     };
     if let Ok(id) = name.trim().parse::<i64>() {
         return by_id(id);
@@ -272,33 +341,36 @@ fn student<'a>(roster: &'a [Student], named: &Value) -> Result<&'a Student, Valu
         [one] => Ok(one),
         [] => {
             let near = search::found(roster, &wanted, &Filter::default());
-            let near: Vec<Value> = near.into_iter().take(NEAR).map(told).collect();
-            Err(json!({
-                "error": format!("「{name}」という名前の生徒はいません"),
-                "candidates": near,
-            }))
+            let near: Vec<Value> = near.into_iter().take(NEAR).map(format_student).collect();
+            Err(ValidationError::with_candidates(
+                "unknown_student",
+                format!("「{name}」という名前の生徒はいません"),
+                near,
+            ))
         }
-        several => Err(json!({
-            "error": format!(
+        several => Err(ValidationError::with_candidates(
+            "ambiguous_student",
+            format!(
                 "「{name}」という名前の生徒は {} 人います。ID で指定してください",
                 several.len()
             ),
-            "candidates": several.iter().copied().map(told).collect::<Vec<_>>(),
-        })),
+            several.iter().copied().map(format_student).collect(),
+        )),
     }
 }
 
 /// A team a client names under `key`: six students, the four strikers then the two
 /// specials, each once.
-fn team(
+pub(crate) fn resolve_team(
     roster: &[Student],
     given: &Map<String, Value>,
     (key, side, letter): (&str, &str, char),
-) -> Result<[i64; 6], Value> {
+) -> Result<[i64; 6], ValidationError> {
     let six = || {
-        refusal(format!(
-            "{key} は 6 人の配列で指定します（ストライカー 4 人、スペシャル 2 人の順）"
-        ))
+        ValidationError::new(
+            "invalid_team",
+            format!("{key} は 6 人の配列で指定します（ストライカー 4 人、スペシャル 2 人の順）"),
+        )
     };
     let named = given.get(key).and_then(Value::as_array).ok_or_else(six)?;
     if named.len() != 6 {
@@ -306,19 +378,23 @@ fn team(
     }
     let mut team = [0; 6];
     for (place, named) in named.iter().enumerate() {
-        let student = student(roster, named)?;
+        let student = resolve_student(roster, named)?;
         let name = &student.name;
         if student.squad != takes(place) {
             let (place, squad) = match takes(place) {
                 Squad::Main => (format!("{letter}{}", place + 1), "スペシャル"),
                 Squad::Support => ("SP".to_owned(), "ストライカー"),
             };
-            return Err(refusal(format!(
-                "{side}の {place} に {name} は入れられません（{squad}の生徒です）"
-            )));
+            return Err(ValidationError::new(
+                "invalid_squad_slot",
+                format!("{side}の {place} に {name} は入れられません（{squad}の生徒です）"),
+            ));
         }
         if team[..place].contains(&student.id) {
-            return Err(refusal(format!("{side}に {name} が 2 回入っています")));
+            return Err(ValidationError::new(
+                "duplicate_student",
+                format!("{side}に {name} が 2 回入っています"),
+            ));
         }
         team[place] = student.id;
     }
@@ -326,11 +402,14 @@ fn team(
 }
 
 /// The record a client gives: not given (`None`), taken away (`Some(None)`), or told.
-fn reported(given: &Map<String, Value>) -> Result<Option<Option<Reported>>, Value> {
+pub(crate) fn parse_reported(
+    given: &Map<String, Value>,
+) -> Result<Option<Option<Reported>>, ValidationError> {
     let how = || {
-        refusal(format!(
-            "battles は 1〜{MOST}、wins は 0〜battles の整数で、両方指定します"
-        ))
+        ValidationError::new(
+            "invalid_record",
+            format!("battles は 1〜{MOST}、wins は 0〜battles の整数で、両方指定します"),
+        )
     };
     let figure = |value: &Value| value.as_u64().and_then(|figure| u32::try_from(figure).ok());
     match (given.get("battles"), given.get("wins")) {
@@ -346,8 +425,15 @@ fn reported(given: &Map<String, Value>) -> Result<Option<Option<Reported>>, Valu
 }
 
 /// The page a client gives: not given, taken away (null or an empty text), or told.
-fn page(given: &Map<String, Value>) -> Result<Option<Option<String>>, Value> {
-    let how = || refusal("url は http:// か https:// で始まるアドレスで指定します");
+pub(crate) fn parse_page(
+    given: &Map<String, Value>,
+) -> Result<Option<Option<String>>, ValidationError> {
+    let how = || {
+        ValidationError::new(
+            "invalid_url",
+            "url は http:// か https:// で始まるアドレスで指定します",
+        )
+    };
     match given.get("url") {
         None => Ok(None),
         Some(Value::Null) => Ok(Some(None)),
@@ -357,13 +443,13 @@ fn page(given: &Map<String, Value>) -> Result<Option<Option<String>>, Value> {
 }
 
 /// The number of a registration a client names.
-fn number(given: &Map<String, Value>) -> Result<i64, Value> {
+pub(crate) fn parse_id(given: &Map<String, Value>) -> Result<i64, ValidationError> {
     let id = given.get("id").and_then(Value::as_i64);
-    id.ok_or_else(|| refusal("id は登録の ID（整数）で指定します"))
+    id.ok_or_else(|| ValidationError::new("invalid_id", "id は登録の ID（整数）で指定します"))
 }
 
 /// A registration as a tool tells of it.
-fn formation(roster: &[Student], registered: &Registered) -> Value {
+pub(crate) fn format_formation(roster: &[Student], registered: &Registered) -> Value {
     let team = |team: &[i64; 6]| -> Vec<Value> {
         let named = |id: &i64| {
             let known = roster.iter().find(|student| student.id == *id);
@@ -384,30 +470,47 @@ fn formation(roster: &[Student], registered: &Registered) -> Value {
     })
 }
 
-fn find(roster: &[Student], given: &Map<String, Value>) -> Told {
+/// Searches students by partial name (shared by stdio and HTTP MCP).
+pub(crate) fn find_students_json(
+    roster: &[Student],
+    given: &Map<String, Value>,
+) -> Result<Value, ValidationError> {
     let Some(name) = given.get("name").and_then(Value::as_str) else {
-        return Err(refusal("name は名前の一部（文字列）で指定します"));
+        return Err(ValidationError::new(
+            "invalid_name",
+            "name は名前の一部（文字列）で指定します",
+        ));
     };
     let found = search::found(roster, &plain(name), &Filter::default());
     let omitted = found.len().saturating_sub(FOUND);
-    let students: Vec<Value> = found.into_iter().take(FOUND).map(told).collect();
+    let students: Vec<Value> = found.into_iter().take(FOUND).map(format_student).collect();
     Ok(json!({ "students": students, "omitted": omitted }))
+}
+
+fn find(roster: &[Student], given: &Map<String, Value>) -> Told {
+    find_students_json(roster, given).map_err(|err| err.to_stdio_value())
 }
 
 fn list(store: &Store, roster: &[Student]) -> Told {
     let kept = store.registered().map_err(records)?;
     let formations: Vec<Value> = (kept.iter())
-        .map(|registered| formation(roster, registered))
+        .map(|registered| format_formation(roster, registered))
         .collect();
     Ok(json!({ "formations": formations }))
 }
 
 fn register(store: &Store, roster: &[Student], given: &Map<String, Value>) -> Told {
-    let attack = team(roster, given, ("attack", "攻め", 'A'))?;
-    let defense = team(roster, given, ("defense", "防衛", 'D'))?;
+    let attack =
+        resolve_team(roster, given, ("attack", "攻め", 'A')).map_err(|err| err.to_stdio_value())?;
+    let defense = resolve_team(roster, given, ("defense", "防衛", 'D'))
+        .map_err(|err| err.to_stdio_value())?;
     let source = Source {
-        reported: reported(given)?.flatten(),
-        url: page(given)?.flatten(),
+        reported: parse_reported(given)
+            .map_err(|err| err.to_stdio_value())?
+            .flatten(),
+        url: parse_page(given)
+            .map_err(|err| err.to_stdio_value())?
+            .flatten(),
     };
     let (id, new) = (store.register(attack, defense, &source)).map_err(records)?;
     if new {
@@ -422,25 +525,31 @@ fn register(store: &Store, roster: &[Student], given: &Map<String, Value>) -> To
 }
 
 fn edit(store: &Store, roster: &[Student], given: &Map<String, Value>) -> Told {
-    let id = number(given)?;
+    let id = parse_id(given).map_err(|err| err.to_stdio_value())?;
     let gone = || refusal(format!("ID {id} の登録はありません"));
     let was = store.registration(id).map_err(records)?.ok_or_else(gone)?;
     let attack = match given.contains_key("attack") {
-        true => team(roster, given, ("attack", "攻め", 'A'))?,
+        true => resolve_team(roster, given, ("attack", "攻め", 'A'))
+            .map_err(|err| err.to_stdio_value())?,
         false => was.attack,
     };
     let defense = match given.contains_key("defense") {
-        true => team(roster, given, ("defense", "防衛", 'D'))?,
+        true => resolve_team(roster, given, ("defense", "防衛", 'D'))
+            .map_err(|err| err.to_stdio_value())?,
         false => was.defense,
     };
     let source = Source {
-        reported: reported(given)?.unwrap_or(was.source.reported),
-        url: page(given)?.unwrap_or(was.source.url),
+        reported: parse_reported(given)
+            .map_err(|err| err.to_stdio_value())?
+            .unwrap_or(was.source.reported),
+        url: parse_page(given)
+            .map_err(|err| err.to_stdio_value())?
+            .unwrap_or(was.source.url),
     };
     match (store.amend(id, attack, defense, &source)).map_err(records)? {
         Amended::Done => {
             let now = store.registration(id).map_err(records)?.ok_or_else(gone)?;
-            Ok(json!({ "formation": formation(roster, &now) }))
+            Ok(json!({ "formation": format_formation(roster, &now) }))
         }
         Amended::Gone => Err(gone()),
         Amended::Taken(other) => Err(refusal(format!(
@@ -450,10 +559,10 @@ fn edit(store: &Store, roster: &[Student], given: &Map<String, Value>) -> Told {
 }
 
 fn delete(store: &Store, roster: &[Student], given: &Map<String, Value>) -> Told {
-    let id = number(given)?;
+    let id = parse_id(given).map_err(|err| err.to_stdio_value())?;
     let gone = || refusal(format!("ID {id} の登録はありません"));
     let was = store.forget(id).map_err(records)?.ok_or_else(gone)?;
-    Ok(json!({ "deleted": formation(roster, &was) }))
+    Ok(json!({ "deleted": format_formation(roster, &was) }))
 }
 
 #[cfg(test)]

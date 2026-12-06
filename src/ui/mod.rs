@@ -5,6 +5,7 @@
 mod compose;
 mod edit;
 pub mod icons;
+pub mod mcp;
 mod students;
 // The window's tests find what is drawn by its `debug_selector`, which GPUI records in debug
 // builds alone: built with `--release` they would find nothing, so they are not built there.
@@ -15,6 +16,8 @@ pub mod text_input;
 pub mod theme;
 mod tiers;
 mod widgets;
+
+pub use self::mcp::{UiBridge, UiCommandReceiver, UiTools};
 
 use std::{
     cell::RefCell,
@@ -107,7 +110,7 @@ impl Tab {
         }
     }
 
-    fn id(self) -> &'static str {
+    pub fn id(self) -> &'static str {
         match self {
             Self::Match => "match",
             Self::History => "history",
@@ -136,6 +139,14 @@ impl Sub {
         (Self::Edit, "編集"),
         (Self::Tiers, "Tier表"),
     ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Edit => "edit",
+            Self::Tiers => "tiers",
+        }
+    }
 }
 
 /// A student's place in a team as the window shows it.
@@ -389,6 +400,7 @@ pub struct Rio {
     toast: Option<SharedString>,
     toast_timer: Option<Task<()>>,
     _changes: Task<()>,
+    _ui_mcp: Option<Task<()>>,
 }
 
 impl Rio {
@@ -457,6 +469,7 @@ impl Rio {
             toast: None,
             toast_timer: None,
             _changes: changes,
+            _ui_mcp: None,
         }
     }
 
@@ -1730,6 +1743,16 @@ pub fn open(
     settings: Settings,
     cx: &mut App,
 ) -> gpui::WindowHandle<Rio> {
+    open_with_bridge(core, changes, settings, None, cx)
+}
+
+fn open_with_bridge(
+    core: Arc<Core>,
+    changes: mpsc::UnboundedReceiver<()>,
+    settings: Settings,
+    ui_receiver: Option<UiCommandReceiver>,
+    cx: &mut App,
+) -> gpui::WindowHandle<Rio> {
     let displays: Vec<_> = cx
         .displays()
         .iter()
@@ -1759,7 +1782,13 @@ pub fn open(
         |window, cx| {
             core.live().set_rio_window_hwnd(window_hwnd(window));
             cx.set_global(Theme::chosen(settings.theme, window.appearance()));
-            let rio = cx.new(|cx| Rio::new(core, changes, settings, window, cx));
+            let rio = cx.new(|cx| {
+                let mut rio = Rio::new(core, changes, settings, window, cx);
+                if let Some(receiver) = ui_receiver {
+                    rio.attach_ui_bridge(receiver, window, cx);
+                }
+                rio
+            });
             rio.focus_handle(cx).focus(window, cx);
             rio
         },
@@ -1778,11 +1807,15 @@ pub fn run(places: Places) {
             let core = Arc::new(Core::new(places, changed));
             core.watch();
             let live = core.live();
-            let mcp_server =
-                std::sync::Mutex::new(crate::http_mcp::start_live_default(live.clone()));
-            let _ = open(core, changes, settings, cx);
+            let (ui_bridge, ui_receiver) = UiBridge::new();
+            let mcp_server = std::sync::Mutex::new(crate::http_mcp::start_app_default(
+                live.clone(),
+                ui_bridge.clone(),
+            ));
+            let _ = open_with_bridge(core, changes, settings, Some(ui_receiver), cx);
             cx.on_window_closed(move |cx, _| {
                 if cx.windows().is_empty() {
+                    ui_bridge.close();
                     live.set_rio_window_hwnd(None);
                     if let Ok(mut guard) = mcp_server.lock() {
                         guard.take();
