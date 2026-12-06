@@ -1073,7 +1073,7 @@ impl GpuEngine {
         Ok(diff_flag != 0)
     }
 
-    /// Acquires a staging texture of at least `width x height`. Small ROIs (<= 1 MiB) reuse
+    /// Acquires a staging texture of at least `width x height`. Small ROIs (<= 4 MiB) reuse
     /// a persistent staging texture; larger one-off readbacks return a temporary texture that
     /// is released as soon as the caller finishes mapping it.
     fn acquire_staging(

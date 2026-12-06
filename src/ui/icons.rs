@@ -146,6 +146,7 @@ impl CacheSlot {
 
 struct LruSlot {
     tick: u64,
+    last_frame: u64,
     slot: CacheSlot,
 }
 
@@ -154,6 +155,7 @@ struct LruSlot {
 /// atlas so memory stays flat across tab switches and full-roster scrolling.
 pub struct BoundedImageCache {
     tick: u64,
+    frame: u64,
     max_entries: usize,
     entries: HashMap<u64, LruSlot>,
 }
@@ -162,6 +164,7 @@ impl BoundedImageCache {
     pub fn new(max_entries: usize, cx: &mut App) -> Entity<Self> {
         let entity = cx.new(|_| Self {
             tick: 0,
+            frame: 0,
             max_entries: max_entries.max(1),
             entries: HashMap::new(),
         });
@@ -174,6 +177,12 @@ impl BoundedImageCache {
         })
         .detach();
         entity
+    }
+
+    /// Advances the render-frame generation so entries from earlier frames can be evicted
+    /// while entries touched during the current frame stay pinned.
+    pub fn begin_frame(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
     }
 
     pub fn clear(&mut self, window: &mut Window, cx: &mut App) {
@@ -198,6 +207,7 @@ impl BoundedImageCache {
             let Some(oldest) = self
                 .entries
                 .iter()
+                .filter(|(_, e)| e.last_frame != self.frame)
                 .min_by_key(|(_, e)| e.tick)
                 .map(|(k, _)| *k)
             else {
@@ -222,8 +232,10 @@ impl ImageCache for BoundedImageCache {
         let key = hash(resource);
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
+        let frame = self.frame;
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.tick = tick;
+            entry.last_frame = frame;
             return match &entry.slot {
                 CacheSlot::Ready(res) => Some(res.clone()),
                 CacheSlot::Async(item) => item.use_image(window),
@@ -238,6 +250,7 @@ impl ImageCache for BoundedImageCache {
                 key,
                 LruSlot {
                     tick,
+                    last_frame: frame,
                     slot: CacheSlot::Ready(result.clone()),
                 },
             );
@@ -250,6 +263,7 @@ impl ImageCache for BoundedImageCache {
             key,
             LruSlot {
                 tick,
+                last_frame: frame,
                 slot: CacheSlot::Async(item),
             },
         );
@@ -293,9 +307,11 @@ impl AssetSource for Assets {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use gpui::{ImageCache as _, Resource, SharedString, TestAppContext};
 
-    use super::BoundedImageCache;
+    use super::{BoundedImageCache, MAX_IMAGE_CACHE};
 
     #[gpui::test]
     fn bounded_image_cache_evicts_lru_and_scales_student_icons(cx: &mut TestAppContext) {
@@ -307,7 +323,10 @@ mod tests {
                 let resource =
                     Resource::Embedded(SharedString::from(format!("student/{}.webp", student.id)));
                 let loaded = cache
-                    .update(cx, |c, cx| c.load(&resource, window, cx))
+                    .update(cx, |c, cx| {
+                        c.begin_frame();
+                        c.load(&resource, window, cx)
+                    })
                     .expect("embedded student icon decodes synchronously")
                     .expect("valid student webp");
                 let size = loaded.size(0);
@@ -319,6 +338,69 @@ mod tests {
             assert_eq!(cache.read(cx).len(), 8, "LRU cap keeps entry count bounded");
             cache.update(cx, |c, cx| c.clear(window, cx));
             assert!(cache.read(cx).is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn bounded_image_cache_preserves_current_frame_and_evicts_next_frame(cx: &mut TestAppContext) {
+        let cache = cx.update(|cx| BoundedImageCache::new(MAX_IMAGE_CACHE, cx));
+        let window = cx.add_empty_window();
+        let students = crate::cached_students();
+        let over = MAX_IMAGE_CACHE + 10;
+        assert!(
+            students.len() > over,
+            "need more than MAX_IMAGE_CACHE + 10 students"
+        );
+        window.update(|window, cx| {
+            cache.update(cx, |c, _| c.begin_frame());
+            let first_res = Resource::Embedded(SharedString::from(format!(
+                "student/{}.webp",
+                students[0].id
+            )));
+            let first_img = cache
+                .update(cx, |c, cx| c.load(&first_res, window, cx))
+                .expect("first icon decodes")
+                .expect("valid student webp");
+
+            for student in students.iter().take(over).skip(1) {
+                let resource =
+                    Resource::Embedded(SharedString::from(format!("student/{}.webp", student.id)));
+                cache
+                    .update(cx, |c, cx| c.load(&resource, window, cx))
+                    .expect("embedded student icon decodes")
+                    .expect("valid student webp");
+            }
+            assert_eq!(
+                cache.read(cx).len(),
+                over,
+                "current-frame entries must not be evicted mid-frame"
+            );
+            let first_again = cache
+                .update(cx, |c, cx| c.load(&first_res, window, cx))
+                .expect("first icon still cached")
+                .expect("valid student webp");
+            assert!(
+                Arc::ptr_eq(&first_img, &first_again),
+                "first entry stayed pinned within the same frame"
+            );
+
+            // Next frame: loading a new entry evicts stale entries from the previous frame
+            // back down to the configured cap.
+            cache.update(cx, |c, _| c.begin_frame());
+            let next_res = Resource::Embedded(SharedString::from(format!(
+                "student/{}.webp",
+                students[over].id
+            )));
+            cache
+                .update(cx, |c, cx| c.load(&next_res, window, cx))
+                .expect("next icon decodes")
+                .expect("valid student webp");
+            assert_eq!(
+                cache.read(cx).len(),
+                MAX_IMAGE_CACHE,
+                "previous-frame entries are evicted down to MAX_IMAGE_CACHE on the next frame"
+            );
+            cache.update(cx, |c, cx| c.clear(window, cx));
         });
     }
 }

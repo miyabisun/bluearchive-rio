@@ -208,6 +208,7 @@ const MAX_PLATE_CACHE: usize = 48;
 
 struct PlateEntry {
     tick: u64,
+    last_frame: u64,
     image: Arc<RenderImage>,
     wide: f32,
 }
@@ -218,10 +219,37 @@ struct PlateEntry {
 struct PlateCache {
     dark: Option<bool>,
     tick: u64,
+    frame: u64,
     entries: HashMap<u64, PlateEntry>,
 }
 
 impl PlateCache {
+    fn begin_frame(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn evict_if_full(&mut self, window: &mut Window, cx: &mut App) {
+        while self.entries.len() >= MAX_PLATE_CACHE {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .filter(|(_, e)| e.last_frame != self.frame)
+                .min_by_key(|(_, e)| e.tick)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                cx.drop_image(evicted.image, Some(window));
+            }
+        }
+    }
+
     fn get_or_insert(
         &mut self,
         png: &[u8],
@@ -238,8 +266,10 @@ impl PlateCache {
         let key = hasher.finish();
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
+        let frame = self.frame;
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.tick = tick;
+            entry.last_frame = frame;
             return Some((Arc::clone(&entry.image), entry.wide));
         }
         let ink = image::load_from_memory(png).ok()?.to_luma8();
@@ -250,23 +280,12 @@ impl PlateCache {
         });
         let wide = ink.width() as f32 / ink.height().max(1) as f32;
         let image = rgba_to_render_image(picture);
-        while self.entries.len() >= MAX_PLATE_CACHE {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.tick)
-                .map(|(k, _)| *k)
-            else {
-                break;
-            };
-            if let Some(evicted) = self.entries.remove(&oldest) {
-                cx.drop_image(evicted.image, Some(window));
-            }
-        }
+        self.evict_if_full(window, cx);
         self.entries.insert(
             key,
             PlateEntry {
                 tick,
+                last_frame: frame,
                 image: Arc::clone(&image),
                 wide,
             },
@@ -1549,6 +1568,8 @@ impl Focusable for Rio {
 
 impl Render for Rio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.images.update(cx, |cache, _| cache.begin_frame());
+        self.plates.borrow_mut().begin_frame();
         let theme = Theme::get(cx);
         let header = self.header(&theme, cx);
         let failure = match &self.shown.status {
@@ -1749,4 +1770,69 @@ pub fn run(places: Places) {
             })
             .detach();
         });
+}
+
+#[cfg(test)]
+mod plate_cache_tests {
+    use std::{io::Cursor, sync::Arc};
+
+    use gpui::TestAppContext;
+    use image::{GrayImage, ImageFormat, Luma};
+
+    use super::{MAX_PLATE_CACHE, PlateCache, theme::Theme};
+
+    fn sample_plate_png(id: u16) -> Vec<u8> {
+        let mut img = GrayImage::new(4, 2);
+        img.put_pixel(0, 0, Luma([(id & 0xff) as u8]));
+        img.put_pixel(1, 0, Luma([(id >> 8) as u8]));
+        let mut out = Vec::new();
+        img.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+            .expect("encode sample plate png");
+        out
+    }
+
+    #[gpui::test]
+    fn plate_cache_preserves_current_frame_and_evicts_next_frame(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let theme = Theme::sumi();
+        let over = MAX_PLATE_CACHE + 10;
+        let first_png = sample_plate_png(0);
+        window.update(|window, cx| {
+            let mut cache = PlateCache::default();
+            cache.begin_frame();
+            let (first_img, _) = cache
+                .get_or_insert(&first_png, &theme, window, cx)
+                .expect("first plate decodes");
+            for i in 1..over {
+                let png = sample_plate_png(i as u16);
+                cache
+                    .get_or_insert(&png, &theme, window, cx)
+                    .expect("plate decodes");
+            }
+            assert_eq!(
+                cache.len(),
+                over,
+                "current-frame plates must not be evicted mid-frame"
+            );
+            let (first_again, _) = cache
+                .get_or_insert(&first_png, &theme, window, cx)
+                .expect("first plate still cached");
+            assert!(
+                Arc::ptr_eq(&first_img, &first_again),
+                "first plate stayed pinned within the same frame"
+            );
+
+            cache.begin_frame();
+            let next_png = sample_plate_png(over as u16);
+            cache
+                .get_or_insert(&next_png, &theme, window, cx)
+                .expect("next plate decodes");
+            assert_eq!(
+                cache.len(),
+                MAX_PLATE_CACHE,
+                "previous-frame plates are evicted down to MAX_PLATE_CACHE on the next frame"
+            );
+            cache.clear(Some(window), cx);
+        });
+    }
 }

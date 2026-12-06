@@ -439,6 +439,31 @@ impl FrameResync {
     }
 }
 
+/// Tracks whether GPU scratch buffers have already been trimmed for the current
+/// paused/idle period so 60 Hz paused capture frames do not call `trim_idle()` repeatedly.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct IdleTrim {
+    trimmed: bool,
+}
+
+#[cfg(any(windows, test))]
+impl IdleTrim {
+    /// Returns `true` only on the first idle/paused tick since the last active frame.
+    fn should_trim_on_idle(&mut self) -> bool {
+        if self.trimmed {
+            return false;
+        }
+        self.trimmed = true;
+        true
+    }
+
+    /// Re-arms idle trimming once a live frame is processed again.
+    fn note_active(&mut self) {
+        self.trimmed = false;
+    }
+}
+
 /// Starts reading the game, the records kept in the database at `database`. `paused` stops
 /// the reading while it is set; `chosen` is what the user chose in the window, marked over
 /// the game; what is found goes to `report` with the status then.
@@ -653,6 +678,7 @@ fn run(
     let mut last_read = ReadScreen::Other;
     let mut last_list_marks: Option<Vec<Mark>> = None;
     let mut resync = FrameResync::default();
+    let mut idle_trim = IdleTrim::default();
 
     let latest = LatestFrame::new();
     *LATEST_FRAME.lock().unwrap_or_else(PoisonError::into_inner) = Some(latest.clone());
@@ -691,7 +717,9 @@ fn run(
                 if let Some(overlay) = &mut overlay {
                     overlay.hide();
                 }
-                latest.trim_idle();
+                if idle_trim.should_trim_on_idle() {
+                    latest.trim_idle();
+                }
                 let now = if paused.load(Ordering::Relaxed) {
                     Status::Paused
                 } else {
@@ -702,6 +730,7 @@ fn run(
             }
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         };
+        idle_trim.note_active();
         let now = Instant::now();
         let (origin, in_front, size, frame_changed) = match event {
             FrameEvent::Changed {
@@ -1601,5 +1630,32 @@ mod tests {
         assert!(resync.should_inspect(true));
         resync.mark_synced();
         assert!(!resync.should_inspect(false));
+    }
+
+    #[test]
+    fn idle_trim_fires_once_per_idle_period_and_rearms_after_active_frame() {
+        let mut trim = super::IdleTrim::default();
+        assert!(
+            trim.should_trim_on_idle(),
+            "first idle/paused tick triggers a trim"
+        );
+        assert!(
+            !trim.should_trim_on_idle(),
+            "consecutive paused ticks do not re-trigger trim"
+        );
+        assert!(
+            !trim.should_trim_on_idle(),
+            "60Hz paused frames remain suppressed"
+        );
+
+        trim.note_active();
+        assert!(
+            trim.should_trim_on_idle(),
+            "idle trimming re-arms after processing an active frame"
+        );
+        assert!(
+            !trim.should_trim_on_idle(),
+            "stays suppressed again until the next active frame"
+        );
     }
 }
