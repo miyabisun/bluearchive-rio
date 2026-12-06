@@ -18,7 +18,7 @@ use crate::{
     settings::Settings,
     sheet::{self, SheetBiasPolicy, StudentResolver},
     source::Source,
-    store::{Amended, Kept, Registered, SheetSyncReport, Store, Who},
+    store::{Amended, Kept, RankingSnapshot, Registered, SheetSyncReport, Store, Who},
     tier::Tier,
     update,
     watch::{self, Choice, Opponent, Status, Update},
@@ -36,6 +36,8 @@ pub struct Snapshot {
     pub barred: Vec<i64>,
     /// The students the user sorted into tiers (Tier表), each with its tier, by id.
     pub tiers: Vec<(i64, Tier)>,
+    /// The latest recorded top-100 ranking roster with rank changes vs the prior session.
+    pub ranking: RankingSnapshot,
 }
 
 impl Snapshot {
@@ -47,6 +49,7 @@ impl Snapshot {
             battles: Vec::new(),
             barred: Vec::new(),
             tiers: Vec::new(),
+            ranking: RankingSnapshot::default(),
         }
     }
 
@@ -58,6 +61,7 @@ impl Snapshot {
             Some(Update::Opponent(opponent)) => self.opponent = Some(opponent),
             Some(Update::Barred(barred)) => self.barred = barred,
             Some(Update::Tiers(tiers)) => self.tiers = tiers,
+            Some(Update::Ranking(ranking)) => self.ranking = ranking,
             None => {}
         }
     }
@@ -288,6 +292,16 @@ impl Core {
         let failed = |error: rusqlite::Error| format!("防衛履歴を読み込めません: {error}");
         let store = Store::open(&self.places.database).map_err(failed)?;
         store.defense_battles().map_err(failed)
+    }
+
+    /// The latest recorded top-100 ranking roster with rank changes vs the prior session.
+    pub fn latest_ranking(&self) -> Result<RankingSnapshot, String> {
+        if !self.places.database.exists() {
+            return Ok(RankingSnapshot::default());
+        }
+        let failed = |error: rusqlite::Error| format!("ランキングを読み込めません: {error}");
+        let store = Store::open(&self.places.database).map_err(failed)?;
+        store.latest_ranking().map_err(failed)
     }
 
     /// Reads a single registered formation by its record id.

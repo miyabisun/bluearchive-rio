@@ -7,6 +7,7 @@ mod defense;
 mod edit;
 pub mod icons;
 pub mod mcp;
+mod ranking;
 mod students;
 // The window's tests find what is drawn by its `debug_selector`, which GPUI records in debug
 // builds alone: built with `--release` they would find nothing, so they are not built there.
@@ -156,24 +157,29 @@ impl Sub {
     }
 }
 
-/// The sub-tabs of the history tab: the battle log first (used most often), then defense
-/// research.
+/// The sub-tabs of the history tab: battle log, defense research, and top-100 ranking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HistorySub {
     /// The battles kept, latest first (戦闘履歴).
     Records,
     /// Defense formation win rates and attacker time-of-day patterns (防衛研究).
     Defense,
+    /// Latest recorded top-100 ranking roster with rank deltas and exposed stars (ランキング).
+    Ranking,
 }
 
 impl HistorySub {
-    pub const ALL: [(Self, &'static str); 2] =
-        [(Self::Records, "戦闘履歴"), (Self::Defense, "防衛研究")];
+    pub const ALL: [(Self, &'static str); 3] = [
+        (Self::Records, "戦闘履歴"),
+        (Self::Defense, "防衛研究"),
+        (Self::Ranking, "ランキング"),
+    ];
 
     pub fn id(self) -> &'static str {
         match self {
             Self::Records => "records",
             Self::Defense => "defense",
+            Self::Ranking => "ranking",
         }
     }
 }
@@ -421,8 +427,11 @@ pub struct Rio {
     images: Entity<BoundedImageCache>,
     /// Bounded LRU cache of rendered player-name plates in the current theme's text colour.
     plates: Rc<RefCell<PlateCache>>,
+    /// Bounded LRU cache of decoded named-player profile icons for the ranking sub-tab.
+    profile_icons: Rc<RefCell<ranking::ProfileIconCache>>,
     content: ScrollHandle,
     defense_scroll: ScrollHandle,
+    ranking_scroll: ScrollHandle,
     /// What the open menu was asked for, where, and in which page (`page`): the menu is of
     /// that page alone.
     menu: Option<(Asked, Point<Pixels>, Page)>,
@@ -504,8 +513,11 @@ impl Rio {
         let images = BoundedImageCache::new(MAX_IMAGE_CACHE, cx);
         let plates = Rc::new(RefCell::new(PlateCache::default()));
         let plates_on_release = Rc::clone(&plates);
+        let profile_icons = Rc::new(RefCell::new(ranking::ProfileIconCache::default()));
+        let icons_on_release = Rc::clone(&profile_icons);
         cx.on_release(move |_, cx| {
             plates_on_release.borrow_mut().clear(None, cx);
+            icons_on_release.borrow_mut().clear(None, cx);
         })
         .detach();
         let (picking, ranking) = (Finder::new(cx), Finder::new(cx));
@@ -553,8 +565,10 @@ impl Rio {
             names: Rc::new(names),
             images,
             plates,
+            profile_icons,
             content: ScrollHandle::new(),
             defense_scroll: ScrollHandle::new(),
+            ranking_scroll: ScrollHandle::new(),
             menu: None,
             not_kept: None,
             defense_battles: Rc::default(),
@@ -876,6 +890,7 @@ impl Rio {
         match tab {
             Tab::Register => self.open_sub(self.sub, cx),
             Tab::History if self.history_sub == HistorySub::Defense => self.reload_defense(cx),
+            Tab::History if self.history_sub == HistorySub::Ranking => self.reload_ranking(cx),
             _ => {}
         }
         cx.notify();
@@ -1517,6 +1532,7 @@ impl Rio {
         let body = match self.history_sub {
             HistorySub::Records => self.history_records(theme),
             HistorySub::Defense => self.defense_tab(theme, window, cx),
+            HistorySub::Ranking => self.ranking_tab(theme),
         };
         div()
             .flex()
@@ -2306,6 +2322,7 @@ impl Render for Rio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.images.update(cx, |cache, _| cache.begin_frame());
         self.plates.borrow_mut().begin_frame();
+        self.profile_icons.borrow_mut().begin_frame();
         let theme = Theme::get(cx);
         let header = self.header(&theme, cx);
         let failure = match &self.shown.status {

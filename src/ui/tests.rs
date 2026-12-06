@@ -2782,3 +2782,143 @@ fn match_tab_displays_front_inferred_attacks_when_no_exact_defense_exists(cx: &m
     click(vcx, "chosen:front-inferred-0");
     assert_eq!(core.chosen(), None);
 }
+
+#[gpui::test]
+fn history_ranking_subtab_renders_empty_then_top_roster_with_avatars_and_stars(
+    cx: &mut TestAppContext,
+) {
+    use image::{GrayImage, Luma, Rgb, RgbImage};
+
+    use crate::{
+        ranking::ExposedUnit,
+        store::{RankingEntry, RankingPlayer, RankingSnapshot},
+    };
+
+    let (_, core, vcx) = open(cx);
+    click(vcx, "tab:履歴");
+    click(vcx, "sub:ランキング");
+    assert!(
+        shows(
+            vcx,
+            "ランキングがまだ記録されていません。ゲームで「戦術対抗戦詳細」の「順位リスト」タブを開いてスクロールすると記録されます。"
+        ),
+        "empty state shown before any ranking scan"
+    );
+
+    let mut icon_png = Vec::new();
+    RgbImage::from_pixel(16, 16, Rgb([100, 160, 220]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut icon_png),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    let mut plate_png = Vec::new();
+    GrayImage::from_pixel(40, 16, Luma([200]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut plate_png),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+
+    set(&core, vcx, |snapshot| {
+        snapshot.ranking = RankingSnapshot {
+            session_id: Some(2),
+            observed_at: Some("2026-12-06 15:30:00".to_owned()),
+            observed_at_epoch: Some(1_765_000_000),
+            entries: vec![
+                RankingEntry {
+                    session_id: 2,
+                    observed_at: "2026-12-06 15:30:00".to_owned(),
+                    observed_at_epoch: 1_765_000_000,
+                    rank: 1,
+                    previous_rank: Some(3),
+                    rank_delta: Some(2),
+                    is_new: false,
+                    player: Some(RankingPlayer {
+                        id: 10,
+                        name: Some("PlayerA".to_owned()),
+                        plate: plate_png.clone(),
+                        icon: Some(icon_png.clone()),
+                    }),
+                    d1: ExposedUnit {
+                        student: 10124,
+                        star: Some(5),
+                        weapon: Some(4),
+                    },
+                    sp1: Some(ExposedUnit {
+                        student: 20016,
+                        star: Some(5),
+                        weapon: Some(3),
+                    }),
+                    sp2: Some(ExposedUnit {
+                        student: 20053,
+                        star: Some(4),
+                        weapon: None,
+                    }),
+                },
+                RankingEntry {
+                    session_id: 2,
+                    observed_at: "2026-12-06 15:30:00".to_owned(),
+                    observed_at_epoch: 1_765_000_000,
+                    rank: 2,
+                    previous_rank: None,
+                    rank_delta: None,
+                    is_new: false,
+                    player: None,
+                    d1: ExposedUnit {
+                        student: 10037,
+                        star: None,
+                        weapon: None,
+                    },
+                    sp1: None,
+                    sp2: None,
+                },
+                RankingEntry {
+                    session_id: 2,
+                    observed_at: "2026-12-06 15:30:00".to_owned(),
+                    observed_at_epoch: 1_765_000_000,
+                    rank: 3,
+                    previous_rank: None,
+                    rank_delta: None,
+                    is_new: true,
+                    player: Some(RankingPlayer {
+                        id: 11,
+                        name: None,
+                        plate: plate_png,
+                        icon: Some(icon_png),
+                    }),
+                    d1: ExposedUnit {
+                        student: 10005,
+                        star: Some(5),
+                        weapon: None,
+                    },
+                    sp1: None,
+                    sp2: None,
+                },
+            ],
+        };
+    });
+
+    assert!(shows(vcx, "上位 3/100 人を記録済み"));
+    assert!(has(vcx, "ranking-row:1"));
+    assert!(
+        has(vcx, "ranking-avatar:1"),
+        "named player shows profile avatar"
+    );
+    assert!(shows(vcx, "1位") && shows(vcx, "↑2") && shows(vcx, "PlayerA"));
+    assert!(shows(vcx, "★5 固4") && shows(vcx, "★5 固3") && shows(vcx, "★4"));
+
+    assert!(has(vcx, "ranking-row:2"));
+    assert!(
+        !has(vcx, "ranking-avatar:2"),
+        "anonymous row never shows profile avatar"
+    );
+    assert!(shows(vcx, "2位") && shows(vcx, "匿名") && shows(vcx, "未観測"));
+
+    assert!(has(vcx, "ranking-row:3"));
+    assert!(
+        has(vcx, "ranking-avatar:3"),
+        "plate-only named player shows profile avatar"
+    );
+    assert!(shows(vcx, "3位") && shows(vcx, "NEW") && shows(vcx, "★5 固未"));
+}

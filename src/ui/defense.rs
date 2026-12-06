@@ -24,11 +24,13 @@ use crate::{
 const BAR_MAX_HEIGHT: f32 = 44.;
 
 impl Rio {
-    /// Opens a sub-tab under History, reloading defense records when entering 防衛研究.
+    /// Opens a sub-tab under History, reloading records when entering 防衛研究 or ランキング.
     pub(super) fn open_history_sub(&mut self, sub: HistorySub, cx: &mut Context<Self>) {
         self.history_sub = sub;
-        if sub == HistorySub::Defense {
-            self.reload_defense(cx);
+        match sub {
+            HistorySub::Defense => self.reload_defense(cx),
+            HistorySub::Ranking => self.reload_ranking(cx),
+            HistorySub::Records => {}
         }
         cx.notify();
     }

@@ -24,9 +24,10 @@ use crate::{
     live::LiveState,
     name,
     opponent::Front,
+    ranking::{self, RankingTracker, ShownRow},
     sheet::SheetBiasPolicy,
     standby::{Sight, Team},
-    store::{Counsel, Kept, Store, Who},
+    store::{Counsel, Kept, RankingSnapshot, Store, Who},
     tier::Tier,
 };
 
@@ -44,6 +45,8 @@ pub enum Screen {
     Formation,
     /// The attack screen (攻撃編成), where the team stands before a battle.
     Standby,
+    /// The tactical challenge ranking list (戦術対抗戦詳細 → 順位リスト).
+    Ranking,
 }
 
 /// Where the reading stands.
@@ -130,6 +133,8 @@ pub enum Update {
     Barred(Vec<i64>),
     /// The students the user sorted into tiers, as the app starts.
     Tiers(Vec<(i64, Tier)>),
+    /// The latest top-100 ranking snapshot, at startup and whenever entries update.
+    Ranking(RankingSnapshot),
 }
 
 /// A record is taken for opened from the list when it shows this shortly after the list:
@@ -804,6 +809,9 @@ pub enum ReadScreen {
         team: Team,
         turned: bool,
     },
+    Ranking {
+        rows: Vec<ShownRow>,
+    },
     Other,
 }
 
@@ -812,7 +820,7 @@ pub enum ReadScreen {
 /// battle-history countdown timer do not trigger false diffs. Returns an empty slice for
 /// `ReadScreen::Other` so full-frame diffing catches any screen transition or fade-in.
 pub fn diff_areas_for_screen(last_read: &ReadScreen) -> &'static [(f32, f32, f32, f32)] {
-    use crate::{history, list, opponent, standby};
+    use crate::{history, list, opponent, ranking, standby};
 
     const LIST_AREAS: [history::Area; 2] = [list::TITLE, list::BAND];
     const RECORD_AREAS: [history::Area; 2] = [history::TITLE, (90.0, 300.0, 2280.0, 1090.0)];
@@ -828,6 +836,7 @@ pub fn diff_areas_for_screen(last_read: &ReadScreen) -> &'static [(f32, f32, f32
         (425.0, 960.0, 1960.0, 1052.0),
         (852.0, 1203.0, 1736.0, 1295.0),
     ];
+    const RANKING_AREAS: [history::Area; 3] = [ranking::TITLE, ranking::TABS_AREA, ranking::BAND];
 
     match last_read {
         ReadScreen::List { .. } => &LIST_AREAS,
@@ -835,6 +844,7 @@ pub fn diff_areas_for_screen(last_read: &ReadScreen) -> &'static [(f32, f32, f32
         ReadScreen::Opponent { .. } => &OPPONENT_AREAS,
         ReadScreen::Formation(_) => &FORMATION_AREAS,
         ReadScreen::Standby { .. } => &STANDBY_AREAS,
+        ReadScreen::Ranking { .. } => &RANKING_AREAS,
         ReadScreen::Other => &[],
     }
 }
@@ -854,12 +864,13 @@ pub fn inspect_gpu(
         opponent, standby,
     };
 
-    // Phase 1: read record, list, opponent/formation, and standby title ROIs in ONE GPU sync.
+    // Phase 1: read record, list, opponent/formation, standby, and ranking title ROIs in ONE GPU sync.
     let titles = gpu.crop_areas_opt(&[
         (history::TITLE, 0.0),
         (list::TITLE, 0.0),
         (opponent::TITLE, 0.0),
         (standby::TITLE, 0.0),
+        (ranking::TITLE, 0.0),
     ]);
 
     if let Some(title) = &titles[0]
@@ -900,6 +911,25 @@ pub fn inspect_gpu(
         && let Some((team, turned)) = standing.read_gpu_body(reader, gpu)
     {
         return ReadScreen::Standby { team, turned };
+    }
+    if let Some(title) = &titles[4]
+        && likeness(
+            &shape(title, ink, ranking::TITLE_SIZE),
+            &reader.ranking_title,
+        ) >= LIKE
+    {
+        let tabs = gpu.crop_areas_opt(&[
+            (ranking::TAB, 0.0),
+            (ranking::TAB_LEFT_BG, 0.0),
+            (ranking::TAB_RIGHT_BG, 0.0),
+        ]);
+        if let (Some(tab), Some(left_bg), Some(right_bg)) = (&tabs[0], &tabs[1], &tabs[2])
+            && likeness(&shape(tab, ink, ranking::TAB_SIZE), &reader.ranking_tab) >= LIKE
+            && ranking::tabs_active(left_bg, right_bg)
+            && let Some(rows) = reader.ranking_gpu_body(gpu)
+        {
+            return ReadScreen::Ranking { rows };
+        }
     }
     ReadScreen::Other
 }
@@ -946,6 +976,9 @@ pub fn inspect_cpu(
     }
     if let Some((team, turned)) = standing.read(reader, frame) {
         return ReadScreen::Standby { team, turned };
+    }
+    if let Some(rows) = reader.ranking(frame) {
+        return ReadScreen::Ranking { rows };
     }
     ReadScreen::Other
 }
@@ -1020,6 +1053,11 @@ fn run(
                 standby_team: Some(*team),
                 ..Default::default()
             },
+            ReadScreen::Ranking { rows } => RecognitionDiagnostics {
+                last_read_kind: "ranking",
+                ranking_row_count: Some(rows.len()),
+                ..Default::default()
+            },
             ReadScreen::Other => RecognitionDiagnostics {
                 last_read_kind: "other",
                 ..Default::default()
@@ -1041,6 +1079,8 @@ fn run(
     report(Status::NoGame, Some(Update::Barred(barred)));
     let tiers = store.tiers().map_err(records)?;
     report(Status::NoGame, Some(Update::Tiers(tiers)));
+    let ranking_snap = store.latest_ranking().map_err(records)?;
+    report(Status::NoGame, Some(Update::Ranking(ranking_snap)));
     // Without the window over the game, the counsel still shows in Rio's own.
     let mut overlay = Overlay::new();
     let (mut steady, mut visit) = (Steady::new(Battle::alike), Visit::default());
@@ -1060,6 +1100,11 @@ fn run(
     let mut fresh = false;
     // The attack screen, from frame to frame.
     let mut standing = Standing::default();
+    // Ranking screen tracker and active DB session (reset after leaving ranking for 15s).
+    const RANKING_SESSION_GAP: Duration = Duration::from_secs(15);
+    let mut ranking_tracker = RankingTracker::new();
+    let mut ranking_session: Option<(i64, Instant)> = None;
+    let mut last_ranking_marks: Option<Vec<Mark>> = None;
 
     /// Minimum interval between periodic frame/diff/inspect cadence lines in `list-trail.log`.
     const STATS_TRAIL_INTERVAL: Duration = Duration::from_secs(10);
@@ -1610,6 +1655,60 @@ fn run(
             }
             _ => standing.away(),
         }
+        let mut ranking_settling = false;
+        if let ReadScreen::Ranking { rows } = &last_read {
+            screen = Some(Screen::Ranking);
+            if let Some((_, last_seen)) = ranking_session
+                && now.saturating_duration_since(last_seen) > RANKING_SESSION_GAP
+            {
+                ranking_tracker.reset();
+                ranking_session = None;
+            }
+            if frame_changed
+                || last_ranking_marks.is_none()
+                || !ranking_tracker.all_visible_complete(rows)
+            {
+                let step = ranking_tracker.see(rows);
+                if !step.updated.is_empty() {
+                    let now_clock = clock();
+                    let sid = match ranking_session {
+                        Some((id, _)) => id,
+                        None => store.start_ranking_session(now_clock).map_err(records)?,
+                    };
+                    ranking_session = Some((sid, now));
+                    for entry in &step.updated {
+                        store
+                            .record_ranking_row(sid, entry, now_clock)
+                            .map_err(records)?;
+                    }
+                    let snap = store.latest_ranking().map_err(records)?;
+                    report(Status::Watching(screen), Some(Update::Ranking(snap)));
+                    trail.note(
+                        now_clock,
+                        format!(
+                            "ranking: session {sid} observed {}/100 updated {}",
+                            step.observed_count,
+                            step.updated.len()
+                        ),
+                    );
+                } else if let Some((sid, _)) = ranking_session {
+                    ranking_session = Some((sid, now));
+                }
+                last_ranking_marks = Some(guide::for_ranking(&step.visible, step.observed_count));
+            }
+            if let Some(cached) = &last_ranking_marks {
+                marks = cached.clone();
+            }
+            ranking_settling = !ranking_tracker.all_visible_complete(rows);
+        } else {
+            last_ranking_marks = None;
+            if let Some((_, last_seen)) = ranking_session
+                && now.saturating_duration_since(last_seen) > RANKING_SESSION_GAP
+            {
+                ranking_tracker.reset();
+                ranking_session = None;
+            }
+        }
         if let Some(overlay) = &mut overlay {
             match origin {
                 Some(origin) if in_front => overlay.show(&marks, origin, size),
@@ -1648,6 +1747,7 @@ fn run(
         let settling = match screen {
             Some(Screen::List) => !listing.settled() || last_list_marks.is_none(),
             Some(Screen::Record { kept }) => !kept,
+            Some(Screen::Ranking) => ranking_settling,
             _ => false,
         };
         let pace_mode = pacer.update(
@@ -2596,6 +2696,15 @@ mod tests {
         assert!(
             !diff_areas_for_screen(&ReadScreen::Record { battle: None }).is_empty(),
             "record modal scopes diff to modal interior"
+        );
+        assert_eq!(
+            diff_areas_for_screen(&ReadScreen::Ranking { rows: Vec::new() }),
+            &[
+                crate::ranking::TITLE,
+                crate::ranking::TABS_AREA,
+                crate::ranking::BAND
+            ],
+            "ranking modal scopes diff to title, tabs, and ranking band"
         );
         assert!(
             !diff_areas_for_screen(&ReadScreen::Opponent {

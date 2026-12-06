@@ -22,6 +22,7 @@ use crate::{
     list::Row,
     listing::{self, Fight, Listed, Match, Sight, Sighting, Sights, Told},
     opponent::Front,
+    ranking::{ExposedUnit, RankingRow, profile_icons_similar},
     sheet::{ParseResult, SheetBiasPolicy},
     similar::{self, DefensePoolEntry, InferredAttack, StudentIndex},
     source::{self, Reported, Source},
@@ -76,6 +77,59 @@ pub struct Player {
     /// The name as the game draws it (a PNG, see `history::Plate::png`): what the window
     /// shows of a player the user gave no name.
     pub plate: Vec<u8>,
+}
+
+/// A named player observed in the tactical challenge ranking list, including their latest
+/// cropped profile icon PNG (never populated for anonymous "?" rows).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RankingPlayer {
+    pub id: i64,
+    pub name: Option<String>,
+    pub plate: Vec<u8>,
+    pub icon: Option<Vec<u8>>,
+}
+
+/// One row of the latest recorded top-100 ranking roster, with rank change relative to the
+/// immediately preceding ranking session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RankingEntry {
+    pub session_id: i64,
+    /// Local observation timestamp ("YYYY-MM-DD HH:MM:SS").
+    pub observed_at: String,
+    pub observed_at_epoch: i64,
+    pub rank: u32,
+    /// Player's rank in the preceding ranking session (`None` for anonymous rows or new entries).
+    pub previous_rank: Option<u32>,
+    /// Positive when climbed (e.g. 5 -> 2 yields `+3`), negative when dropped.
+    pub rank_delta: Option<i32>,
+    /// True when a prior session exists and this named player was absent from it.
+    pub is_new: bool,
+    /// Named player record with profile icon, or `None` for anonymous rows.
+    pub player: Option<RankingPlayer>,
+    pub d1: ExposedUnit,
+    pub sp1: Option<ExposedUnit>,
+    pub sp2: Option<ExposedUnit>,
+}
+
+/// Latest recorded ranking session snapshot and its ordered entries (rank ascending).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RankingSnapshot {
+    pub session_id: Option<i64>,
+    pub observed_at: Option<String>,
+    pub observed_at_epoch: Option<i64>,
+    pub entries: Vec<RankingEntry>,
+}
+
+/// One historical ranking observation for a specific named player.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RankHistoryPoint {
+    pub session_id: i64,
+    pub observed_at: String,
+    pub observed_at_epoch: i64,
+    pub rank: u32,
+    pub d1: ExposedUnit,
+    pub sp1: Option<ExposedUnit>,
+    pub sp2: Option<ExposedUnit>,
 }
 
 /// Reference statistics and video links imported from the external spreadsheet for an
@@ -575,7 +629,8 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS players (
                 id INTEGER PRIMARY KEY,
                 plate BLOB NOT NULL,
-                name TEXT
+                name TEXT,
+                icon BLOB
             );
             CREATE TABLE IF NOT EXISTS battles (
                 id INTEGER PRIMARY KEY,
@@ -634,7 +689,32 @@ impl Store {
                 duplicates INTEGER NOT NULL,
                 skipped INTEGER NOT NULL,
                 unresolved TEXT NOT NULL
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS ranking_sessions (
+                id INTEGER PRIMARY KEY,
+                observed_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+                observed_at_epoch INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS ranking_entries (
+                session_id INTEGER NOT NULL REFERENCES ranking_sessions (id) ON DELETE CASCADE,
+                rank INTEGER NOT NULL CHECK (rank >= 1 AND rank <= 100),
+                player INTEGER REFERENCES players (id),
+                d1 INTEGER NOT NULL,
+                d1_star INTEGER,
+                d1_weapon INTEGER,
+                sp1 INTEGER,
+                sp1_star INTEGER,
+                sp1_weapon INTEGER,
+                sp2 INTEGER,
+                sp2_star INTEGER,
+                sp2_weapon INTEGER,
+                observed_at_epoch INTEGER NOT NULL,
+                PRIMARY KEY (session_id, rank)
+            );
+            CREATE INDEX IF NOT EXISTS idx_ranking_entries_player
+                ON ranking_entries (player, observed_at_epoch DESC);
+            CREATE INDEX IF NOT EXISTS idx_ranking_entries_front
+                ON ranking_entries (d1, sp1, sp2, observed_at_epoch DESC);",
             every = SLOTS.join(", ")
         ))?;
         // A column a later version keeps: an older database gains it, empty for the rows it
@@ -652,6 +732,7 @@ impl Store {
             }
             Ok(())
         };
+        gains("players", "icon", "BLOB")?;
         gains("battles", "user_attacked", "INTEGER")?;
         gains("registered", "reported_battles", "INTEGER")?;
         gains("registered", "reported_wins", "INTEGER")?;
@@ -2010,6 +2091,282 @@ impl Store {
             rusqlite::params![player, name],
         )?;
         Ok(named == 1)
+    }
+
+    /// Returns the stored profile icon PNG for `player_id`, if any.
+    pub fn player_icon(&self, player_id: i64) -> rusqlite::Result<Option<Vec<u8>>> {
+        let icon: Option<Option<Vec<u8>>> = self
+            .0
+            .query_row(
+                "SELECT icon FROM players WHERE id = ?1",
+                [player_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(icon.flatten())
+    }
+
+    /// Starts a new ranking observation session at `observed_at_epoch` and returns its id.
+    pub fn start_ranking_session(&self, observed_at_epoch: i64) -> rusqlite::Result<i64> {
+        self.0.execute(
+            "INSERT INTO ranking_sessions (observed_at_epoch) VALUES (?1)",
+            [observed_at_epoch],
+        )?;
+        Ok(self.0.last_insert_rowid())
+    }
+
+    /// Records or updates one confirmed ranking row within `session_id`.
+    /// For named players (`row.plate.is_some()`), saves/updates `players.icon` when a profile
+    /// icon is provided and differs from the stored one. Anonymous rows (`row.plate.is_none()`)
+    /// store `player = NULL` and never write to `players.icon`.
+    pub fn record_ranking_row(
+        &self,
+        session_id: i64,
+        row: &RankingRow,
+        observed_at_epoch: i64,
+    ) -> rusqlite::Result<()> {
+        let player_id = match &row.plate {
+            Some(plate) => {
+                let id = self.opponent(Some(plate))?;
+                if let (Some(pid), Some(icon_png)) = (id, row.profile_icon.as_deref()) {
+                    let existing = self.player_icon(pid)?;
+                    let should_update = existing
+                        .as_deref()
+                        .is_none_or(|prev| !profile_icons_similar(prev, icon_png));
+                    if should_update {
+                        self.0.execute(
+                            "UPDATE players SET icon = ?1 WHERE id = ?2",
+                            rusqlite::params![icon_png, pid],
+                        )?;
+                    }
+                }
+                id
+            }
+            None => None,
+        };
+
+        let (sp1_id, sp1_star, sp1_weapon) = match row.sp1 {
+            Some(u) => (
+                Some(u.student),
+                u.star.map(i64::from),
+                u.weapon.map(i64::from),
+            ),
+            None => (None, None, None),
+        };
+        let (sp2_id, sp2_star, sp2_weapon) = match row.sp2 {
+            Some(u) => (
+                Some(u.student),
+                u.star.map(i64::from),
+                u.weapon.map(i64::from),
+            ),
+            None => (None, None, None),
+        };
+
+        self.0.execute(
+            "INSERT INTO ranking_entries (
+                session_id, rank, player,
+                d1, d1_star, d1_weapon,
+                sp1, sp1_star, sp1_weapon,
+                sp2, sp2_star, sp2_weapon,
+                observed_at_epoch
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(session_id, rank) DO UPDATE SET
+                player = excluded.player,
+                d1 = excluded.d1,
+                d1_star = CASE WHEN ranking_entries.d1 = excluded.d1
+                    THEN COALESCE(excluded.d1_star, ranking_entries.d1_star)
+                    ELSE excluded.d1_star END,
+                d1_weapon = CASE WHEN ranking_entries.d1 = excluded.d1
+                    THEN COALESCE(excluded.d1_weapon, ranking_entries.d1_weapon)
+                    ELSE excluded.d1_weapon END,
+                sp1 = COALESCE(excluded.sp1, ranking_entries.sp1),
+                sp1_star = CASE WHEN ranking_entries.sp1 IS excluded.sp1
+                    THEN COALESCE(excluded.sp1_star, ranking_entries.sp1_star)
+                    ELSE excluded.sp1_star END,
+                sp1_weapon = CASE WHEN ranking_entries.sp1 IS excluded.sp1
+                    THEN COALESCE(excluded.sp1_weapon, ranking_entries.sp1_weapon)
+                    ELSE excluded.sp1_weapon END,
+                sp2 = COALESCE(excluded.sp2, ranking_entries.sp2),
+                sp2_star = CASE WHEN ranking_entries.sp2 IS excluded.sp2
+                    THEN COALESCE(excluded.sp2_star, ranking_entries.sp2_star)
+                    ELSE excluded.sp2_star END,
+                sp2_weapon = CASE WHEN ranking_entries.sp2 IS excluded.sp2
+                    THEN COALESCE(excluded.sp2_weapon, ranking_entries.sp2_weapon)
+                    ELSE excluded.sp2_weapon END,
+                observed_at_epoch = MAX(ranking_entries.observed_at_epoch, excluded.observed_at_epoch)",
+            rusqlite::params![
+                session_id,
+                i64::from(row.rank),
+                player_id,
+                row.d1.student,
+                row.d1.star.map(i64::from),
+                row.d1.weapon.map(i64::from),
+                sp1_id,
+                sp1_star,
+                sp1_weapon,
+                sp2_id,
+                sp2_star,
+                sp2_weapon,
+                observed_at_epoch,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the latest non-empty ranking session's top-100 roster ordered by rank ascending,
+    /// annotated with rank changes (`previous_rank`, `rank_delta`, `is_new`) relative to the
+    /// immediately preceding non-empty session.
+    pub fn latest_ranking(&self) -> rusqlite::Result<RankingSnapshot> {
+        let mut sessions = self.0.prepare(
+            "SELECT s.id, s.observed_at, s.observed_at_epoch
+             FROM ranking_sessions s
+             WHERE EXISTS (SELECT 1 FROM ranking_entries e WHERE e.session_id = s.id)
+             ORDER BY s.id DESC
+             LIMIT 2",
+        )?;
+        let recent: Vec<(i64, String, i64)> = sessions
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let Some((latest_id, observed_at, observed_at_epoch)) = recent.first().cloned() else {
+            return Ok(RankingSnapshot::default());
+        };
+        let prev_session_id = recent.get(1).map(|(id, _, _)| *id);
+
+        let mut prev_ranks = std::collections::HashMap::<i64, u32>::new();
+        if let Some(prev_id) = prev_session_id {
+            let mut stmt = self.0.prepare(
+                "SELECT player, rank FROM ranking_entries
+                 WHERE session_id = ?1 AND player IS NOT NULL",
+            )?;
+            let mapped = stmt.query_map([prev_id], |row| {
+                let pid: i64 = row.get(0)?;
+                let rank: u32 = row.get(1)?;
+                Ok((pid, rank))
+            })?;
+            for pair in mapped {
+                let (pid, rank) = pair?;
+                prev_ranks.insert(pid, rank);
+            }
+        }
+
+        let mut query = self.0.prepare(
+            "SELECT e.rank, e.observed_at_epoch,
+                    p.id, p.name, p.plate, p.icon,
+                    e.d1, e.d1_star, e.d1_weapon,
+                    e.sp1, e.sp1_star, e.sp1_weapon,
+                    e.sp2, e.sp2_star, e.sp2_weapon
+             FROM ranking_entries e
+             LEFT JOIN players p ON p.id = e.player
+             WHERE e.session_id = ?1
+             ORDER BY e.rank ASC",
+        )?;
+        let entries = query
+            .query_map([latest_id], |row| {
+                let rank: u32 = row.get(0)?;
+                let entry_epoch: i64 = row.get(1)?;
+                let player_id: Option<i64> = row.get(2)?;
+                let player = match player_id {
+                    Some(id) => Some(RankingPlayer {
+                        id,
+                        name: row.get(3)?,
+                        plate: row.get(4)?,
+                        icon: row.get(5)?,
+                    }),
+                    None => None,
+                };
+                let (previous_rank, rank_delta, is_new) = match (prev_session_id, player_id) {
+                    (Some(_), Some(pid)) => match prev_ranks.get(&pid).copied() {
+                        Some(prev) => (Some(prev), Some(prev as i32 - rank as i32), false),
+                        None => (None, None, true),
+                    },
+                    _ => (None, None, false),
+                };
+                let to_u8 = |v: Option<i64>| v.and_then(|n| u8::try_from(n).ok());
+                let d1 = ExposedUnit {
+                    student: row.get(6)?,
+                    star: to_u8(row.get(7)?),
+                    weapon: to_u8(row.get(8)?),
+                };
+                let sp1 = row.get::<_, Option<i64>>(9)?.map(|student| ExposedUnit {
+                    student,
+                    star: to_u8(row.get(10).unwrap_or(None)),
+                    weapon: to_u8(row.get(11).unwrap_or(None)),
+                });
+                let sp2 = row.get::<_, Option<i64>>(12)?.map(|student| ExposedUnit {
+                    student,
+                    star: to_u8(row.get(13).unwrap_or(None)),
+                    weapon: to_u8(row.get(14).unwrap_or(None)),
+                });
+                Ok(RankingEntry {
+                    session_id: latest_id,
+                    observed_at: observed_at.clone(),
+                    observed_at_epoch: entry_epoch,
+                    rank,
+                    previous_rank,
+                    rank_delta,
+                    is_new,
+                    player,
+                    d1,
+                    sp1,
+                    sp2,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        Ok(RankingSnapshot {
+            session_id: Some(latest_id),
+            observed_at: Some(observed_at),
+            observed_at_epoch: Some(observed_at_epoch),
+            entries,
+        })
+    }
+
+    /// Returns recent ranking observations for a named player, newest first (up to `limit`).
+    pub fn player_rank_history(
+        &self,
+        player_id: i64,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<RankHistoryPoint>> {
+        let mut query = self.0.prepare(
+            "SELECT e.session_id, s.observed_at, e.observed_at_epoch, e.rank,
+                    e.d1, e.d1_star, e.d1_weapon,
+                    e.sp1, e.sp1_star, e.sp1_weapon,
+                    e.sp2, e.sp2_star, e.sp2_weapon
+             FROM ranking_entries e
+             JOIN ranking_sessions s ON s.id = e.session_id
+             WHERE e.player = ?1
+             ORDER BY e.session_id DESC
+             LIMIT ?2",
+        )?;
+        let to_u8 = |v: Option<i64>| v.and_then(|n| u8::try_from(n).ok());
+        query
+            .query_map(rusqlite::params![player_id, limit as i64], |row| {
+                let d1 = ExposedUnit {
+                    student: row.get(4)?,
+                    star: to_u8(row.get(5)?),
+                    weapon: to_u8(row.get(6)?),
+                };
+                let sp1 = row.get::<_, Option<i64>>(7)?.map(|student| ExposedUnit {
+                    student,
+                    star: to_u8(row.get(8).unwrap_or(None)),
+                    weapon: to_u8(row.get(9).unwrap_or(None)),
+                });
+                let sp2 = row.get::<_, Option<i64>>(10)?.map(|student| ExposedUnit {
+                    student,
+                    star: to_u8(row.get(11).unwrap_or(None)),
+                    weapon: to_u8(row.get(12).unwrap_or(None)),
+                });
+                Ok(RankHistoryPoint {
+                    session_id: row.get(0)?,
+                    observed_at: row.get(1)?,
+                    observed_at_epoch: row.get(2)?,
+                    rank: row.get(3)?,
+                    d1,
+                    sp1,
+                    sp2,
+                })
+            })?
+            .collect()
     }
 }
 
@@ -4170,5 +4527,219 @@ mod tests {
                 .iter()
                 .any(|i| i.tried.attack == sim_own_atk)
         );
+    }
+
+    fn solid_icon_png(rgb: [u8; 3]) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(8, 8, image::Rgb(rgb));
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("png");
+        png
+    }
+
+    #[test]
+    fn ranking_records_icons_merges_stars_and_computes_rank_deltas() {
+        use crate::ranking::{ExposedUnit, RankingRow};
+
+        // Simulate an older DB that lacks players.icon and verify migration succeeds safely.
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE players (id INTEGER PRIMARY KEY, plate BLOB NOT NULL, name TEXT);",
+        )
+        .unwrap();
+        let store = Store::prepared(conn).unwrap();
+
+        let p1 = plate(1);
+        let p2 = plate(2);
+        let p3 = plate(3);
+        let icon_a = solid_icon_png([220, 60, 60]);
+        let icon_b = solid_icon_png([40, 120, 230]);
+        let icon_c = solid_icon_png([80, 200, 90]);
+
+        // Session 1: p1 at rank 1 (yellow star first, then weapon star), anonymous at rank 2,
+        // p2 at rank 3.
+        let s1 = store.start_ranking_session(1_700_000_000).unwrap();
+        let r1_yellow = RankingRow {
+            rank: 1,
+            plate: Some(p1.clone()),
+            profile_icon: Some(icon_a.clone()),
+            d1: ExposedUnit {
+                student: 10124,
+                star: Some(5),
+                weapon: None,
+            },
+            sp1: Some(ExposedUnit {
+                student: 20016,
+                star: Some(5),
+                weapon: None,
+            }),
+            sp2: Some(ExposedUnit {
+                student: 20053,
+                star: Some(5),
+                weapon: None,
+            }),
+        };
+        store
+            .record_ranking_row(s1, &r1_yellow, 1_700_000_001)
+            .unwrap();
+        // Upsert blue weapon star on same session/rank preserves yellow star=5.
+        let r1_blue = RankingRow {
+            rank: 1,
+            plate: Some(p1.clone()),
+            profile_icon: Some(icon_a.clone()),
+            d1: ExposedUnit {
+                student: 10124,
+                star: None,
+                weapon: Some(4),
+            },
+            sp1: Some(ExposedUnit {
+                student: 20016,
+                star: None,
+                weapon: Some(3),
+            }),
+            sp2: Some(ExposedUnit {
+                student: 20053,
+                star: None,
+                weapon: Some(2),
+            }),
+        };
+        store
+            .record_ranking_row(s1, &r1_blue, 1_700_000_002)
+            .unwrap();
+
+        // Anonymous row at rank 2: even if profile_icon were Some, anonymous must never create a player.
+        let r2_anon = RankingRow {
+            rank: 2,
+            plate: None,
+            profile_icon: None,
+            d1: ExposedUnit {
+                student: 10037,
+                star: Some(5),
+                weapon: Some(2),
+            },
+            sp1: None,
+            sp2: None,
+        };
+        store
+            .record_ranking_row(s1, &r2_anon, 1_700_000_003)
+            .unwrap();
+
+        let r3_p2 = RankingRow {
+            rank: 3,
+            plate: Some(p2.clone()),
+            profile_icon: Some(icon_b.clone()),
+            d1: ExposedUnit {
+                student: 10005,
+                star: Some(4),
+                weapon: None,
+            },
+            sp1: None,
+            sp2: None,
+        };
+        store.record_ranking_row(s1, &r3_p2, 1_700_000_004).unwrap();
+
+        let snap1 = store.latest_ranking().unwrap();
+        assert_eq!(snap1.session_id, Some(s1));
+        assert_eq!(snap1.entries.len(), 3);
+        assert_eq!(snap1.entries[0].rank, 1);
+        assert_eq!(snap1.entries[0].d1.star, Some(5));
+        assert_eq!(snap1.entries[0].d1.weapon, Some(4));
+        assert_eq!(snap1.entries[0].sp1.unwrap().weapon, Some(3));
+        assert_eq!(snap1.entries[0].sp2.unwrap().weapon, Some(2));
+        assert!(
+            !snap1.entries[0].is_new,
+            "first session has no prior baseline"
+        );
+        assert_eq!(snap1.entries[0].rank_delta, None);
+        let p1_id = snap1.entries[0].player.as_ref().unwrap().id;
+        assert_eq!(store.player_icon(p1_id).unwrap(), Some(icon_a.clone()));
+        assert!(snap1.entries[1].player.is_none(), "rank 2 is anonymous");
+
+        // Session 2: p2 climbs 3 -> 1 (+2), p1 drops 1 -> 2 (-1) and changes icon to icon_c,
+        // p3 enters at rank 3 (NEW).
+        let s2 = store.start_ranking_session(1_700_003_600).unwrap();
+        store
+            .record_ranking_row(
+                s2,
+                &RankingRow {
+                    rank: 1,
+                    ..r3_p2.clone()
+                },
+                1_700_003_601,
+            )
+            .unwrap();
+        store
+            .record_ranking_row(
+                s2,
+                &RankingRow {
+                    rank: 2,
+                    profile_icon: Some(icon_c.clone()),
+                    ..r1_blue.clone()
+                },
+                1_700_003_602,
+            )
+            .unwrap();
+        store
+            .record_ranking_row(
+                s2,
+                &RankingRow {
+                    rank: 3,
+                    plate: Some(p3),
+                    profile_icon: Some(icon_b),
+                    d1: ExposedUnit {
+                        student: 10042,
+                        star: Some(5),
+                        weapon: Some(1),
+                    },
+                    sp1: None,
+                    sp2: None,
+                },
+                1_700_003_603,
+            )
+            .unwrap();
+
+        let snap2 = store.latest_ranking().unwrap();
+        assert_eq!(snap2.session_id, Some(s2));
+        assert_eq!(snap2.entries.len(), 3);
+        assert_eq!(
+            (
+                snap2.entries[0].rank,
+                snap2.entries[0].previous_rank,
+                snap2.entries[0].rank_delta,
+                snap2.entries[0].is_new
+            ),
+            (1, Some(3), Some(2), false),
+            "p2 climbed +2"
+        );
+        assert_eq!(
+            (
+                snap2.entries[1].rank,
+                snap2.entries[1].previous_rank,
+                snap2.entries[1].rank_delta,
+                snap2.entries[1].is_new
+            ),
+            (2, Some(1), Some(-1), false),
+            "p1 dropped -1"
+        );
+        assert_eq!(
+            store.player_icon(p1_id).unwrap(),
+            Some(icon_c),
+            "p1 profile icon updated when changed"
+        );
+        assert_eq!(
+            (
+                snap2.entries[2].rank,
+                snap2.entries[2].previous_rank,
+                snap2.entries[2].rank_delta,
+                snap2.entries[2].is_new
+            ),
+            (3, None, None, true),
+            "p3 newly entered top 100"
+        );
+
+        let history = store.player_rank_history(p1_id, 10).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].rank, 2);
+        assert_eq!(history[1].rank, 1);
     }
 }

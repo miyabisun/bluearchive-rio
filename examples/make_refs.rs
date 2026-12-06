@@ -39,7 +39,9 @@ use bluearchive_rio::{
     history::{self, digit_cells, icon_shape, role_shape, title_shape},
     list::{self, DIGIT_SIZE, DIGIT_WIDE, KANJI, KANJI_SIZE},
     name::{self, CELL, GLYPHS_ROW, PEN, TILE, TILES_ROW},
-    opponent, standby,
+    opponent,
+    ranking::{self, RANK_DIGIT_SIZE, RANK_KANJI_SIZE, STAR_DIGIT_SIZE},
+    standby,
 };
 use image::{GrayImage, Luma, RgbImage, imageops};
 
@@ -461,6 +463,117 @@ fn main() {
     }
     save(Some(digits.strip()), "ago-digits");
     save(Some(kanji.strip()), "ago-kanji");
+
+    // Ranking modal UI references (pure UI chrome/digits/stars only: zero player names,
+    // titles, or profile icons).
+    let ranking_top = fixture("ranking_top_0");
+    save(ranking::title_shape(&ranking_top), "ranking-title");
+    save(ranking::tab_shape(&ranking_top), "ranking-tab");
+    let ranking_anon = fixture("ranking_45");
+    save(
+        ranking::anonymous_icon_shape(&ranking_anon, 803.4),
+        "ranking-anonymous",
+    );
+
+    const RANK_ROWS: [(&str, &[(f32, &str)]); 5] = [
+        ("ranking_top_0", &[(390.6, "1"), (683.6, "2"), (976.6, "3")]),
+        ("ranking_45", &[(510.4, "4"), (803.4, "5")]),
+        ("ranking_mid_0", &[(334.2, "6"), (627.2, "7"), (920.2, "8")]),
+        (
+            "ranking_low_0",
+            &[(401.7, "27"), (694.7, "28"), (987.7, "29")],
+        ),
+        ("ranking_end_0", &[(560.8, "99"), (853.8, "100")]),
+    ];
+    let mut rank_digits = Means::new(10, RANK_DIGIT_SIZE);
+    let mut rank_kanji = Means::new(1, RANK_KANJI_SIZE);
+    for (name, rows) in RANK_ROWS {
+        let screen = fixture(name);
+        for drawn in WIDTHS {
+            let tall =
+                (screen.height() as f32 * drawn as f32 / screen.width() as f32).round() as u32;
+            let screen = imageops::resize(&screen, drawn, tall, imageops::FilterType::Triangle);
+            for &(top, shown) in rows {
+                let (cells, k) = ranking::rank_letters(&screen, top)
+                    .unwrap_or_else(|| panic!("{name} rank {shown} at {drawn}"));
+                assert_eq!(cells.len(), shown.len(), "{name} rank {shown} at {drawn}");
+                for (cell, ch) in cells.iter().zip(shown.bytes()) {
+                    rank_digits.add(usize::from(ch - b'0'), cell);
+                }
+                rank_kanji.add(0, &k);
+            }
+        }
+    }
+    save(Some(rank_digits.strip()), "ranking-digits");
+    save(Some(rank_kanji.strip()), "ranking-kanji");
+
+    // Star badge digits 1..=5 from both blue unique-weapon stars (1..=4) and yellow stars (4..=5).
+    type StarSample = (f32, usize, usize);
+    const STAR_SAMPLES: [(&str, &[StarSample]); 5] = [
+        (
+            "ranking_end_0",
+            &[
+                (560.8, 4, 1),
+                (853.8, 0, 1),
+                (853.8, 4, 2),
+                (853.8, 5, 2),
+                (560.8, 0, 3),
+                (560.8, 5, 3),
+            ],
+        ),
+        (
+            "ranking_45",
+            &[
+                (510.4, 0, 3),
+                (510.4, 4, 3),
+                (510.4, 5, 2),
+                (803.4, 0, 2),
+                (803.4, 4, 4),
+                (803.4, 5, 2),
+            ],
+        ),
+        (
+            "ranking_top_0",
+            &[
+                (390.6, 0, 4),
+                (390.6, 4, 3),
+                (390.6, 5, 3),
+                (683.6, 0, 3),
+                (683.6, 4, 2),
+                (683.6, 5, 3),
+            ],
+        ),
+        (
+            "ranking_low_0",
+            &[(987.7, 4, 4), (401.7, 0, 5), (401.7, 4, 5), (401.7, 5, 5)],
+        ),
+        (
+            "ranking_top_1",
+            &[
+                (390.6, 0, 5),
+                (390.6, 4, 5),
+                (390.6, 5, 5),
+                (683.6, 0, 5),
+                (683.6, 4, 5),
+                (683.6, 5, 5),
+            ],
+        ),
+    ];
+    let mut star_digits = Means::new(5, STAR_DIGIT_SIZE);
+    for (name, samples) in STAR_SAMPLES {
+        let screen = fixture(name);
+        for drawn in WIDTHS {
+            let tall =
+                (screen.height() as f32 * drawn as f32 / screen.width() as f32).round() as u32;
+            let screen = imageops::resize(&screen, drawn, tall, imageops::FilterType::Triangle);
+            for &(top, slot, digit) in samples {
+                let (_, cell) = ranking::star_digit_cell(&screen, top, slot)
+                    .unwrap_or_else(|| panic!("{name} star {digit} (slot {slot}) at {drawn}"));
+                star_digits.add(digit - 1, &cell);
+            }
+        }
+    }
+    save(Some(star_digits.strip()), "ranking-stars");
 
     // The words Rio says over the game.
     if let Some(fonts) = std::env::args().nth(1) {

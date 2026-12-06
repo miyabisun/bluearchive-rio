@@ -30,6 +30,7 @@ pub mod mcp;
 pub mod name;
 pub mod opponent;
 pub mod overlay;
+pub mod ranking;
 pub mod search;
 pub mod settings;
 pub mod sheet;

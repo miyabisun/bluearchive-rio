@@ -25,6 +25,7 @@ use crate::{
     history::Area,
     list::BUTTON,
     opponent::{CARD, CARD_SIDE, CARD_STEP},
+    ranking::RowStatus,
     standby::{
         BAND, COLUMN, COLUMN_STEP, FIGURE_FOOT, FORM_BUTTON, PICTURE, PICTURE_STEP, Place,
         TURN_BUTTON, Team,
@@ -86,6 +87,13 @@ pub enum Mark {
     /// Two students to change places by dragging one onto the other: both framed, and an
     /// arrow with two heads over them from one to the other.
     Swap(Area, Area),
+    /// Ranking scan progress ("12/100 観測") on a Tactical HUD glass plate beside the title.
+    Progress {
+        done: u8,
+        total: u8,
+        at: (f32, f32),
+        tall: f32,
+    },
 }
 
 /// What Rio says over the game.
@@ -109,10 +117,12 @@ pub enum Words {
     Change,
     /// The team stands as the attack has it.
     Fits,
+    /// A ranking row is recorded and waiting for the yellow/blue star blink to complete.
+    WaitingStar,
 }
 
 impl Words {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Reading,
         Self::Kept,
         Self::Known,
@@ -122,6 +132,7 @@ impl Words {
         Self::Swap,
         Self::Change,
         Self::Fits,
+        Self::WaitingStar,
     ];
 
     /// The words as the user reads them.
@@ -136,6 +147,7 @@ impl Words {
             Self::Swap => "ドラッグで左右交換",
             Self::Change => "メンバーの交換が必要です",
             Self::Fits => "編成は合っています",
+            Self::WaitingStar => "固有星待ち",
         }
     }
 
@@ -151,6 +163,7 @@ impl Words {
             Self::Swap => "swap",
             Self::Change => "change",
             Self::Fits => "fits",
+            Self::WaitingStar => "waiting-star",
         }
     }
 }
@@ -203,6 +216,40 @@ pub fn for_list(rows: &[(f32, bool)], timed: bool) -> Vec<Mark> {
             words: if read { Words::Read } else { Words::Unread },
             at: (left + ROW_SAY.0, top + ROW_SAY.1 + ROW_SAY_TALL / 2.0),
             tall: ROW_SAY_TALL,
+        });
+    }
+    marks
+}
+
+/// Where the ranking progress badge sits (right of "戦術対抗戦詳細", clear of the close button).
+const RANKING_PROGRESS_AT: (f32, f32) = (1405.0, 198.0);
+const RANKING_PROGRESS_TALL: f32 = 44.0;
+/// Where each ranking row's status badge sits (clean empty area under the rank digits,
+/// clear of player icon, rank text, D1 card, and the bottom "Lv.90 name" strip).
+const RANKING_ROW_X: f32 = 932.0;
+const RANKING_ROW_DY: f32 = 168.0;
+const RANKING_ROW_TALL: f32 = 34.0;
+
+/// Minimal Tactical HUD overlay marks for the ranking list ("順位リスト"): overall observed
+/// count beside the modal title plus per-row status (未読 / 固有星待ち / 読み取り済み).
+pub fn for_ranking(rows: &[(f32, RowStatus)], observed: u8) -> Vec<Mark> {
+    let mut marks = Vec::with_capacity(1 + rows.len());
+    marks.push(Mark::Progress {
+        done: observed.min(100),
+        total: 100,
+        at: RANKING_PROGRESS_AT,
+        tall: RANKING_PROGRESS_TALL,
+    });
+    for &(top, status) in rows {
+        let words = match status {
+            RowStatus::Unread => Words::Unread,
+            RowStatus::WaitingStar => Words::WaitingStar,
+            RowStatus::Complete => Words::Read,
+        };
+        marks.push(Mark::Say {
+            words,
+            at: (RANKING_ROW_X, top + RANKING_ROW_DY),
+            tall: RANKING_ROW_TALL,
         });
     }
     marks
@@ -2309,5 +2356,48 @@ mod tests {
         assert!(button.0 + clear < TURN.0 && TURN.2 < button.2 - clear);
         assert!(button.1 + clear < TURN.1 && TURN.3 < button.3 - clear);
         assert!(button.2 < COLUMN.0, "left of the team");
+    }
+
+    #[test]
+    fn ranking_marks_show_progress_and_per_row_status_clear_of_game_text() {
+        use crate::ranking::RowStatus;
+        let marks = super::for_ranking(
+            &[
+                (390.6, RowStatus::Unread),
+                (683.6, RowStatus::WaitingStar),
+                (976.6, RowStatus::Complete),
+            ],
+            42,
+        );
+        assert_eq!(marks.len(), 4);
+        assert!(matches!(
+            marks[0],
+            Mark::Progress {
+                done: 42,
+                total: 100,
+                ..
+            }
+        ));
+        assert!(matches!(
+            marks[1],
+            Mark::Say {
+                words: Words::Unread,
+                ..
+            }
+        ));
+        assert!(matches!(
+            marks[2],
+            Mark::Say {
+                words: Words::WaitingStar,
+                ..
+            }
+        ));
+        assert!(matches!(
+            marks[3],
+            Mark::Say {
+                words: Words::Read,
+                ..
+            }
+        ));
     }
 }

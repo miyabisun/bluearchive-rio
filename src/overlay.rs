@@ -68,6 +68,7 @@ fn role_accent(words: Words) -> Rgba<u8> {
         Words::Kept | Words::Read | Words::Fits => DONE,
         Words::Known => BEFORE,
         Words::Unread | Words::Swap | Words::Change => PICK,
+        Words::WaitingStar => GUESS,
     }
 }
 
@@ -265,10 +266,11 @@ mod d2d {
     };
 
     use super::{
-        BACKING, BoxSpec, DROP, DROP_CROSS, FRAME, GLASS, GLOW_RADIUS, GUESS, ICON_GROUND,
-        MAX_ICON_CACHE, PICK, PLATE_BAR_HALF, PLATE_BAR_INSET, PLATE_GLOW_RADIUS, PLATE_PAD_X,
-        ROWS_TALL, SLANT, SWAP_HEAD_HALF, SWAP_HEAD_LONG, SWAP_OVER, SWAP_SHAFT_RADIUS, VEIL,
-        WHITE_CORE, from_premul_bgra, glow_falloff, role_accent, to_premul_bgra,
+        BACKING, BEFORE, BoxSpec, DONE, DROP, DROP_CROSS, FRAME, GLASS, GLOW_RADIUS, GUESS,
+        ICON_GROUND, MAX_ICON_CACHE, PICK, PLATE_BAR_HALF, PLATE_BAR_INSET, PLATE_GLOW_RADIUS,
+        PLATE_PAD_X, ROWS_TALL, SLANT, SWAP_HEAD_HALF, SWAP_HEAD_LONG, SWAP_OVER,
+        SWAP_SHAFT_RADIUS, VEIL, WHITE_CORE, from_premul_bgra, glow_falloff, role_accent,
+        to_premul_bgra,
     };
     use crate::{
         guide::{Mark, ROWS_UNIT, SEEK_SIDE, Shape, Way, Words},
@@ -1108,18 +1110,17 @@ mod d2d {
             self.draw_text_centered(&layout, metrics, cx, cy);
         }
 
-        fn draw_say(
+        fn draw_plate_text(
             &mut self,
-            dims: (u32, u32),
-            s: f32,
-            words: Words,
+            (dims, s): ((u32, u32), f32),
+            text: &str,
+            accent: Rgba<u8>,
             at: (f32, f32),
             tall: f32,
             about: bool,
         ) {
-            let accent = role_accent(words);
             let font_size = (tall * 0.56 * s).max(8.0);
-            let Some((layout, metrics)) = self.text_layout(words.text(), font_size) else {
+            let Some((layout, metrics)) = self.text_layout(text, font_size) else {
                 return;
             };
             let pad_x = tall * PLATE_PAD_X * s;
@@ -1153,6 +1154,36 @@ mod d2d {
             };
             self.fill_box(bar, accent);
             self.draw_text_centered(&layout, metrics, cx + bar_shift * 0.5, cy);
+        }
+
+        fn draw_say(
+            &mut self,
+            dims: (u32, u32),
+            s: f32,
+            words: Words,
+            at: (f32, f32),
+            tall: f32,
+            about: bool,
+        ) {
+            self.draw_plate_text((dims, s), words.text(), role_accent(words), at, tall, about);
+        }
+
+        fn draw_progress(
+            &mut self,
+            dims: (u32, u32),
+            s: f32,
+            done: u8,
+            total: u8,
+            at: (f32, f32),
+            tall: f32,
+        ) {
+            let accent = if done >= total && total > 0 {
+                DONE
+            } else {
+                BEFORE
+            };
+            let label = format!("{done}/{total} 観測");
+            self.draw_plate_text((dims, s), &label, accent, at, tall, false);
         }
 
         fn draw_swap(&self, dims: (u32, u32), s: f32, left: Area, right: Area) {
@@ -1289,6 +1320,12 @@ mod d2d {
                             tall,
                         } => self.draw_say(dims, s, words, middle, tall, true),
                         Mark::Swap(left, right) => self.draw_swap(dims, s, left, right),
+                        Mark::Progress {
+                            done,
+                            total,
+                            at,
+                            tall,
+                        } => self.draw_progress(dims, s, done, total, at, tall),
                     }
                 }
             }
@@ -1884,17 +1921,18 @@ mod cpu {
     };
 
     use super::{
-        BACKING, BoxSpec, DROP, DROP_CROSS, FRAME, GLASS, GLOW_RADIUS, GUESS, ICON_GROUND,
-        MAX_ICON_CACHE, PICK, PLATE_BAR_HALF, PLATE_BAR_INSET, PLATE_GLOW_RADIUS, PLATE_PAD_X,
-        ROWS_TALL, SLANT, SWAP_HEAD_HALF, SWAP_HEAD_LONG, SWAP_OVER, SWAP_SHAFT_RADIUS, VEIL,
-        WHITE_CORE, from_premul_bgra, glow_falloff, role_accent, to_premul_bgra,
+        BACKING, BEFORE, BoxSpec, DONE, DROP, DROP_CROSS, FRAME, GLASS, GLOW_RADIUS, GUESS,
+        ICON_GROUND, MAX_ICON_CACHE, PICK, PLATE_BAR_HALF, PLATE_BAR_INSET, PLATE_GLOW_RADIUS,
+        PLATE_PAD_X, ROWS_TALL, SLANT, SWAP_HEAD_HALF, SWAP_HEAD_LONG, SWAP_OVER,
+        SWAP_SHAFT_RADIUS, VEIL, WHITE_CORE, from_premul_bgra, glow_falloff, role_accent,
+        to_premul_bgra,
     };
     use crate::{
         guide::{Mark, SEEK_SIDE, Shape, Way, Words},
         history::{Area, scale, spot},
     };
 
-    const WORDS: [&[u8]; 9] = [
+    const WORDS: [&[u8]; 10] = [
         include_bytes!("../data/words/reading.png"),
         include_bytes!("../data/words/kept.png"),
         include_bytes!("../data/words/known.png"),
@@ -1904,6 +1942,7 @@ mod cpu {
         include_bytes!("../data/words/swap.png"),
         include_bytes!("../data/words/change.png"),
         include_bytes!("../data/words/fits.png"),
+        include_bytes!("../data/words/waiting-star.png"),
     ];
 
     const DIGITS: [&[u8]; 10] = [
@@ -1921,7 +1960,7 @@ mod cpu {
     const ROWS_UNIT: &[u8] = include_bytes!("../data/words/rows.png");
 
     struct DecodedAssets {
-        words: [Option<GrayImage>; 9],
+        words: [Option<GrayImage>; 10],
         digits: [Option<GrayImage>; 10],
         rows_unit: Option<GrayImage>,
     }
@@ -2447,6 +2486,84 @@ mod cpu {
                         (SWAP_SHAFT_RADIUS * s).max(2.0),
                         PICK,
                     );
+                }
+                Mark::Progress {
+                    done,
+                    total,
+                    at,
+                    tall,
+                } => {
+                    let accent = if done >= total && total > 0 {
+                        DONE
+                    } else {
+                        BEFORE
+                    };
+                    let text_h = tall * 0.72 * s;
+                    let text_str = format!("{done}/{total}");
+                    let mut glyphs: Vec<Option<GrayImage>> = Vec::new();
+                    let mut total_w = 0.0f32;
+                    let slash_w = (text_h * 0.42).max(6.0);
+                    for ch in text_str.chars() {
+                        if let Some(d) = ch.to_digit(10) {
+                            if let Some(base) = DECODED_ASSETS.digits[d as usize].as_ref() {
+                                let k = text_h / base.height() as f32;
+                                let gw = (base.width() as f32 * k).round().max(1.0) as u32;
+                                let gh = (base.height() as f32 * k).round().max(1.0) as u32;
+                                total_w += gw as f32;
+                                glyphs.push(Some(imageops::resize(
+                                    base,
+                                    gw,
+                                    gh,
+                                    FilterType::Triangle,
+                                )));
+                            }
+                        } else {
+                            total_w += slash_w;
+                            glyphs.push(None);
+                        }
+                    }
+                    let pad_x = tall * PLATE_PAD_X * s;
+                    let bar_shift = 10.0 * s;
+                    let hw = (total_w + pad_x * 2.0 + bar_shift) * 0.5;
+                    let hy = tall * s * 0.5;
+                    let (ax, cy) = spot(dims, s, at);
+                    let cx = ax + hw + SLANT * hy + 1.0;
+                    let plate = BoxSpec {
+                        cx,
+                        cy,
+                        hw,
+                        hy,
+                        r: (8.0 * s).max(4.0),
+                        slant: SLANT,
+                    };
+                    fill_box(&mut img, plate, GLASS);
+                    stroke_box(&mut img, plate, -2.2 * s, 0.3 * s, accent);
+                    let bar = BoxSpec {
+                        cx: cx - hw + PLATE_BAR_INSET * s,
+                        cy,
+                        hw: (PLATE_BAR_HALF * s).max(1.5),
+                        hy: (hy - 7.0 * s).max(2.0),
+                        r: (2.0 * s).max(1.0),
+                        slant: SLANT,
+                    };
+                    fill_box(&mut img, bar, accent);
+                    let mut cursor = cx - total_w * 0.5 + bar_shift * 0.5;
+                    for g in glyphs {
+                        if let Some(g) = g {
+                            let top = (cy - g.height() as f32 * 0.5).round().max(0.0) as u32;
+                            ink(&mut img, &g, cursor.round().max(0.0) as u32, top);
+                            cursor += g.width() as f32;
+                        } else {
+                            segment(
+                                &mut img,
+                                (cursor + slash_w * 0.25, cy + text_h * 0.32),
+                                (cursor + slash_w * 0.75, cy - text_h * 0.32),
+                                (1.6 * s).max(1.0),
+                                Rgba([255, 255, 255, 230]),
+                            );
+                            cursor += slash_w;
+                        }
+                    }
                 }
             }
         }
@@ -3153,5 +3270,20 @@ mod tests {
         assert!(overlay.has_gpu_buffers());
         assert_eq!(overlay.swapchain_size(), Some((1920, 1080)));
         overlay.release_buffers();
+    }
+
+    #[test]
+    fn ranking_progress_and_waiting_star_marks_render_non_empty() {
+        use crate::{guide, ranking::RowStatus};
+        let marks = guide::for_ranking(
+            &[(390.6, RowStatus::Unread), (683.6, RowStatus::WaitingStar)],
+            37,
+        );
+        let picture = draw(&marks, 1920, 1080);
+        let opaque = picture.pixels().filter(|px| px.0[3] > 200).count();
+        assert!(
+            opaque > 500,
+            "ranking progress and row badges must draw visible HUD pixels"
+        );
     }
 }

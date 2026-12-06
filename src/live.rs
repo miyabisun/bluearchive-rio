@@ -208,6 +208,7 @@ impl ChoiceSummary {
 pub struct RecognitionDiagnostics {
     pub last_read_kind: &'static str,
     pub list_row_count: Option<usize>,
+    pub ranking_row_count: Option<usize>,
     pub standby_turned: Option<bool>,
     pub standby_team: Option<[Place; 6]>,
     pub formation_tab: Option<Tab>,
@@ -221,6 +222,7 @@ impl Default for RecognitionDiagnostics {
         Self {
             last_read_kind: "none",
             list_row_count: None,
+            ranking_row_count: None,
             standby_turned: None,
             standby_team: None,
             formation_tab: None,
@@ -848,6 +850,7 @@ pub fn screen_json(screen: Option<Screen>) -> Value {
         Some(Screen::Opponent) => json!({ "kind": "opponent", "record_kept": Value::Null }),
         Some(Screen::Formation) => json!({ "kind": "formation", "record_kept": Value::Null }),
         Some(Screen::Standby) => json!({ "kind": "standby", "record_kept": Value::Null }),
+        Some(Screen::Ranking) => json!({ "kind": "ranking", "record_kept": Value::Null }),
     }
 }
 
@@ -958,6 +961,18 @@ fn mark_json(mark: &Mark) -> Value {
             "left": [left.0, left.1, left.2, left.3],
             "right": [right.0, right.1, right.2, right.3],
         }),
+        Mark::Progress {
+            done,
+            total,
+            at,
+            tall,
+        } => json!({
+            "kind": "progress",
+            "done": done,
+            "total": total,
+            "at": [at.0, at.1],
+            "tall": tall,
+        }),
     }
 }
 
@@ -1063,6 +1078,7 @@ fn observation_to_json(
         "diagnostics": {
             "last_read_kind": obs.diagnostics.last_read_kind,
             "list_row_count": obs.diagnostics.list_row_count,
+            "ranking_row_count": obs.diagnostics.ranking_row_count,
             "standby_turned": obs.diagnostics.standby_turned,
             "standby_team": standby_team,
             "formation_tab": formation_tab,

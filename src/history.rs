@@ -1017,6 +1017,14 @@ pub struct Reader {
     pub(crate) standing: GrayImage,
     pub(crate) vacant: GrayImage,
     pub(crate) turned: GrayImage,
+    /// Ranking modal title ("戦術対抗戦詳細"), active tab ("順位リスト"), anonymous "?" icon,
+    /// rank digits 0..=9, rank kanji ("位"), and student star badge digits 1..=5 (see `ranking`).
+    pub(crate) ranking_title: GrayImage,
+    pub(crate) ranking_tab: GrayImage,
+    pub(crate) ranking_anonymous: GrayImage,
+    pub(crate) ranking_digits: Vec<GrayImage>,
+    pub(crate) ranking_kanji: GrayImage,
+    pub(crate) ranking_stars: Vec<GrayImage>,
 }
 
 impl Default for Reader {
@@ -1061,6 +1069,18 @@ impl Reader {
             standing: reference(include_bytes!("../data/standby.png")),
             vacant: reference(include_bytes!("../data/standby-empty.png")),
             turned: reference(include_bytes!("../data/standby-special.png")),
+            ranking_title: reference(include_bytes!("../data/ranking-title.png")),
+            ranking_tab: reference(include_bytes!("../data/ranking-tab.png")),
+            ranking_anonymous: reference(include_bytes!("../data/ranking-anonymous.png")),
+            ranking_digits: strip(
+                include_bytes!("../data/ranking-digits.png"),
+                crate::ranking::RANK_DIGIT_SIZE.0,
+            ),
+            ranking_kanji: reference(include_bytes!("../data/ranking-kanji.png")),
+            ranking_stars: strip(
+                include_bytes!("../data/ranking-stars.png"),
+                crate::ranking::STAR_DIGIT_SIZE.0,
+            ),
             digits: (0..10)
                 .map(|digit| {
                     imageops::crop_imm(&digits, digit * DIGIT_SIZE.0, 0, DIGIT_SIZE.0, DIGIT_SIZE.1)
@@ -1097,6 +1117,12 @@ impl Reader {
             + gray(&self.standing)
             + gray(&self.vacant)
             + gray(&self.turned)
+            + gray(&self.ranking_title)
+            + gray(&self.ranking_tab)
+            + gray(&self.ranking_anonymous)
+            + vec_gray(&self.ranking_digits)
+            + gray(&self.ranking_kanji)
+            + vec_gray(&self.ranking_stars)
     }
 
     /// Whether a frame shows a battle record, by its title: so a record is known as one

@@ -890,6 +890,7 @@ impl Rio {
                 Tab::History => match self.history_sub {
                     HistorySub::Records => "history".to_owned(),
                     HistorySub::Defense => "history.defense".to_owned(),
+                    HistorySub::Ranking => "history.ranking".to_owned(),
                 },
                 Tab::Register => format!("register.{}", self.sub.id()),
             }
