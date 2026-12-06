@@ -6,7 +6,8 @@
 //! On Windows, both the live click-through topmost window (`Overlay`) and offscreen
 //! rendering (`draw`, `Surface`) share a single GPU Direct2D + DirectWrite renderer. The
 //! live window uses DirectComposition + a premultiplied-alpha DXGI Flip-Sequential
-//! SwapChain (`WS_EX_NOREDIRECTIONBITMAP`, zero GDI redirection surface or CPU DIB).
+//! SwapChain (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP`, zero GDI
+//! redirection surface or CPU DIB).
 
 use image::{Rgba, RgbaImage};
 
@@ -255,8 +256,8 @@ mod d2d {
                 WindowsAndMessaging::{
                     CreateWindowExW, DestroyWindow, DispatchMessageW, HWND_TOPMOST, MSG, PM_REMOVE,
                     PeekMessageW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
-                    ShowWindow, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-                    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+                    ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+                    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
                 },
             },
         },
@@ -1690,19 +1691,36 @@ mod d2d {
         gpu: Option<GpuPipeline>,
     }
 
+    /// Extended window styles for the live DirectComposition click-through overlay.
+    ///
+    /// `WS_EX_LAYERED | WS_EX_TRANSPARENT` is required by Windows for cross-process mouse
+    /// hit-test pass-through (`WindowFromPoint` and clicks/drag/wheel reaching the game
+    /// window), while `WS_EX_NOREDIRECTIONBITMAP` suppresses the legacy GDI redirection
+    /// surface so DWM composites only the premultiplied-alpha DirectComposition SwapChain
+    /// (without calling `SetLayeredWindowAttributes`).
+    pub(super) const OVERLAY_EX_STYLE: u32 = WS_EX_TOPMOST
+        | WS_EX_LAYERED
+        | WS_EX_TRANSPARENT
+        | WS_EX_NOACTIVATE
+        | WS_EX_TOOLWINDOW
+        | WS_EX_NOREDIRECTIONBITMAP;
+
+    /// Returns the extended window style mask used to create the live overlay HWND.
+    pub(super) const fn overlay_ex_style() -> u32 {
+        OVERLAY_EX_STYLE
+    }
+
     impl Overlay {
         /// `None` when Windows makes no window.
         pub fn new() -> Option<Self> {
-            // SAFETY: uses Windows' built-in STATIC class with no redirection bitmap so DWM
-            // composites only the DirectComposition SwapChain.
+            // SAFETY: uses Windows' built-in STATIC class with `OVERLAY_EX_STYLE`:
+            // `WS_EX_LAYERED | WS_EX_TRANSPARENT` passes cross-process mouse input through
+            // while `WS_EX_NOREDIRECTIONBITMAP` lets DWM composite only the DirectComposition
+            // SwapChain.
             let window = unsafe {
                 SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
                 CreateWindowExW(
-                    WS_EX_TOPMOST
-                        | WS_EX_TRANSPARENT
-                        | WS_EX_NOACTIVATE
-                        | WS_EX_TOOLWINDOW
-                        | WS_EX_NOREDIRECTIONBITMAP,
+                    overlay_ex_style(),
                     w!("STATIC"),
                     null(),
                     WS_POPUP,
@@ -2827,30 +2845,213 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn overlay_ex_style_includes_click_through_and_dcomp_flags() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        };
+
+        let ex = super::d2d::overlay_ex_style();
+        for (name, flag) in [
+            ("WS_EX_TOPMOST", WS_EX_TOPMOST),
+            ("WS_EX_LAYERED", WS_EX_LAYERED),
+            ("WS_EX_TRANSPARENT", WS_EX_TRANSPARENT),
+            ("WS_EX_NOACTIVATE", WS_EX_NOACTIVATE),
+            ("WS_EX_TOOLWINDOW", WS_EX_TOOLWINDOW),
+            ("WS_EX_NOREDIRECTIONBITMAP", WS_EX_NOREDIRECTIONBITMAP),
+        ] {
+            assert_ne!(ex & flag, 0, "overlay_ex_style must include {name}");
+        }
+        assert_eq!(ex, super::d2d::OVERLAY_EX_STYLE);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_dcomp_overlay_passes_hit_test_through_to_underlying_window() {
+        use std::{
+            ptr::{null, null_mut},
+            sync::mpsc,
+            thread,
+            time::Duration,
+        };
+        use windows_sys::{
+            Win32::{
+                Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+                UI::{
+                    HiDpi::{
+                        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+                    },
+                    WindowsAndMessaging::{
+                        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+                        HWND_TOPMOST, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW, RegisterClassW,
+                        SWP_NOACTIVATE, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos,
+                        UnregisterClassW, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+                        WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                        WS_EX_TRANSPARENT, WS_POPUP, WindowFromPoint,
+                    },
+                },
+            },
+            w,
+        };
+
+        unsafe extern "system" fn solid_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            // SAFETY: delegates all messages to the default window procedure (`HTCLIENT`).
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        // Tiny on-screen rect where `bg` has LWA_ALPHA=1 (imperceptible, still hit-testable)
+        // and `overlay` is below minimum scale (clears swapchain to alpha=0): zero flicker.
+        const ORIGIN: (i32, i32) = (0, 0);
+        const SIZE: (u32, u32) = (4, 4);
+        const PROBE: POINT = POINT { x: 2, y: 2 };
+
+        let (ready_tx, ready_rx) = mpsc::channel::<isize>();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<bool>();
+        let (hit_tx, hit_rx) = mpsc::channel::<isize>();
+        let bg_thread = thread::spawn(move || {
+            // SAFETY: manages a temporary imperceptible hit-testable window owned by this thread.
+            unsafe {
+                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                let cls_name = w!("RioOverlayHitTestTarget");
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(solid_wndproc),
+                    lpszClassName: cls_name,
+                    ..std::mem::zeroed()
+                };
+                RegisterClassW(&raw const wc);
+                let bg = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    cls_name,
+                    null(),
+                    WS_POPUP,
+                    ORIGIN.0,
+                    ORIGIN.1,
+                    SIZE.0 as i32,
+                    SIZE.1 as i32,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null(),
+                );
+                assert!(!bg.is_null(), "create underlying test window");
+                SetLayeredWindowAttributes(bg, 0, 1, LWA_ALPHA);
+                SetWindowPos(
+                    bg,
+                    HWND_TOPMOST,
+                    ORIGIN.0,
+                    ORIGIN.1,
+                    SIZE.0 as i32,
+                    SIZE.1 as i32,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                let mut msg: MSG = std::mem::zeroed();
+                while PeekMessageW(&raw mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&raw const msg);
+                }
+                ready_tx.send(bg as isize).unwrap();
+                while let Ok(probe) = cmd_rx.recv() {
+                    while PeekMessageW(&raw mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        DispatchMessageW(&raw const msg);
+                    }
+                    if !probe {
+                        break;
+                    }
+                    let hit = WindowFromPoint(PROBE);
+                    hit_tx.send(hit as isize).unwrap();
+                }
+                DestroyWindow(bg);
+                UnregisterClassW(cls_name, null_mut());
+            }
+        });
+
+        let bg_hwnd = ready_rx.recv().unwrap() as HWND;
+        let mut overlay = super::Overlay::new().expect("create DirectComposition overlay window");
+        let mark = vec![Mark::Pick((400.0, 300.0, 1200.0, 900.0), Shape::Rounded)];
+        overlay.show(&mark, ORIGIN, SIZE);
+        overlay.pump();
+        thread::sleep(Duration::from_millis(20));
+        overlay.pump();
+
+        cmd_tx.send(true).unwrap();
+        let hit = hit_rx.recv().unwrap() as HWND;
+        assert_eq!(
+            hit, bg_hwnd,
+            "DirectComposition overlay must pass cross-thread WindowFromPoint through to the underlying window"
+        );
+
+        overlay.release_buffers();
+
+        // Negative control: omitting `WS_EX_LAYERED` causes a cross-thread `WindowFromPoint`
+        // probe to hit the overlay instead of the underlying window.
+        // SAFETY: creates and destroys a temporary invisible control window on this thread.
+        let non_layered = unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOREDIRECTIONBITMAP,
+                w!("STATIC"),
+                null(),
+                WS_POPUP,
+                ORIGIN.0,
+                ORIGIN.1,
+                SIZE.0 as i32,
+                SIZE.1 as i32,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!hwnd.is_null(), "create non-layered control window");
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                ORIGIN.0,
+                ORIGIN.1,
+                SIZE.0 as i32,
+                SIZE.1 as i32,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            hwnd
+        };
+        overlay.pump();
+        thread::sleep(Duration::from_millis(20));
+        cmd_tx.send(true).unwrap();
+        let blocked_hit = hit_rx.recv().unwrap() as HWND;
+        // SAFETY: destroys the temporary control window created above.
+        unsafe { DestroyWindow(non_layered) };
+        assert_eq!(
+            blocked_hit, non_layered,
+            "without WS_EX_LAYERED, cross-thread WindowFromPoint is captured by the overlay"
+        );
+
+        let _ = cmd_tx.send(false);
+        bg_thread.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn live_dcomp_overlay_handles_multiframe_resize_hide_and_release() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-            WS_EX_TRANSPARENT,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_EX_TRANSPARENT,
         };
 
         let mut overlay = super::Overlay::new().expect("create DirectComposition overlay window");
         let ex = overlay.ex_style();
-        // Legacy layered-window bit (0x0008_0000) must not be set on DirectComposition windows.
-        assert_eq!(
-            ex & 0x0008_0000,
-            0,
-            "DirectComposition overlay must not be layered"
-        );
-        assert_ne!(
-            ex & WS_EX_NOREDIRECTIONBITMAP,
-            0,
-            "DirectComposition overlay must set WS_EX_NOREDIRECTIONBITMAP"
-        );
         for flag in [
             WS_EX_TOPMOST,
+            WS_EX_LAYERED,
             WS_EX_TRANSPARENT,
             WS_EX_NOACTIVATE,
             WS_EX_TOOLWINDOW,
+            WS_EX_NOREDIRECTIONBITMAP,
         ] {
             assert_ne!(
                 ex & flag,
