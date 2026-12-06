@@ -3,6 +3,7 @@
 //! what it derives for display comes from `view`.
 
 mod compose;
+mod defense;
 mod edit;
 pub mod icons;
 pub mod mcp;
@@ -40,6 +41,7 @@ use gpui::{
 
 use crate::{
     app::{Core, Places, Snapshot, UpdateCheck, VERSION},
+    defense::{DefenseBattle, DefenseReport, Period},
     draft::Draft,
     settings::{Placement, Settings, ThemeChoice},
     store::{Kept, Player, Registered},
@@ -149,6 +151,28 @@ impl Sub {
     }
 }
 
+/// The sub-tabs of the history tab: the battle log first (used most often), then defense
+/// research.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HistorySub {
+    /// The battles kept, latest first (戦闘履歴).
+    Records,
+    /// Defense formation win rates and attacker time-of-day patterns (防衛研究).
+    Defense,
+}
+
+impl HistorySub {
+    pub const ALL: [(Self, &'static str); 2] =
+        [(Self::Records, "戦闘履歴"), (Self::Defense, "防衛研究")];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Records => "records",
+            Self::Defense => "defense",
+        }
+    }
+}
+
 /// A student's place in a team as the window shows it.
 struct Seat {
     place: &'static str,
@@ -169,9 +193,9 @@ enum Standing {
     Out(Out),
 }
 
-/// A page of the window: a tab with the sub-tab open in the third, and whether the settings
-/// lie over it.
-type Page = (Tab, Sub, bool);
+/// A page of the window: a tab with the sub-tabs open in the second and third, and whether
+/// the settings lie over it.
+type Page = (Tab, HistorySub, Sub, bool);
 
 /// What a menu was asked for: a student (to bar or to let back in), an attack the user
 /// registered against a defense (to take away), or a field (to paste into; with whether the
@@ -359,6 +383,8 @@ pub struct Rio {
     shown: Arc<Snapshot>,
     settings: Settings,
     tab: Tab,
+    /// The sub-tab open in the history tab.
+    history_sub: HistorySub,
     /// The sub-tab open in the tab the formations are registered in.
     sub: Sub,
     /// Whether the settings page shows in the tabs' place.
@@ -372,12 +398,23 @@ pub struct Rio {
     /// Bounded LRU cache of rendered player-name plates in the current theme's text colour.
     plates: Rc<RefCell<PlateCache>>,
     content: ScrollHandle,
+    defense_scroll: ScrollHandle,
     /// What the open menu was asked for, where, and in which page (`page`): the menu is of
     /// that page alone.
     menu: Option<(Asked, Point<Pixels>, Page)>,
     /// Why what the user asked last (a student barred, a formation registered) could not
     /// be kept.
     not_kept: Option<String>,
+    /// Defense battles loaded from SQLite when the defense research sub-tab opens or updates.
+    defense_battles: Rc<Vec<DefenseBattle>>,
+    /// Active lookback period for defense research.
+    defense_period: Period,
+    /// Aggregated defense research report for the active period.
+    defense_report: DefenseReport,
+    /// Currently selected user defense formation in defense research.
+    selected_defense: Option<[i64; 6]>,
+    /// Clock source for defense period filtering (`watch::clock` in production, overridable in tests).
+    clock: fn() -> i64,
     /// The teams as far as they are put together, and what they were told with, as typed.
     draft: Draft,
     told: Told,
@@ -448,6 +485,7 @@ impl Rio {
             shown,
             settings,
             tab: Tab::Match,
+            history_sub: HistorySub::Records,
             sub: Sub::Add,
             settings_open: false,
             root_focus: cx.focus_handle(),
@@ -455,8 +493,14 @@ impl Rio {
             images,
             plates,
             content: ScrollHandle::new(),
+            defense_scroll: ScrollHandle::new(),
             menu: None,
             not_kept: None,
+            defense_battles: Rc::default(),
+            defense_period: Period::All,
+            defense_report: DefenseReport::default(),
+            selected_defense: None,
+            clock: crate::watch::clock,
             draft: Draft::new(),
             told,
             editing: None,
@@ -475,7 +519,16 @@ impl Rio {
 
     /// Takes the snapshot now.
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        let prev = Arc::clone(&self.shown);
         self.shown = self.core.snapshot_shared();
+        if !self.settings_open
+            && self.tab == Tab::History
+            && self.history_sub == HistorySub::Defense
+            && prev.battles != self.shown.battles
+        {
+            self.reload_defense(cx);
+            return;
+        }
         cx.notify();
     }
 
@@ -754,8 +807,10 @@ impl Rio {
     /// as its tab comes into sight.
     fn open_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         (self.tab, self.settings_open) = (tab, false);
-        if tab == Tab::Register {
-            self.open_sub(self.sub, cx);
+        match tab {
+            Tab::Register => self.open_sub(self.sub, cx),
+            Tab::History if self.history_sub == HistorySub::Defense => self.reload_defense(cx),
+            _ => {}
         }
         cx.notify();
     }
@@ -1049,7 +1104,7 @@ impl Rio {
 
     /// The page that shows.
     fn page(&self) -> Page {
-        (self.tab, self.sub, self.settings_open)
+        (self.tab, self.history_sub, self.sub, self.settings_open)
     }
 
     /// The field itself, to give the keys to and to paste into.
@@ -1193,9 +1248,37 @@ impl Rio {
         Some(deferred(placed).with_priority(1).into_any_element())
     }
 
+    /// The history tab: its sub-tabs on the first row (戦闘履歴 / 防衛研究), over the one open.
+    fn history_tab(
+        &mut self,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let subtabs = widgets::subtabs(
+            theme,
+            ("history", "履歴の画面"),
+            &HistorySub::ALL,
+            self.history_sub,
+            cx.listener(|this, sub: &HistorySub, _, cx| this.open_history_sub(*sub, cx)),
+        );
+        let body = match self.history_sub {
+            HistorySub::Records => self.history_records(theme),
+            HistorySub::Defense => self.defense_tab(theme, window, cx),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(subtabs)
+            .child(body)
+            .into_any_element()
+    }
+
     /// The battles kept, the latest first: who attacked whom with which students, and who
     /// won. Only the rows in sight are drawn, and player plates are decoded lazily on demand.
-    fn history_tab(&mut self, theme: &Theme) -> AnyElement {
+    fn history_records(&mut self, theme: &Theme) -> AnyElement {
         if self.shown.battles.is_empty() {
             let none = "ゲームで戦闘履歴を開くと、ここに登録されます。";
             return scroll("history", &self.content)
@@ -1598,7 +1681,7 @@ impl Render for Rio {
         } else {
             match self.tab {
                 Tab::Match => self.match_tab(&theme, window, cx),
-                Tab::History => self.history_tab(&theme),
+                Tab::History => self.history_tab(&theme, window, cx),
                 Tab::Register => self.register_tab(&theme, window, cx),
             }
         };

@@ -17,6 +17,7 @@ use std::{cell::RefCell, path::Path};
 use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value};
 
 use crate::{
+    defense::DefenseBattle,
     history::{Battle, PLATE_SLACK, Party, Plate},
     list::Row,
     listing::{self, Fight, Listed, Match, Sight, Sighting, Sights, Told},
@@ -1214,6 +1215,86 @@ impl Store {
                     attack: team(row, 9)?,
                     defense: team(row, 15)?,
                     fought: match (row.get(21)?, row.get(22)?) {
+                        (Some(about), Some(within)) => Some(Fought { about, within }),
+                        _ => None,
+                    },
+                })
+            })?
+            .collect()
+    }
+
+    /// The battles where the user was on the defending side, latest first, ready for
+    /// defense research aggregation.
+    ///
+    /// Uses `user_attacked = 0` (recorded since 0.1.11); for older rows where
+    /// `user_attacked` is `NULL`, falls back to `list_rows.attacked = 0` or `defender = me`.
+    pub fn defense_battles(&self) -> rusqlite::Result<Vec<DefenseBattle>> {
+        let me = self.me()?;
+        let slots: String = SLOTS.iter().map(|slot| format!(", b.{slot}")).collect();
+        let mut query = self.0.prepare(&format!(
+            "SELECT b.id, b.seen_at, b.attacker, a.name, a.plate, b.attacker_won{slots},
+                    COALESCE((l.earliest + l.latest) / 2,
+                             CAST(strftime('%s', b.seen_at, 'utc') AS INTEGER),
+                             0) AS at,
+                    COALESCE(date(COALESCE((l.earliest + l.latest) / 2,
+                                           CAST(strftime('%s', b.seen_at, 'utc') AS INTEGER)),
+                                  'unixepoch', 'localtime'),
+                             substr(b.seen_at, 1, 10)) AS local_day,
+                    datetime((l.earliest + l.latest) / 2, 'unixepoch', 'localtime'),
+                    l.latest - l.earliest
+             FROM battles b
+             LEFT JOIN players a ON a.id = b.attacker
+             LEFT JOIN list_rows l ON l.battle = b.id
+             WHERE b.user_attacked = 0
+                OR (b.user_attacked IS NULL AND l.attacked = 0)
+                OR (
+                    b.user_attacked IS NULL
+                    AND l.attacked IS NULL
+                    AND (
+                        b.defender IN (
+                            SELECT CASE WHEN user_attacked THEN attacker ELSE defender END
+                            FROM battles
+                            WHERE user_attacked IS NOT NULL
+                              AND CASE WHEN user_attacked THEN attacker ELSE defender END IS NOT NULL
+                        )
+                        OR (
+                            NOT EXISTS (SELECT 1 FROM battles WHERE user_attacked IS NOT NULL)
+                            AND b.defender = ?1
+                        )
+                    )
+                )
+             ORDER BY b.id DESC"
+        ))?;
+        let player = |row: &rusqlite::Row, at: usize| -> rusqlite::Result<Option<Player>> {
+            let id: Option<i64> = row.get(at)?;
+            id.map(|id| {
+                Ok(Player {
+                    id,
+                    name: row.get(at + 1)?,
+                    plate: row.get(at + 2)?,
+                })
+            })
+            .transpose()
+        };
+        let team = |row: &rusqlite::Row, from: usize| -> rusqlite::Result<[i64; 6]> {
+            let mut team = [0; 6];
+            for (slot, student) in team.iter_mut().enumerate() {
+                *student = row.get(from + slot)?;
+            }
+            Ok(team)
+        };
+        query
+            .query_map([me], |row| {
+                Ok(DefenseBattle {
+                    id: row.get(0)?,
+                    seen_at: row.get(1)?,
+                    attacker: player(row, 2)?,
+                    attacker_won: row.get(5)?,
+                    attack: team(row, 6)?,
+                    defense: team(row, 12)?,
+                    at: row.get(18)?,
+                    local_day: row.get(19)?,
+                    fought: match (row.get(20)?, row.get(21)?) {
                         (Some(about), Some(within)) => Some(Fought { about, within }),
                         _ => None,
                     },
@@ -3048,5 +3129,187 @@ mod tests {
         drop(reader_store);
         drop(writer_store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn defense_battles_selects_user_defenses_across_current_and_legacy_rows() {
+        let store = store();
+        // User's plate is 5; opponents are 2 and 3.
+        let mut user_attacked = battle(100);
+        user_attacked.attacker = party(5, 10000, 100);
+        user_attacked.defender = party(2, 20000, 100);
+        user_attacked.user_attacked = true;
+        store.save(&user_attacked).unwrap();
+
+        // Explicit defense battle (`user_attacked = 0`), linked to a narrow list_row.
+        let mut defended_named = battle(200);
+        defended_named.attacker = party(2, 10000, 200);
+        defended_named.defender = party(5, 20000, 200);
+        defended_named.attacker_won = false;
+        defended_named.user_attacked = false;
+        let saved_named = store.keep(&defended_named).unwrap();
+        let attacker_id = store.known(&plate(2)).unwrap().unwrap();
+        store.name(attacker_id, "チャレンジャー").unwrap();
+        let row_id = store
+            .list(&Sighting {
+                fight: Fight {
+                    attacked: false,
+                    won: true,
+                    opponent: Some(attacker_id),
+                },
+                range: (1_763_400_000, 1_763_400_120),
+            })
+            .unwrap();
+        store.link(row_id, saved_named.id).unwrap();
+
+        // Explicit defense battle with an anonymous attacker (`attacker IS NULL`) and no list_row.
+        let mut defended_anon = battle(300);
+        defended_anon.attacker = Party {
+            plate: None,
+            ..party(3, 10000, 300)
+        };
+        defended_anon.defender = party(5, 20000, 300);
+        defended_anon.attacker_won = true;
+        defended_anon.user_attacked = false;
+        let saved_anon = store.keep(&defended_anon).unwrap();
+
+        // Legacy row (`user_attacked IS NULL`) where `defender = me` (5) -> included.
+        let mut legacy_defense = battle(400);
+        legacy_defense.attacker = party(3, 10000, 400);
+        legacy_defense.defender = party(5, 20000, 400);
+        legacy_defense.attacker_won = true;
+        legacy_defense.user_attacked = false;
+        let saved_legacy_def = store.keep(&legacy_defense).unwrap();
+        store
+            .0
+            .execute(
+                "UPDATE battles SET user_attacked = NULL WHERE id = ?1",
+                [saved_legacy_def.id],
+            )
+            .unwrap();
+
+        // Legacy row (`user_attacked IS NULL`) where `attacker = me` (5) -> excluded.
+        let mut legacy_attack = battle(500);
+        legacy_attack.attacker = party(5, 10000, 500);
+        legacy_attack.defender = party(3, 20000, 500);
+        legacy_attack.user_attacked = true;
+        let saved_legacy_atk = store.keep(&legacy_attack).unwrap();
+        store
+            .0
+            .execute(
+                "UPDATE battles SET user_attacked = NULL WHERE id = ?1",
+                [saved_legacy_atk.id],
+            )
+            .unwrap();
+
+        // Defense battle under a renamed user plate (`user_attacked = 0`, defender = 7) -> still included.
+        let mut renamed_def = battle(600);
+        renamed_def.attacker = party(2, 10000, 600);
+        renamed_def.defender = party(7, 20000, 600);
+        renamed_def.attacker_won = false;
+        renamed_def.user_attacked = false;
+        let saved_renamed = store.keep(&renamed_def).unwrap();
+
+        let kept = store.defense_battles().unwrap();
+        let ids: Vec<i64> = kept.iter().map(|b| b.id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                saved_renamed.id,
+                saved_legacy_def.id,
+                saved_anon.id,
+                saved_named.id,
+            ],
+            "only defense battles, latest first"
+        );
+
+        // Linked battle has `fought` and midpoint `at`.
+        let named_entry = kept.iter().find(|b| b.id == saved_named.id).unwrap();
+        assert_eq!(
+            named_entry
+                .attacker
+                .as_ref()
+                .and_then(|p| p.name.as_deref()),
+            Some("チャレンジャー")
+        );
+        assert_eq!(named_entry.at, 1_763_400_060);
+        assert_eq!(named_entry.fought.as_ref().map(|f| f.within), Some(120));
+        assert!(!named_entry.attacker_won);
+
+        // Unlinked anonymous battle has `attacker = None` and `fought = None`.
+        let anon_entry = kept.iter().find(|b| b.id == saved_anon.id).unwrap();
+        assert!(anon_entry.attacker.is_none());
+        assert!(anon_entry.fought.is_none());
+        assert!(anon_entry.attacker_won);
+    }
+
+    #[test]
+    fn defense_battles_uses_list_row_side_for_legacy_null_user_attacked() {
+        let store = store();
+        // Legacy battle with no `me` match (defender is anonymous), but list_rows.attacked = 0.
+        let mut b = battle(700);
+        b.attacker = party(2, 10000, 700);
+        b.defender = Party {
+            plate: None,
+            ..party(5, 20000, 700)
+        };
+        b.user_attacked = false;
+        let saved = store.keep(&b).unwrap();
+        store
+            .0
+            .execute(
+                "UPDATE battles SET user_attacked = NULL WHERE id = ?1",
+                [saved.id],
+            )
+            .unwrap();
+        let attacker_id = store.known(&plate(2)).unwrap().unwrap();
+        let row_id = store
+            .list(&Sighting {
+                fight: Fight {
+                    attacked: false,
+                    won: false,
+                    opponent: Some(attacker_id),
+                },
+                range: (1_763_500_000, 1_763_503_600),
+            })
+            .unwrap();
+        store.link(row_id, saved.id).unwrap();
+
+        let kept = store.defense_battles().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, saved.id);
+        assert_eq!(kept[0].fought.as_ref().map(|f| f.within), Some(3600));
+    }
+
+    #[test]
+    fn defense_battles_identifies_me_in_pure_legacy_database() {
+        let store = store();
+        // Pure 0.1.10-style DB: every battle has `user_attacked = NULL`, user is plate 5.
+        let mut atk1 = battle(800);
+        atk1.attacker = party(5, 10000, 800);
+        atk1.defender = party(2, 20000, 800);
+        let id_atk1 = store.keep(&atk1).unwrap().id;
+
+        let mut def1 = battle(801);
+        def1.attacker = party(3, 10000, 801);
+        def1.defender = party(5, 20000, 801);
+        def1.attacker_won = false;
+        let id_def1 = store.keep(&def1).unwrap().id;
+
+        let mut def2 = battle(802);
+        def2.attacker = party(4, 10000, 802);
+        def2.defender = party(5, 20000, 802);
+        def2.attacker_won = true;
+        let id_def2 = store.keep(&def2).unwrap().id;
+
+        store
+            .0
+            .execute("UPDATE battles SET user_attacked = NULL", [])
+            .unwrap();
+
+        let kept = store.defense_battles().unwrap();
+        let ids: Vec<i64> = kept.iter().map(|b| b.id).collect();
+        assert_eq!(ids, vec![id_def2, id_def1]);
+        assert!(!ids.contains(&id_atk1));
     }
 }

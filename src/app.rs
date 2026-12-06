@@ -13,6 +13,7 @@ use std::{
 use futures::channel::mpsc::UnboundedSender;
 
 use crate::{
+    defense::DefenseBattle,
     live::LiveState,
     source::Source,
     store::{Amended, Kept, Registered, Store, Who},
@@ -208,6 +209,13 @@ impl Core {
     pub fn registered(&self) -> Result<Vec<Registered>, String> {
         let store = Store::open(&self.places.database).map_err(not_kept)?;
         store.registered().map_err(not_kept)
+    }
+
+    /// The battles where the user defended, latest first, for defense research.
+    pub fn defense_battles(&self) -> Result<Vec<DefenseBattle>, String> {
+        let failed = |error: rusqlite::Error| format!("防衛履歴を読み込めません: {error}");
+        let store = Store::open(&self.places.database).map_err(failed)?;
+        store.defense_battles().map_err(failed)
     }
 
     /// Reads a single registered formation by its record id.

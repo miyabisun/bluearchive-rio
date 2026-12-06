@@ -36,7 +36,7 @@ use crate::{
     watch::{Choice, Opponent, Status},
 };
 
-use super::{Rio, Sub, Tab, theme::Theme};
+use super::{HistorySub, Rio, Sub, Tab, theme::Theme};
 
 /// Default timeout for waiting on a GPUI UI thread response. Kept below `http_mcp`'s
 /// 5-second socket I/O timeout so callers always receive a structured JSON-RPC response.
@@ -887,13 +887,17 @@ impl Rio {
         } else {
             match self.tab {
                 Tab::Match => "match".to_owned(),
-                Tab::History => "history".to_owned(),
+                Tab::History => match self.history_sub {
+                    HistorySub::Records => "history".to_owned(),
+                    HistorySub::Defense => "history.defense".to_owned(),
+                },
                 Tab::Register => format!("register.{}", self.sub.id()),
             }
         };
         json!({
             "tab": self.tab.id(),
             "sub_tab": self.sub.id(),
+            "history_sub_tab": self.history_sub.id(),
             "settings_open": self.settings_open,
             "active_view": active_view,
         })
@@ -1038,6 +1042,11 @@ impl Rio {
             self.menu = None;
             if !self.settings_open && self.tab == Tab::Register && self.sub == Sub::Edit {
                 self.reload(cx);
+            } else if !self.settings_open
+                && self.tab == Tab::History
+                && self.history_sub == HistorySub::Defense
+            {
+                self.reload_defense(cx);
             }
         }
 

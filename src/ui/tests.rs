@@ -2075,3 +2075,346 @@ fn the_least_window_shows_a_registration_whole(cx: &mut TestAppContext) {
     let teams = bounds(vcx, &format!("registered:{first}:attack")).unwrap();
     assert!(teams.right() <= record.left(), "and beside the teams");
 }
+
+#[gpui::test]
+fn history_has_sub_tabs_and_preserves_selection_across_top_tabs(cx: &mut TestAppContext) {
+    let (_, _, vcx) = open(cx);
+    assert!(!has(vcx, "sub:戦闘履歴") && !has(vcx, "sub:防衛研究"));
+    click(vcx, "tab:履歴");
+    let row = ["sub:戦闘履歴", "sub:防衛研究"];
+    let places = |vcx: &mut VisualTestContext| row.map(|sub| bounds(vcx, sub).expect(sub));
+    let [records, defense] = places(vcx);
+    let tab = bounds(vcx, "tab:履歴").expect("history tab");
+    assert!(
+        tab.bottom() <= records.top(),
+        "sub-tabs stand under header tabs"
+    );
+    assert!(
+        records.right() <= defense.left(),
+        "戦闘履歴 stands left of 防衛研究"
+    );
+    assert_eq!(records.top(), defense.top(), "sub-tabs stand on one row");
+    assert!(shows(vcx, "ゲームで戦闘履歴を開くと、ここに登録されます。"));
+
+    click(vcx, "sub:防衛研究");
+    assert_eq!(
+        places(vcx),
+        [records, defense],
+        "switching sub-tabs does not shift them"
+    );
+    assert!(shows(
+        vcx,
+        "防衛の戦闘履歴がまだありません。ゲームで防衛の戦闘履歴を開くと集計されます。"
+    ));
+
+    // Active sub-tab stays open when switching to another top tab and back.
+    click(vcx, "tab:対戦");
+    assert!(!has(vcx, "sub:防衛研究"));
+    click(vcx, "tab:履歴");
+    assert!(shows(
+        vcx,
+        "防衛の戦闘履歴がまだありません。ゲームで防衛の戦闘履歴を開くと集計されます。"
+    ));
+}
+
+#[gpui::test]
+fn defense_research_shows_formations_breakdown_periods_and_attackers(cx: &mut TestAppContext) {
+    use crate::{
+        defense::DAY_SECS,
+        history::{Battle, Fighter, Party, Plate},
+        listing::{Fight, Sighting},
+    };
+    use image::{GrayImage, Luma};
+
+    const TEST_NOW: i64 = 1_763_500_000;
+    const DEF_A: [i64; 6] = [13010, 10037, 10062, 10006, 20016, 20053];
+    const DEF_B: [i64; 6] = [10005, 10037, 10062, 10006, 20008, 20016];
+    const ATK_1: [i64; 6] = [10005, 10037, 10059, 10006, 20016, 20008];
+    const ATK_2: [i64; 6] = [10005, 10037, 10062, 10006, 20008, 20016];
+
+    let make_plate = |strokes: u32| -> Plate {
+        let mut drawn = GrayImage::new(64, 24);
+        for stroke in 0..strokes {
+            for y in 4..20 {
+                for x in 0..3 {
+                    drawn.put_pixel(4 + stroke * 10 + x, y, Luma([255]));
+                }
+            }
+        }
+        Plate(drawn)
+    };
+    let make_party = |plate: Option<Plate>, team: [i64; 6], base_dmg: u32| Party {
+        plate,
+        team: std::array::from_fn(|i| Fighter {
+            student: team[i],
+            damage: base_dmg + i as u32,
+        }),
+    };
+
+    let (rio, core, vcx) = open(cx);
+    rio.update(vcx, |this, _| {
+        this.clock = || TEST_NOW;
+    });
+
+    // Seed SQLite with defense battles and one user-attacked battle (excluded).
+    let store = Store::open(&core.places.database).unwrap();
+    let me_plate = make_plate(1);
+    let named_plate = make_plate(2);
+    let plated_plate = make_plate(3);
+
+    // 0. User attacked -> must NOT appear in defense research.
+    store
+        .save(&Battle {
+            attacker: make_party(Some(me_plate.clone()), ATK_1, 100),
+            defender: make_party(Some(named_plate.clone()), DEF_A, 100),
+            attacker_won: true,
+            user_attacked: true,
+        })
+        .unwrap();
+
+    // 1. DEF_A broken by ATK_1 (named player, narrow 60s span, 2 days ago).
+    let b1 = store
+        .keep(&Battle {
+            attacker: make_party(Some(named_plate.clone()), ATK_1, 200),
+            defender: make_party(Some(me_plate.clone()), DEF_A, 200),
+            attacker_won: true,
+            user_attacked: false,
+        })
+        .unwrap();
+    let named_id = store.known(&named_plate).unwrap().unwrap();
+    store.name(named_id, "チャレンジャー").unwrap();
+    let r1 = store
+        .list(&Sighting {
+            fight: Fight {
+                attacked: false,
+                won: false,
+                opponent: Some(named_id),
+            },
+            range: (TEST_NOW - 2 * DAY_SECS - 30, TEST_NOW - 2 * DAY_SECS + 30),
+        })
+        .unwrap();
+    store.link(r1, b1.id).unwrap();
+
+    // 2. DEF_A held against ATK_2 (plated-only player, narrow 1h span, 1 day ago).
+    let b2 = store
+        .keep(&Battle {
+            attacker: make_party(Some(plated_plate.clone()), ATK_2, 300),
+            defender: make_party(Some(me_plate.clone()), DEF_A, 300),
+            attacker_won: false,
+            user_attacked: false,
+        })
+        .unwrap();
+    let plated_id = store.known(&plated_plate).unwrap().unwrap();
+    let r2 = store
+        .list(&Sighting {
+            fight: Fight {
+                attacked: false,
+                won: true,
+                opponent: Some(plated_id),
+            },
+            range: (TEST_NOW - DAY_SECS - 1800, TEST_NOW - DAY_SECS + 1800),
+        })
+        .unwrap();
+    store.link(r2, b2.id).unwrap();
+
+    // 3. DEF_A broken by ATK_1 (anonymous attacker, wide 1-day span, 3 days ago -> excluded from hourly).
+    let b3 = store
+        .keep(&Battle {
+            attacker: make_party(None, ATK_1, 400),
+            defender: make_party(Some(me_plate.clone()), DEF_A, 400),
+            attacker_won: true,
+            user_attacked: false,
+        })
+        .unwrap();
+    let r3 = store
+        .list(&Sighting {
+            fight: Fight {
+                attacked: false,
+                won: false,
+                opponent: None,
+            },
+            range: (
+                TEST_NOW - 3 * DAY_SECS - DAY_SECS / 2,
+                TEST_NOW - 3 * DAY_SECS + DAY_SECS / 2,
+            ),
+        })
+        .unwrap();
+    store.link(r3, b3.id).unwrap();
+
+    // 4. DEF_B held against ATK_2 (named player, 20 days ago, narrow span -> excluded from 7d & 14d).
+    let b4 = store
+        .keep(&Battle {
+            attacker: make_party(Some(named_plate.clone()), ATK_2, 500),
+            defender: make_party(Some(me_plate), DEF_B, 500),
+            attacker_won: false,
+            user_attacked: false,
+        })
+        .unwrap();
+    let r4 = store
+        .list(&Sighting {
+            fight: Fight {
+                attacked: false,
+                won: true,
+                opponent: Some(named_id),
+            },
+            range: (TEST_NOW - 20 * DAY_SECS - 60, TEST_NOW - 20 * DAY_SECS + 60),
+        })
+        .unwrap();
+    store.link(r4, b4.id).unwrap();
+    drop(store);
+
+    click(vcx, "tab:履歴");
+    click(vcx, "sub:防衛研究");
+
+    // All-time period is active initially: 4 defense battles (2 wins, 2 losses, 50%).
+    assert!(has(vcx, "period-selected:all"));
+    assert!(shows(vcx, "計 4戦"));
+    assert!(shows(vcx, "防衛 2勝"));
+    assert!(shows(vcx, "2敗"));
+    assert!(shows(vcx, "防衛率 50%"));
+
+    // Defense A (3 battles) is selected by default; Defense B (1 battle) is second.
+    assert!(has(vcx, "chosen:defense-team-0"));
+    assert!(has(vcx, "candidate:defense-team-1"));
+    assert!(has(vcx, "broken:0"), "Defense A was broken by ATK_1");
+    assert!(has(vcx, "held:0"), "Defense A held against ATK_2");
+
+    // Hourly chart counts 3 timed battles and excludes the 1 wide-span battle.
+    assert!(has(vcx, "hourly-chart"));
+    assert!(shows(vcx, "時刻特定 3件・除外 1件（2時間超/不明）"));
+
+    // Opponents list renders named player, plated player, and anonymous rollup.
+    assert!(shows(vcx, "チャレンジャー"));
+    assert!(shows(vcx, "匿名（まとめ）"));
+    assert!(has(vcx, "attacker:0") && has(vcx, "attacker:1") && has(vcx, "attacker:2"));
+
+    // Clicking Defense B switches the breakdown to Defense B (0 broken, 1 held).
+    click(vcx, "candidate:defense-team-1");
+    assert!(has(vcx, "chosen:defense-team-1"));
+    assert!(shows(vcx, "この期間に突破された記録はありません。"));
+    assert!(has(vcx, "held:0"));
+
+    // Filtering to 7 days excludes Defense B (20 days ago) and re-selects Defense A.
+    click(vcx, "period:7d");
+    assert!(has(vcx, "period-selected:7d"));
+    assert!(shows(vcx, "計 3戦"));
+    assert!(has(vcx, "chosen:defense-team-0"));
+    assert!(!has(vcx, "candidate:defense-team-1"));
+    assert!(shows(vcx, "時刻特定 2件・除外 1件（2時間超/不明）"));
+
+    // Check minimum window width layout fits cleanly.
+    let (wide, tall) = super::WINDOW_LEAST;
+    vcx.simulate_resize(size(px(wide), px(tall)));
+    vcx.run_until_parked();
+    let row = bounds(vcx, "chosen:defense-team-0").expect("selected defense row");
+    assert!(
+        row.left() >= px(0.) && row.right() <= px(wide),
+        "defense row fits within minimum width: {row:?}"
+    );
+    let chart = bounds(vcx, "hourly-chart").expect("hourly chart");
+    assert!(
+        chart.left() >= px(0.) && chart.right() <= px(wide),
+        "hourly chart fits within minimum width: {chart:?}"
+    );
+
+    // Switch to Kinari (light) theme and verify everything still renders cleanly.
+    vcx.update(|_, cx| cx.set_global(Theme::kinari()));
+    rio.update(vcx, |_, cx| cx.notify());
+    vcx.run_until_parked();
+    assert!(has(vcx, "chosen:defense-team-0"));
+    assert!(has(vcx, "hourly-chart"));
+}
+
+#[gpui::test]
+fn defense_research_handles_empty_period_and_live_refresh(cx: &mut TestAppContext) {
+    use crate::{
+        defense::DAY_SECS,
+        history::{Battle, Fighter, Party, Plate},
+        listing::{Fight, Sighting},
+    };
+    use image::{GrayImage, Luma};
+
+    const TEST_NOW: i64 = 1_763_500_000;
+    const DEF_A: [i64; 6] = [13010, 10037, 10062, 10006, 20016, 20053];
+    const ATK_1: [i64; 6] = [10005, 10037, 10059, 10006, 20016, 20008];
+
+    let make_plate = |stroke: u8| Plate(GrayImage::from_pixel(32, 16, Luma([stroke])));
+    let make_party = |plate: Option<Plate>, team: [i64; 6], base_dmg: u32| Party {
+        plate,
+        team: std::array::from_fn(|i| Fighter {
+            student: team[i],
+            damage: base_dmg + i as u32,
+        }),
+    };
+
+    let (rio, core, vcx) = open(cx);
+    rio.update(vcx, |this, _| {
+        this.clock = || TEST_NOW;
+    });
+
+    // Only one old defense battle (20 days ago) exists.
+    let store = Store::open(&core.places.database).unwrap();
+    let old = store
+        .keep(&Battle {
+            attacker: make_party(None, ATK_1, 100),
+            defender: make_party(Some(make_plate(200)), DEF_A, 100),
+            attacker_won: false,
+            user_attacked: false,
+        })
+        .unwrap();
+    let row = store
+        .list(&Sighting {
+            fight: Fight {
+                attacked: false,
+                won: true,
+                opponent: None,
+            },
+            range: (TEST_NOW - 20 * DAY_SECS - 30, TEST_NOW - 20 * DAY_SECS + 30),
+        })
+        .unwrap();
+    store.link(row, old.id).unwrap();
+    drop(store);
+
+    click(vcx, "tab:履歴");
+    click(vcx, "sub:防衛研究");
+    assert!(shows(vcx, "計 1戦"));
+
+    // Narrow to 7 days -> empty-period message appears, while period buttons remain clickable.
+    click(vcx, "period:7d");
+    assert!(shows(
+        vcx,
+        "この期間の防衛履歴はありません。期間を広げて確認してください。"
+    ));
+    assert!(has(vcx, "period-selected:7d") && has(vcx, "period:all"));
+
+    // A new defense battle arrives and `Snapshot.battles` updates -> view refreshes automatically.
+    let store = Store::open(&core.places.database).unwrap();
+    let fresh = store
+        .keep(&Battle {
+            attacker: make_party(None, ATK_1, 200),
+            defender: make_party(Some(make_plate(200)), DEF_A, 200),
+            attacker_won: true,
+            user_attacked: false,
+        })
+        .unwrap();
+    let row2 = store
+        .list(&Sighting {
+            fight: Fight {
+                attacked: false,
+                won: false,
+                opponent: None,
+            },
+            range: (TEST_NOW - 600, TEST_NOW - 540),
+        })
+        .unwrap();
+    store.link(row2, fresh.id).unwrap();
+    let all_battles = store.battles().unwrap();
+    drop(store);
+
+    set(&core, vcx, |snapshot| {
+        snapshot.battles = all_battles;
+    });
+    assert!(shows(vcx, "計 1戦"));
+    assert!(shows(vcx, "防衛 0勝"));
+    assert!(shows(vcx, "1敗"));
+}
