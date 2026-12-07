@@ -83,7 +83,7 @@ pub(super) fn compact_button(
         .debug_selector(move || selector.clone())
         .role(Role::Button)
         .aria_label(label.to_owned())
-        .tab_stop(true)
+        .tab_index(0)
         .flex_none()
         .px(SP_2)
         .py(px(1.))
@@ -94,7 +94,7 @@ pub(super) fn compact_button(
         .text_color(color)
         .whitespace_nowrap()
         .cursor_pointer()
-        .focus(move |s| s.border_color(focused))
+        .focus_visible(move |s| s.border_color(focused))
         .child(text(label.to_owned()))
 }
 
@@ -696,8 +696,13 @@ impl Rio {
                     .gap(SP_2)
                     .child(input_box)
                     .child(
-                        widgets::outlined_button(theme, "deduction-note-save", "保存", true)
-                            .on_click(cx.listener(|this, _, _, cx| this.save_deduction_note(cx))),
+                        widgets::outlined_button(
+                            theme,
+                            "deduction-note-save",
+                            "保存",
+                            !self.update_has_primary(),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.save_deduction_note(cx))),
                     )
                     .when(has_note, |row| {
                         row.child(
@@ -742,7 +747,7 @@ impl Rio {
                             } else {
                                 gpui::Toggled::False
                             })
-                            .tab_stop(true)
+                            .tab_index(0)
                             .flex()
                             .items_center()
                             .gap(SP_2)
@@ -752,7 +757,6 @@ impl Rio {
                             .text_size(FS_SM)
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover))
-                            .focus(move |s| s.bg(hover))
                             .child(
                                 div()
                                     .w(widgets::TICK)

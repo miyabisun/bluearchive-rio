@@ -71,6 +71,7 @@ impl SearchTarget {
 pub struct NavigateArgs {
     pub tab: Option<Tab>,
     pub sub_tab: Option<Sub>,
+    pub history_sub_tab: Option<HistorySub>,
     pub settings_open: Option<bool>,
     pub search: Option<String>,
     pub search_target: Option<SearchTarget>,
@@ -300,6 +301,15 @@ fn parse_sub(raw: &str) -> Option<Sub> {
     }
 }
 
+fn parse_history_sub(raw: &str) -> Option<HistorySub> {
+    match raw {
+        "records" => Some(HistorySub::Records),
+        "defense" => Some(HistorySub::Defense),
+        "ranking" => Some(HistorySub::Ranking),
+        _ => None,
+    }
+}
+
 fn parse_tier_str(raw: &str) -> Option<Tier> {
     match raw.trim().to_ascii_uppercase().as_str() {
         "S" => Some(Tier::S),
@@ -470,6 +480,37 @@ fn parse_navigate_args(args: &Map<String, Value>) -> Result<NavigateArgs, Valida
         ));
     }
 
+    let history_sub_tab = match args.get("history_sub_tab") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(parse_history_sub(s).ok_or_else(|| {
+            ValidationError::new(
+                "invalid_history_sub_tab",
+                "history_sub_tab は \"records\" / \"defense\" / \"ranking\" のいずれかを指定してください",
+            )
+        })?),
+        Some(_) => {
+            return Err(ValidationError::new(
+                "invalid_history_sub_tab",
+                "history_sub_tab は文字列（\"records\" / \"defense\" / \"ranking\"）で指定してください",
+            ));
+        }
+    };
+
+    if let (Some(tab), Some(_)) = (tab, history_sub_tab)
+        && tab != Tab::History
+    {
+        return Err(ValidationError::new(
+            "invalid_arguments",
+            "history_sub_tab は \"history\" タブでのみ指定できます",
+        ));
+    }
+    if sub_tab.is_some() && history_sub_tab.is_some() {
+        return Err(ValidationError::new(
+            "invalid_arguments",
+            "sub_tab と history_sub_tab は同時に指定できません",
+        ));
+    }
+
     let settings_open = match args.get("settings_open") {
         None | Some(Value::Null) => None,
         Some(Value::Bool(open)) => Some(*open),
@@ -508,16 +549,22 @@ fn parse_navigate_args(args: &Map<String, Value>) -> Result<NavigateArgs, Valida
         }
     };
 
-    if tab.is_none() && sub_tab.is_none() && settings_open.is_none() && search.is_none() {
+    if tab.is_none()
+        && sub_tab.is_none()
+        && history_sub_tab.is_none()
+        && settings_open.is_none()
+        && search.is_none()
+    {
         return Err(ValidationError::new(
             "invalid_arguments",
-            "tab / sub_tab / settings_open / search のいずれか 1 つ以上を指定してください",
+            "tab / sub_tab / history_sub_tab / settings_open / search のいずれか 1 つ以上を指定してください",
         ));
     }
 
     Ok(NavigateArgs {
         tab,
         sub_tab,
+        history_sub_tab,
         settings_open,
         search,
         search_target,
@@ -1032,10 +1079,15 @@ impl Rio {
             self.sub = sub;
             switched_page = true;
         }
+        if let Some(hsub) = args.history_sub_tab {
+            self.tab = Tab::History;
+            self.history_sub = hsub;
+            switched_page = true;
+        }
         if let Some(open) = args.settings_open {
             self.settings_open = open;
             switched_page = true;
-        } else if args.tab.is_some() || args.sub_tab.is_some() {
+        } else if args.tab.is_some() || args.sub_tab.is_some() || args.history_sub_tab.is_some() {
             self.settings_open = false;
         }
 
@@ -1043,11 +1095,15 @@ impl Rio {
             self.menu = None;
             if !self.settings_open && self.tab == Tab::Register && self.sub == Sub::Edit {
                 self.reload(cx);
-            } else if !self.settings_open
-                && self.tab == Tab::History
-                && self.history_sub == HistorySub::Defense
-            {
-                self.reload_defense(cx);
+            } else if !self.settings_open && self.tab == Tab::History {
+                match self.history_sub {
+                    HistorySub::Defense => self.reload_defense(cx),
+                    HistorySub::Ranking => {
+                        self.reload_ranking(cx);
+                        self.reload_deduction(cx);
+                    }
+                    HistorySub::Records => self.reload_deduction(cx),
+                }
             }
         }
 
@@ -1584,6 +1640,11 @@ impl ToolProvider for UiTools {
                             "type": "string",
                             "enum": ["add", "edit", "tiers"],
                             "description": "編成登録タブ内のサブタブ（指定時は自動的に register タブを開く）",
+                        },
+                        "history_sub_tab": {
+                            "type": "string",
+                            "enum": ["records", "defense", "ranking"],
+                            "description": "履歴タブ内のサブタブ（指定時は自動的に history タブを開く）",
                         },
                         "settings_open": {
                             "type": "boolean",

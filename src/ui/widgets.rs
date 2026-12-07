@@ -68,7 +68,7 @@ pub fn choice(theme: &Theme, id: &str, label: &str, checked: bool) -> Stateful<D
         } else {
             gpui::Toggled::False
         })
-        .tab_stop(true)
+        .tab_index(0)
         .flex()
         .px(SP_3)
         .py(SP_2)
@@ -77,7 +77,6 @@ pub fn choice(theme: &Theme, id: &str, label: &str, checked: bool) -> Stateful<D
         .text_color(theme.on_surface)
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
-        .focus(move |s| s.bg(hover))
         .child(
             div()
                 .w(px(14. * 1.4))
@@ -106,11 +105,10 @@ pub fn candidate(theme: &Theme, id: &str, label: &str, chosen: bool) -> Stateful
         } else {
             gpui::Toggled::False
         })
-        .tab_stop(true)
+        .tab_index(0)
         .text_color(theme.on_surface)
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
-        .focus(move |s| s.bg(hover))
         .child(
             div()
                 .w(TICK)
@@ -207,7 +205,7 @@ pub fn mark_button(
         } else {
             gpui::Toggled::False
         })
-        .tab_stop(true)
+        .tab_index(0)
         .tooltip(tooltip(label.to_owned()))
         .flex_none()
         .w(MARK)
@@ -275,7 +273,7 @@ pub fn outlined_button(theme: &Theme, id: &str, label: &str, primary: bool) -> S
         .debug_selector(move || selector.clone())
         .role(Role::Button)
         .aria_label(label.to_owned())
-        .tab_stop(true)
+        .tab_index(0)
         .flex_none()
         .px(SP_3)
         .py(px(2.))
@@ -285,7 +283,7 @@ pub fn outlined_button(theme: &Theme, id: &str, label: &str, primary: bool) -> S
         .text_size(FS_SM)
         .text_color(color)
         .cursor_pointer()
-        .focus(move |s| s.border_color(focused))
+        .focus_visible(move |s| s.border_color(focused))
         .child(text(label.to_owned()))
 }
 
@@ -319,7 +317,7 @@ pub fn subtabs<T: Copy + PartialEq + 'static>(
                 .role(Role::Tab)
                 .aria_label(name)
                 .aria_selected(selected)
-                .tab_stop(true)
+                .tab_index(0)
                 .flex_none()
                 .px(SP_3)
                 .py(SP_1)

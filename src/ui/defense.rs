@@ -138,28 +138,58 @@ impl Rio {
             .into_any_element()
     }
 
-    /// Top control row: outlined period buttons on the left, overall defense summary on the right.
+    /// Top control row: segmented period selector on the left, overall defense summary on the right.
     fn period_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
-        let buttons = Period::ALL.into_iter().map(|period| {
+        let hover = theme.surface;
+        let items = Period::ALL.into_iter().map(|period| {
             let selected = self.defense_period == period;
             let selector = if selected {
                 format!("period-selected:{}", period.id())
             } else {
                 format!("period:{}", period.id())
             };
-            widgets::outlined_button(
-                theme,
-                &format!("period-{}", period.id()),
-                period.label(),
-                selected,
-            )
-            .debug_selector(move || selector.clone())
-            .aria_toggled(if selected {
-                Toggled::True
-            } else {
-                Toggled::False
-            })
-            .on_click(cx.listener(move |this, _, _, cx| this.set_defense_period(period, cx)))
+            div()
+                .id(SharedString::from(format!("period-{}", period.id())))
+                .debug_selector(move || selector.clone())
+                .role(Role::RadioButton)
+                .aria_label(period.label())
+                .aria_toggled(if selected {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                })
+                .tab_index(0)
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(SP_1)
+                .px(SP_2)
+                .py(px(3.))
+                .border_1()
+                .border_color(if selected {
+                    theme.border
+                } else {
+                    gpui::transparent_black()
+                })
+                .rounded(px(4.))
+                .text_size(FS_SM)
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .when(selected, |el| {
+                    el.bg(theme.surface).text_color(theme.on_surface)
+                })
+                .when(!selected, |el| {
+                    el.text_color(theme.muted).hover(move |s| s.bg(hover))
+                })
+                .child(
+                    div()
+                        .w(px(14.))
+                        .flex_none()
+                        .when(!selected, gpui::Styled::invisible)
+                        .child("✓"),
+                )
+                .child(text(period.label()))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_defense_period(period, cx)))
         });
 
         let report = &self.defense_report;
@@ -208,8 +238,13 @@ impl Rio {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(SP_1)
-                    .children(buttons),
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded(RADIUS_SM)
+                    .bg(theme.wash_base)
+                    .children(items),
             )
             .children(summary)
     }

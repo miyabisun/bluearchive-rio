@@ -288,6 +288,41 @@ pub fn inferred_basis_text(inferred: &InferredAttack) -> String {
     }
 }
 
+/// Explains a `FormationSignature` string (e.g. `"3c / S / 6 / H"`) in plain Japanese for hover
+/// tooltips and screen readers on the Match tab.
+pub fn explain_signature(signature: &str) -> String {
+    let mut out = String::from("隊列コード（D1〜D4 の射程帯・遮蔽・開幕の動き）");
+    for (idx, raw) in signature.split('/').map(str::trim).take(4).enumerate() {
+        let meaning = match raw {
+            "S" => "シュン系（射程700番台・遮蔽あり・開幕スナイプ）".to_owned(),
+            "H" => "ドレスヒナ（射程700番台・遮蔽なし・固有の開幕挙動）".to_owned(),
+            "K" => "ツルギ（射程400番台・遮蔽なし・開幕に高速前進）".to_owned(),
+            "A" => "アカネ（射程500番台・遮蔽あり・開幕前進）".to_owned(),
+            "7sc" => "水着レンゲ・水着マコト（射程700番台・遮蔽あり・開幕停止スキル）".to_owned(),
+            code => {
+                let (band_str, cover) = match code.strip_suffix('c') {
+                    Some(b) => (b, true),
+                    None => (code, false),
+                };
+                match band_str.parse::<u32>() {
+                    Ok(band) => format!(
+                        "射程{}00番台・{}",
+                        band,
+                        if cover {
+                            "遮蔽あり"
+                        } else {
+                            "遮蔽なし"
+                        }
+                    ),
+                    Err(_) => code.to_owned(),
+                }
+            }
+        };
+        out.push_str(&format!("\nD{}: {} — {}", idx + 1, raw, meaning));
+    }
+    out
+}
+
 /// What a hover says of a student in an attack: the name, and under it why the student is
 /// left out.
 pub fn left_out(name: &str, out: Out) -> String {
@@ -781,5 +816,10 @@ mod tests {
             super::inferred_basis_text(&list[0]),
             "類似 92%・隊列一致・SP 2一致・相性有利"
         );
+        let tip = super::explain_signature("3c / S / 6 / H");
+        assert!(tip.contains("D1: 3c") && tip.contains("遮蔽あり"));
+        assert!(tip.contains("D2: S") && tip.contains("シュン"));
+        assert!(tip.contains("D3: 6") && tip.contains("遮蔽なし"));
+        assert!(tip.contains("D4: H") && tip.contains("ヒナ"));
     }
 }

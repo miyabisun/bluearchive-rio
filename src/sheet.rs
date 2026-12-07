@@ -13,10 +13,18 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{Squad, Student, source};
+use crate::{
+    Squad, Student,
+    search::{self, Filter},
+    source,
+};
 
 /// Default public tactical-challenge video summary spreadsheet URL.
 pub const DEFAULT_URL: &str = "https://docs.google.com/spreadsheets/d/1viqIQlDYsPHUw8ctQbTg23YceWQh_SgTEobl0gG406g/edit?gid=815227856#gid=815227856";
+
+/// Public repository URL of `taikoi2t`, whose nickname rules and `正式名,略称` CSV dictionary
+/// design were referenced.
+pub const TAIKOI2T_URL: &str = "https://github.com/d371ed/taikoi2t";
 
 /// Maximum CSV download size accepted (16 MiB).
 const MAX_CSV_BYTES: u64 = 16 * 1024 * 1024;
@@ -278,10 +286,21 @@ impl StudentResolver {
                 .is_some_and(|list| list.len() == 1)
             {
                 insert_auto(student.name.clone(), student.id);
-                if let Some((base, costume)) = split_costume(&student.name)
-                    && let Some(prefix) = costume.chars().next()
-                {
-                    insert_auto(format!("{prefix}{base}"), student.id);
+                if let Some((base, costume)) = split_costume(&student.name) {
+                    if let Some(prefix) = costume.chars().next() {
+                        insert_auto(format!("{prefix}{base}"), student.id);
+                    }
+                    insert_auto(format!("{costume}{base}"), student.id);
+                    let short = match costume {
+                        "バニーガール" => Some("バニー"),
+                        "チアリーダー" => Some("チア"),
+                        "キャンプ" => Some("キャン"),
+                        "ライディング" => Some("ライ"),
+                        _ => None,
+                    };
+                    if let Some(short) = short {
+                        insert_auto(format!("{short}{base}"), student.id);
+                    }
                 }
             }
         }
@@ -291,7 +310,7 @@ impl StudentResolver {
             .filter_map(|(key, id)| id.map(|id| (key, id)))
             .collect();
 
-        // Exact `taikoi2t` exceptions:
+        // Exact `taikoi2t` exceptions and disambiguated style labels:
         // 1. シロコ＊テラー -> シロコ＊
         if let Some(list) = by_formal.get("シロコ＊テラー")
             && let [student] = list.as_slice()
@@ -305,9 +324,11 @@ impl StudentResolver {
         if let Some(list) = by_formal.get("ホシノ（臨戦）") {
             if let Some(style0) = list.first() {
                 aliases.insert("防ホシノ".to_owned(), style0.id);
+                aliases.insert("ホシノ（臨戦・防御）".to_owned(), style0.id);
             }
             if let Some(style1) = list.get(1) {
                 aliases.insert("攻ホシノ".to_owned(), style1.id);
+                aliases.insert("ホシノ（臨戦・攻撃）".to_owned(), style1.id);
             }
         }
 
@@ -316,9 +337,11 @@ impl StudentResolver {
         if let Some(list) = by_formal.get("シュン（水着）") {
             if let Some(style0) = list.first() {
                 aliases.insert("水シュン".to_owned(), style0.id);
+                aliases.insert("シュン（水着・通常）".to_owned(), style0.id);
             }
             if let Some(style1) = list.get(1) {
                 aliases.insert("水シュエリン".to_owned(), style1.id);
+                aliases.insert("シュン（水着・水シュエリン）".to_owned(), style1.id);
             }
         }
 
@@ -356,8 +379,12 @@ impl StudentResolver {
 
     /// Loads additional or overriding `正式名,略称` entries from a local CSV file.
     pub fn apply_alias_file(&mut self, path: &Path) -> Result<(), String> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("俗称辞書 CSV を読めませんでした ({}): {e}", path.display()))?;
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            format!(
+                "外部の辞書 CSV を読めませんでした ({}): {e}（「外部の辞書 CSV」を選び直すか「クリア」を押してください）",
+                path.display()
+            )
+        })?;
         self.apply_alias_csv(&text);
         Ok(())
     }
@@ -385,6 +412,268 @@ impl StudentResolver {
     pub fn squad(&self, id: i64) -> Option<Squad> {
         self.squads.get(&id).copied()
     }
+}
+
+/// Unambiguous canonical key written to CSV column 1 for `student`.
+pub fn canonical_student_key(student: &Student) -> String {
+    match student.id {
+        10098 => "防ホシノ".to_owned(),
+        10099 => "攻ホシノ".to_owned(),
+        10143 => "水シュン".to_owned(),
+        10144 => "水シュエリン".to_owned(),
+        _ => student.name.clone(),
+    }
+}
+
+/// Human-readable student label shown in UI lists and chips, disambiguating style variants.
+pub fn student_display_label(student: &Student) -> String {
+    match student.id {
+        10098 => "ホシノ（臨戦・防御）".to_owned(),
+        10099 => "ホシノ（臨戦・攻撃）".to_owned(),
+        10143 => "シュン（水着・通常）".to_owned(),
+        10144 => "シュン（水着・水シュエリン）".to_owned(),
+        _ => student.name.clone(),
+    }
+}
+
+/// One user-defined nickname entry stored in Rio's local `aliases.csv`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomAlias {
+    /// Resolved SchaleDB student ID.
+    pub student_id: i64,
+    /// Unambiguous canonical key written to CSV column 1 (e.g. `"シロコ＊テラー"`, `"防ホシノ"`).
+    pub canonical_target: String,
+    /// Human-readable student label shown in the UI.
+    pub student_label: String,
+    /// Nickname token used in spreadsheets (e.g. `"クロコ"`).
+    pub alias: String,
+}
+
+impl CustomAlias {
+    /// Builds a `CustomAlias` for `student` and trimmed `alias`.
+    pub fn of(student: &Student, alias: &str) -> Self {
+        Self {
+            student_id: student.id,
+            canonical_target: canonical_student_key(student),
+            student_label: student_display_label(student),
+            alias: trim_cell(alias).to_owned(),
+        }
+    }
+}
+
+fn escape_csv_field(field: &str) -> String {
+    if field.contains([',', '"', '\r', '\n']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_owned()
+    }
+}
+
+/// Parses Rio's local `aliases.csv` text into ordered, deduplicated `CustomAlias` entries.
+pub fn parse_custom_aliases(csv_text: &str, students: &[Student]) -> Vec<CustomAlias> {
+    let by_id: HashMap<i64, &Student> = students.iter().map(|s| (s.id, s)).collect();
+    let mut resolver = StudentResolver::from_students(students);
+    let mut entries: Vec<CustomAlias> = Vec::new();
+    for row in parse_csv(csv_text) {
+        if row.len() < 2 {
+            continue;
+        }
+        let target = trim_cell(&row[0]);
+        let alias = trim_cell(&row[1]);
+        if target.is_empty()
+            || alias.is_empty()
+            || target.starts_with('#')
+            || target == "正式名"
+            || target.eq_ignore_ascii_case("name")
+        {
+            continue;
+        }
+        let resolved_id = target
+            .parse::<i64>()
+            .ok()
+            .filter(|id| by_id.contains_key(id))
+            .or_else(|| resolver.resolve(target));
+        let Some(id) = resolved_id else {
+            continue;
+        };
+        let Some(&student) = by_id.get(&id) else {
+            continue;
+        };
+        resolver.aliases.insert(alias.to_owned(), id);
+        upsert_custom_alias(&mut entries, alias, student);
+    }
+    entries
+}
+
+/// Formats `entries` as a `taikoi2t`-compatible 2-column UTF-8 CSV (`正式名,略称`).
+pub fn format_custom_aliases(entries: &[CustomAlias]) -> String {
+    let mut out =
+        String::from("# Rio 略称辞書（1列目: 生徒名またはID, 2列目: スプレッドシート上の略称）\n");
+    for entry in entries {
+        out.push_str(&escape_csv_field(&entry.canonical_target));
+        out.push(',');
+        out.push_str(&escape_csv_field(&entry.alias));
+        out.push('\n');
+    }
+    out
+}
+
+/// Loads Rio's local `aliases.csv` if present, returning an empty list when absent or unreadable.
+pub fn load_custom_aliases(path: &Path, students: &[Student]) -> Vec<CustomAlias> {
+    std::fs::read_to_string(path)
+        .map(|text| parse_custom_aliases(&text, students))
+        .unwrap_or_default()
+}
+
+/// Atomically writes `entries` to `path` (or removes `path` when `entries` is empty).
+pub fn save_custom_aliases(path: &Path, entries: &[CustomAlias]) -> Result<(), String> {
+    let fail =
+        |e: std::io::Error| format!("略称辞書を保存できませんでした ({}): {e}", path.display());
+    if entries.is_empty() {
+        if path.exists() {
+            std::fs::remove_file(path).map_err(fail)?;
+        }
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(fail)?;
+    }
+    let part = path.with_extension("part");
+    std::fs::write(&part, format_custom_aliases(entries)).map_err(fail)?;
+    std::fs::rename(&part, path).map_err(fail)
+}
+
+/// Inserts or updates a custom nickname entry in place.
+pub fn upsert_custom_alias(entries: &mut Vec<CustomAlias>, alias: &str, student: &Student) {
+    let item = CustomAlias::of(student, alias);
+    if item.alias.is_empty() {
+        return;
+    }
+    if let Some(existing) = entries.iter_mut().find(|e| e.alias == item.alias) {
+        *existing = item;
+    } else {
+        entries.push(item);
+    }
+}
+
+/// Removes the custom nickname matching `alias`, returning whether an entry was removed.
+pub fn remove_custom_alias(entries: &mut Vec<CustomAlias>, alias: &str) -> bool {
+    let trimmed = trim_cell(alias);
+    let before = entries.len();
+    entries.retain(|e| e.alias != trimmed);
+    entries.len() < before
+}
+
+/// Validates an in-app custom alias draft, returning the resolved `Student` or a human-readable
+/// explanation for why the `追加` button is disabled.
+pub fn validate_alias_draft<'a>(
+    alias_raw: &str,
+    target_raw: &str,
+    students: &'a [Student],
+    custom: &[CustomAlias],
+) -> Result<&'a Student, &'static str> {
+    let alias = trim_cell(alias_raw);
+    let target = trim_cell(target_raw);
+    if alias.is_empty() && target.is_empty() {
+        return Err("追加したい略称と、対応する生徒名を入力すると登録できます。");
+    }
+    if alias.is_empty() {
+        return Err("スプレッドシートで使われている略称を入力してください。");
+    }
+    if alias.starts_with('#') {
+        return Err("「#」で始まる文字列はコメント扱いのため略称にできません。");
+    }
+    if target.is_empty() {
+        return Err("対応する生徒名を入力するか、下の候補から選んでください。");
+    }
+    let normalized = target.replace('(', "（").replace(')', "）");
+    if normalized == "ホシノ（臨戦）" || target == "臨ホシノ" {
+        return Err(
+            "「ホシノ（臨戦）」は 2 種類あるため、「防ホシノ」または「攻ホシノ」を選んでください。",
+        );
+    }
+    if normalized == "シュン（水着）" {
+        return Err(
+            "「シュン（水着）」は 2 種類あるため、「水シュン」または「水シュエリン」を選んでください。",
+        );
+    }
+    let mut resolver = StudentResolver::from_students(students);
+    for item in custom {
+        resolver.aliases.insert(item.alias.clone(), item.student_id);
+    }
+    let resolved_id = target
+        .parse::<i64>()
+        .ok()
+        .or_else(|| resolver.resolve(target));
+    let Some(id) = resolved_id else {
+        return Err("一致する生徒が見つかりません。正式名を入力するか検索語を変えてください。");
+    };
+    students
+        .iter()
+        .find(|s| s.id == id)
+        .ok_or("一致する生徒が見つかりません。正式名を入力するか検索語を変えてください。")
+}
+
+fn fold_alias_search(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !matches!(
+                    *c,
+                    '\u{3000}' | '＊' | '*' | '（' | '）' | '(' | ')' | '・' | '／' | '/'
+                )
+        })
+        .map(|c| match c {
+            'ぁ'..='ん' => char::from_u32(u32::from(c) + 0x60).unwrap_or(c),
+            _ => c.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+/// Suggests up to `limit` matching students when the user types part of a student's name,
+/// reading, or costume (in any order, with or without `＊`, parentheses, or spaces).
+pub fn suggest_alias_targets<'a>(
+    target_raw: &str,
+    students: &'a [Student],
+    limit: usize,
+) -> Vec<&'a Student> {
+    let query = trim_cell(target_raw);
+    if query.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let tokens: Vec<String> = query
+        .split(|c: char| c.is_whitespace() || c == '\u{3000}')
+        .map(fold_alias_search)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+
+    let mut matches: Vec<&'a Student> = search::found(students, query, &Filter::default());
+    for student in students {
+        if matches.iter().any(|s| s.id == student.id) {
+            continue;
+        }
+        let mut haystacks = vec![
+            fold_alias_search(&student.name),
+            fold_alias_search(student.reading.as_deref().unwrap_or_default()),
+            fold_alias_search(&student_display_label(student)),
+            fold_alias_search(&canonical_student_key(student)),
+        ];
+        if let Some((base, costume)) = split_costume(&student.name) {
+            haystacks.push(fold_alias_search(&format!("{costume}{base}")));
+            if let Some(prefix) = costume.chars().next() {
+                haystacks.push(fold_alias_search(&format!("{prefix}{base}")));
+            }
+        }
+        let combined = haystacks.join(" ");
+        if tokens.iter().all(|tok| combined.contains(tok.as_str())) {
+            matches.push(student);
+        }
+    }
+    matches.truncate(limit);
+    matches
 }
 
 fn split_costume(name: &str) -> Option<(&str, &str)> {
@@ -770,6 +1059,88 @@ mod tests {
         assert_eq!(r.resolve("ホシノ（臨戦）"), None);
         assert_eq!(r.resolve("臨ホシノ"), None);
         assert_eq!(r.resolve("シュン（水着）"), None);
+        // Full costume prefixes and disambiguated style labels resolve cleanly
+        assert_eq!(r.resolve("水着シロコ"), Some(20027));
+        assert_eq!(r.resolve("バニーガールネル"), Some(10026));
+        assert_eq!(r.resolve("バニーネル"), Some(10026));
+        assert_eq!(r.resolve("体操服ユウカ"), Some(10053));
+        assert_eq!(r.resolve("ホシノ（臨戦・防御）"), Some(10098));
+        assert_eq!(r.resolve("ホシノ（臨戦・攻撃）"), Some(10099));
+        assert_eq!(r.resolve("シュン（水着・通常）"), Some(10143));
+        assert_eq!(r.resolve("シュン（水着・水シュエリン）"), Some(10144));
+    }
+
+    #[test]
+    fn custom_aliases_roundtrip_validate_suggest_and_remove_cleanly() {
+        let students = crate::cached_students();
+        let dir = std::env::temp_dir().join(format!("rio-aliases-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("aliases.csv");
+
+        assert!(load_custom_aliases(&path, students).is_empty());
+
+        // Validation rejects empty inputs, self-aliases, and ambiguous bare style names with guidance.
+        assert!(validate_alias_draft("", "シロコ＊テラー", students, &[]).is_err());
+        assert!(validate_alias_draft("クロコ", "", students, &[]).is_err());
+        let ambig = validate_alias_draft("臨ホシ", "ホシノ（臨戦）", students, &[]).unwrap_err();
+        assert!(ambig.contains("防ホシノ") && ambig.contains("攻ホシノ"));
+
+        // Valid target resolves by formal name, disambiguated style label, or existing nickname.
+        let terror = validate_alias_draft("クロコ", "シロコ＊テラー", students, &[]).unwrap();
+        assert_eq!(terror.id, 10100);
+        let tank_hoshino =
+            validate_alias_draft("タンクホシノ", "ホシノ（臨戦・防御）", students, &[]).unwrap();
+        assert_eq!(tank_hoshino.id, 10098);
+
+        let mut entries = Vec::new();
+        upsert_custom_alias(&mut entries, "クロコ", terror);
+        upsert_custom_alias(
+            &mut entries,
+            "水,おじ",
+            validate_alias_draft("水,おじ", "ホシノ（水着）", students, &[]).unwrap(),
+        );
+        upsert_custom_alias(&mut entries, "タンクホシノ", tank_hoshino);
+        save_custom_aliases(&path, &entries).unwrap();
+
+        let reloaded = load_custom_aliases(&path, students);
+        assert_eq!(reloaded.len(), 3);
+        assert_eq!(reloaded[0].alias, "クロコ");
+        assert_eq!(reloaded[0].student_id, 10100);
+        assert_eq!(reloaded[1].alias, "水,おじ");
+        assert_eq!(reloaded[1].student_id, 10045);
+        assert_eq!(reloaded[2].canonical_target, "防ホシノ");
+        assert_eq!(reloaded[2].student_label, "ホシノ（臨戦・防御）");
+
+        // Suggestions surface matching students across omitted `＊`, hiragana, reversed costume, and spaces.
+        for q in ["テラー", "シロコテラー", "しろこてらー"] {
+            let hits = suggest_alias_targets(q, students, 6);
+            assert!(
+                hits.iter().any(|s| s.id == 10100),
+                "query {q:?} must surface シロコ＊テラー"
+            );
+        }
+        for q in ["臨戦", "ホシノ 臨戦", "臨戦ホシノ", "臨ホシノ", "臨ホシ"] {
+            let hits = suggest_alias_targets(q, students, 6);
+            assert!(
+                hits.iter().any(|s| s.id == 10098) && hits.iter().any(|s| s.id == 10099),
+                "query {q:?} must surface both ホシノ（臨戦） styles"
+            );
+        }
+        for q in ["ホシノ 水着", "水着ホ"] {
+            let hits = suggest_alias_targets(q, students, 6);
+            assert!(
+                hits.iter().any(|s| s.id == 10045),
+                "query {q:?} must surface ホシノ（水着）"
+            );
+        }
+
+        // Removing all entries deletes the file cleanly.
+        assert!(remove_custom_alias(&mut entries, "クロコ"));
+        assert!(remove_custom_alias(&mut entries, "水,おじ"));
+        assert!(remove_custom_alias(&mut entries, "タンクホシノ"));
+        save_custom_aliases(&path, &entries).unwrap();
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -191,9 +191,11 @@ impl Rio {
         } else {
             "編成登録"
         };
-        let register = widgets::outlined_button(theme, "register", label, missing.is_none())
+        let register_primary = missing.is_none() && !self.update_has_primary();
+        let register = widgets::outlined_button(theme, "register", label, register_primary)
             .when_some(missing, |button, how| {
                 button
+                    .tab_stop(false)
                     .aria_description(how)
                     .tooltip(widgets::tooltip(how))
                     .text_color(theme.muted)
@@ -421,6 +423,7 @@ impl Rio {
                 .into_any_element(),
         };
         let over = theme.accent;
+        let focus_border = theme.muted;
         div()
             .id(("place", place))
             .debug_selector(move || format!("place:{place}"))
@@ -431,7 +434,8 @@ impl Rio {
             } else {
                 gpui::Toggled::False
             })
-            .tab_stop(true)
+            .tab_index(0)
+            .focus_visible(move |s| s.border_color(focus_border))
             .when(student.is_some(), |place| {
                 place.tooltip(widgets::tooltip(who))
             })

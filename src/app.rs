@@ -88,6 +88,20 @@ pub struct Places {
     pub settings: PathBuf,
 }
 
+impl Places {
+    /// Rio-managed local nickname dictionary (`aliases.csv` beside `settings.json`).
+    pub fn aliases_csv(&self) -> PathBuf {
+        self.settings.with_file_name("aliases.csv")
+    }
+
+    /// Directory containing `rio.db` and `settings.json`.
+    pub fn data_dir(&self) -> PathBuf {
+        self.database
+            .parent()
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+    }
+}
+
 /// The app's identifier, the name of its data folder.
 pub const IDENTIFIER: &str = "io.github.miyabisun.bluearchive-rio";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -157,6 +171,7 @@ pub struct Core {
     paused: Arc<AtomicBool>,
     chosen: Arc<Mutex<Option<Choice>>>,
     sheet_bias: Arc<AtomicU8>,
+    last_sheet_csv: Mutex<Option<(String, String)>>,
     live: LiveState,
     changed: UnboundedSender<()>,
 }
@@ -170,6 +185,7 @@ impl Core {
             paused: Arc::new(AtomicBool::new(false)),
             chosen: Arc::default(),
             sheet_bias: Arc::new(AtomicU8::new(initial_bias.to_u8())),
+            last_sheet_csv: Mutex::default(),
             live: LiveState::new(),
             changed,
         }
@@ -202,8 +218,8 @@ impl Core {
             .map_err(|e| format!("スプレッドシートの取込状況を読めません: {e}"))
     }
 
-    /// Parses CSV text from `source_url` (with optional external alias CSV override), stores
-    /// validated battles in `sheet_battles`, and refreshes counsel for any shown opponent.
+    /// Parses CSV text from `source_url` (applying optional external alias CSV and Rio's local
+    /// `aliases.csv`), stores validated battles in `sheet_battles`, and refreshes counsel.
     pub fn import_sheet_csv(
         &self,
         source_url: &str,
@@ -217,6 +233,10 @@ impl Core {
         {
             resolver.apply_alias_file(Path::new(path))?;
         }
+        let local_aliases = self.places.aliases_csv();
+        if local_aliases.exists() {
+            resolver.apply_alias_file(&local_aliases)?;
+        }
         let parsed = sheet::parse_sheet(csv_text, &resolver)?;
         if let Some(dir) = self.places.database.parent() {
             std::fs::create_dir_all(dir)
@@ -227,12 +247,37 @@ impl Core {
         let report = store
             .import_sheet_battles(source_url, &parsed, watch::clock())
             .map_err(fail)?;
+        *self
+            .last_sheet_csv
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            Some((source_url.to_owned(), csv_text.to_owned()));
         self.counsel_anew(&store)?;
         Ok(report)
     }
 
+    /// Re-parses the most recently downloaded spreadsheet CSV in memory when its URL matches
+    /// `expected_url`, allowing dictionary edits to apply immediately (even offline).
+    pub fn reimport_cached_sheet(
+        &self,
+        expected_url: &str,
+        alias_csv_path: Option<&str>,
+    ) -> Option<Result<SheetSyncReport, String>> {
+        let cached = self
+            .last_sheet_csv
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        (cached.0 == expected_url)
+            .then(|| self.import_sheet_csv(&cached.0, &cached.1, alias_csv_path))
+    }
+
     /// Removes all imported spreadsheet battles and refreshes counsel for any shown opponent.
     pub fn clear_sheet_data(&self) -> Result<(), String> {
+        *self
+            .last_sheet_csv
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         if !self.places.database.exists() {
             return Ok(());
         }

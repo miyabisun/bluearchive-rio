@@ -197,8 +197,11 @@ impl Rio {
             .as_deref()
             .map(view::kept_at)
             .unwrap_or("-");
+        let summary_tip = "ゲームの「順位リスト」をゆっくりスクロールすると、交互に点滅する通常星と固有武器星の両方を記録します。";
         let summary = div()
+            .id("ranking-summary")
             .debug_selector(|| "ranking-summary".to_owned())
+            .tooltip(widgets::tooltip(summary_tip))
             .flex()
             .flex_none()
             .flex_wrap()
@@ -440,6 +443,10 @@ fn ranking_row(
         .child(thumb)
         .child(div().flex_1().min_w_0().overflow_hidden().child(who));
 
+    let sp_slot = |place: &'static str, unit: Option<ExposedUnit>| match unit {
+        Some(u) => unit_cell(theme, names, entry.rank, place, u).into_any_element(),
+        None => div().flex_none().w(px(52.)).into_any_element(),
+    };
     let units_col = div()
         .flex()
         .flex_none()
@@ -453,16 +460,8 @@ fn ranking_row(
                 .items_center()
                 .gap(SP_1)
                 .pl(SP_1)
-                .children(
-                    entry
-                        .sp1
-                        .map(|u| unit_cell(theme, names, entry.rank, "SP1", u)),
-                )
-                .children(
-                    entry
-                        .sp2
-                        .map(|u| unit_cell(theme, names, entry.rank, "SP2", u)),
-                ),
+                .child(sp_slot("SP1", entry.sp1))
+                .child(sp_slot("SP2", entry.sp2)),
         );
 
     let d1_name = name_of(names, entry.d1.student);
@@ -477,6 +476,22 @@ fn ranking_row(
     let has_link = ann.linked.is_some();
     let has_note = ann.note.is_some();
 
+    let unlink_btn = (is_anon && has_link).then(|| {
+        let rio = ann.rio.clone();
+        let target = ann.target_key.clone();
+        compact_button(
+            theme,
+            &format!("rk-unlink-{rank}"),
+            format!("ranking-unlink:{rank}"),
+            "解除",
+            false,
+        )
+        .on_click(move |_, _, cx| {
+            let _ = rio.update(cx, |this, cx| {
+                this.clear_tentative_link(target.clone(), cx);
+            });
+        })
+    });
     let linked_badge = ann.linked.map(|(l_shown, l_avatar)| {
         div()
             .flex()
@@ -491,6 +506,7 @@ fn ranking_row(
                 l_avatar,
                 Some(format!("ranking-link-avatar:{rank}")),
             ))
+            .children(unlink_btn)
     });
     let note_badge = ann.note.map(|note| {
         div()
@@ -518,22 +534,6 @@ fn ranking_row(
         .on_click(move |_, _, cx| {
             let _ = rio.update(cx, |this, cx| {
                 this.open_link_editor(target.clone(), label.clone(), HistorySub::Ranking, cx);
-            });
-        })
-    });
-    let unlink_btn = (is_anon && has_link).then(|| {
-        let rio = ann.rio.clone();
-        let target = ann.target_key.clone();
-        compact_button(
-            theme,
-            &format!("rk-unlink-{rank}"),
-            format!("ranking-unlink:{rank}"),
-            "解除",
-            false,
-        )
-        .on_click(move |_, _, cx| {
-            let _ = rio.update(cx, |this, cx| {
-                this.clear_tentative_link(target.clone(), cx);
             });
         })
     });
@@ -596,7 +596,6 @@ fn ranking_row(
                 .items_center()
                 .gap(SP_1)
                 .children(link_btn)
-                .children(unlink_btn)
                 .child(note_btn),
         );
 
@@ -605,6 +604,7 @@ fn ranking_row(
         .debug_selector(move || format!("ranking-row:{rank}"))
         .role(Role::ListItem)
         .aria_label(aria)
+        .w_full()
         .flex()
         .flex_col()
         .justify_center()

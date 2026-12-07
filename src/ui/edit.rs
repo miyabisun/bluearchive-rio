@@ -185,7 +185,7 @@ fn registered_row(
             .debug_selector(move || format!("page:{id}"))
             .role(Role::Link)
             .aria_label(url.clone())
-            .tab_stop(opens)
+            .when(opens, |el| el.tab_index(0))
             // As wide as its words (cut where the row ends): no press beside them opens it.
             .max_w_full()
             .truncate()
