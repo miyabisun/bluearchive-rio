@@ -11,7 +11,7 @@ use gpui::{
 };
 
 use super::{
-    Rio, SMALL, Sub, face, name_of,
+    Rio, SMALL, Sub, UndoItem, face, name_of,
     theme::{self, FS_CAPTION, FS_SM, SP_1, SP_2, SP_3, Theme},
     widgets::{self, text},
 };
@@ -99,7 +99,7 @@ impl Rio {
                     self.leave_editing(cx);
                 }
                 self.notify_toast(Some("削除しました"), Some(UNDO_STAYS), cx);
-                self.undo = Some(gone);
+                self.undo = Some(UndoItem::Registration(gone));
             }
             // An agent took it away already (`mcp`).
             Ok(None) => {
@@ -111,9 +111,16 @@ impl Rio {
         self.reload(cx);
     }
 
-    /// Puts the registration taken away last back as it was.
+    /// Puts the item taken away last (a registration or a custom alias) back as it was.
     pub(super) fn put_back(&mut self, cx: &mut Context<Self>) {
-        let Some(gone) = self.undo.take() else {
+        let Some(item) = self.undo.take() else {
+            return;
+        };
+        let UndoItem::Registration(gone) = item else {
+            let UndoItem::Alias(alias_entry) = item else {
+                return;
+            };
+            self.restore_deleted_alias(alias_entry, cx);
             return;
         };
         match self.core.restore(&gone) {

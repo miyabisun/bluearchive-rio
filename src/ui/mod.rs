@@ -6,6 +6,7 @@ mod compose;
 mod deduce;
 mod defense;
 mod edit;
+mod external;
 pub mod icons;
 pub mod mcp;
 mod ranking;
@@ -47,20 +48,22 @@ use crate::{
     defense::{DefenseBattle, DefenseReport, Period},
     draft::Draft,
     settings::{Placement, Settings, ThemeChoice},
-    sheet::{self, SheetBiasPolicy},
+    sheet::{self, AliasTableFilter},
     similar::InferredAttack,
     source,
     store::{Kept, Player, Registered, SHOWN, SheetSyncReport},
     view::{self, Out, UpdateState},
-    watch::{self, Choice, Status},
+    watch::{Choice, Status},
 };
 
+pub use self::external::ExternalSub;
 use self::{
     compose::{Editing, Told},
     deduce::{
         DeductionEditor, battle_anon_info, candidate_brief, compact_button, inline_player,
         speculative_badge,
     },
+    external::LoadedAliasRow,
     icons::{Assets, BoundedImageCache, Glyph, MAX_IMAGE_CACHE, glyph, rgba_to_render_image},
     students::Finder,
     text_input::TextInput,
@@ -111,16 +114,19 @@ pub enum Tab {
     History,
     /// The formations told to win, registered by hand (編成登録), in its sub-tabs (`Sub`).
     Register,
+    /// Public spreadsheet import and the 2D student nickname dictionary table (外部編成).
+    External,
 }
 
 impl Tab {
-    pub const ALL: [Self; 3] = [Self::Match, Self::History, Self::Register];
+    pub const ALL: [Self; 4] = [Self::Match, Self::History, Self::Register, Self::External];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Match => "対戦",
             Self::History => "履歴",
             Self::Register => "編成登録",
+            Self::External => "外部編成",
         }
     }
 
@@ -129,6 +135,7 @@ impl Tab {
             Self::Match => "match",
             Self::History => "history",
             Self::Register => "register",
+            Self::External => "external",
         }
     }
 }
@@ -210,9 +217,15 @@ enum Standing {
     Out(Out),
 }
 
-/// A page of the window: a tab with the sub-tabs open in the second and third, and whether
-/// the settings lie over it.
-type Page = (Tab, HistorySub, Sub, bool);
+/// A page of the window: a tab with its active sub-tab, and whether the settings lie over it.
+type Page = (Tab, HistorySub, Sub, ExternalSub, bool);
+
+/// Reversible item kept for the 8-second `元に戻す` toast (`DESIGN.md`).
+#[derive(Debug, Clone)]
+pub(super) enum UndoItem {
+    Registration(Registered),
+    Alias(sheet::CustomAlias),
+}
 
 /// What a menu was asked for: a student (to bar or to let back in), an attack the user
 /// registered against a defense (to take away), or a field (to paste into; with whether the
@@ -233,9 +246,9 @@ enum Field {
     Wins,
     Page,
     SheetUrl,
-    SheetAliasCsv,
     AliasToken,
     AliasTarget,
+    AliasFilter,
     DeductionNote,
 }
 
@@ -248,9 +261,9 @@ impl Field {
             Self::Wins => "紹介の勝数",
             Self::Page => "元のページの URL",
             Self::SheetUrl => "スプレッドシートの URL",
-            Self::SheetAliasCsv => "外部の辞書 CSV のパス",
             Self::AliasToken => "追加する略称",
-            Self::AliasTarget => "対応する生徒名",
+            Self::AliasTarget => "生徒の正式名称",
+            Self::AliasFilter => "略称辞書の検索",
             Self::DeductionNote => "推理メモ",
         }
     }
@@ -429,6 +442,8 @@ pub struct Rio {
     history_sub: HistorySub,
     /// The sub-tab open in the tab the formations are registered in.
     sub: Sub,
+    /// The sub-tab open in the `外部編成` tab (`シート取り込み` | `略称辞書`).
+    external_sub: ExternalSub,
     /// Whether the settings page shows in the tabs' place.
     settings_open: bool,
     /// The window's own focus, where it starts.
@@ -444,6 +459,8 @@ pub struct Rio {
     content: ScrollHandle,
     defense_scroll: ScrollHandle,
     ranking_scroll: ScrollHandle,
+    external_import_scroll: ScrollHandle,
+    alias_table_scroll: gpui::UniformListScrollHandle,
     /// What the open menu was asked for, where, and in which page (`page`): the menu is of
     /// that page alone.
     menu: Option<(Asked, Point<Pixels>, Page)>,
@@ -468,27 +485,33 @@ pub struct Rio {
     /// The formations registered, as the records had them when their list was opened or
     /// changed here last.
     registered: Rc<Vec<Registered>>,
-    /// The registration taken away last, for the toast that tells so to offer to put it
-    /// back: the button shows with that toast alone, and the next toast takes this away.
-    undo: Option<Registered>,
+    /// The item taken away last (a registration or custom alias), for the toast that offers
+    /// `元に戻す` (`DESIGN.md` 8s).
+    undo: Option<UndoItem>,
     /// What finds the students to put into the teams, and those to sort into tiers.
     picking: Finder,
     ranking: Finder,
-    /// Settings text inputs for spreadsheet URL, optional external alias CSV path, and
-    /// in-app custom nickname registration (`aliases.csv`).
+    /// Text inputs for the `外部編成` tab (spreadsheet URL and 2D dictionary editor).
     sheet_url_input: Entity<TextInput>,
-    sheet_alias_input: Entity<TextInput>,
     alias_token_input: Entity<TextInput>,
     alias_target_input: Entity<TextInput>,
-    /// User-registered custom nicknames kept in `<data_dir>/aliases.csv`.
+    alias_filter_input: Entity<TextInput>,
+    /// Built-in default nickname entries (`data/default_aliases.csv` + SchaleDB auto prefixes).
+    default_aliases: Vec<sheet::CustomAlias>,
+    /// User-registered or overridden nicknames kept in `<data_dir>/aliases.csv`.
     custom_aliases: Vec<sheet::CustomAlias>,
-    /// Manual expand/collapse override for the custom nickname & external CSV fold (`None` = auto).
-    alias_section_open: Option<bool>,
+    /// Table row loaded into the top editor bar (`Custom` for Green rows, `Default` for Blue rows).
+    loaded_alias_row: Option<LoadedAliasRow>,
+    /// Whether the floating formal-name suggestion dropdown is currently open.
+    alias_suggest_open: bool,
+    /// Active filter segment on the 2D nickname dictionary table (`すべて` | `追加（緑）` | `既定（青）`).
+    alias_table_filter: AliasTableFilter,
     /// Replaceable opener for local folders/files (`open_with_system` panics in `TestAppContext`).
     system_opener: fn(&std::path::Path, &mut App),
-    /// Last spreadsheet import summary, live syncing state, queued resync toast, and latest sync failure.
+    /// Last spreadsheet import summary, live syncing state, generation counter, queued resync toast, and latest failure.
     sheet_report: Option<SheetSyncReport>,
     sheet_syncing: bool,
+    sheet_sync_gen: u64,
     pending_alias_resync: Option<String>,
     sheet_error: Option<String>,
     /// SQLite-backed deduction context (prior ranking, timed battles, known players, memos/links).
@@ -556,6 +579,7 @@ impl Rio {
         .detach();
         let (picking, ranking) = (Finder::new(cx), Finder::new(cx));
         let told = Told::new(cx);
+        let mut settings = settings;
         let initial_url = settings.sheet_url.as_deref().unwrap_or("");
         let sheet_url_input = cx
             .new(|cx| TextInput::new("Google スプレッドシートまたは CSV の URL", initial_url, cx));
@@ -570,26 +594,7 @@ impl Rio {
             },
         )
         .detach();
-        let initial_alias = settings.sheet_alias_csv.as_deref().unwrap_or("");
-        let sheet_alias_input = cx.new(|cx| {
-            TextInput::new(
-                "「ファイルを選ぶ…」または CSV ファイルのパス",
-                initial_alias,
-                cx,
-            )
-        });
-        cx.subscribe(&sheet_alias_input, |_, _, _: &text_input::Changed, cx| {
-            cx.notify();
-        })
-        .detach();
-        cx.subscribe(
-            &sheet_alias_input,
-            |this, _, _: &text_input::Submitted, cx| {
-                this.save_sheet_alias(cx);
-            },
-        )
-        .detach();
-        let alias_token_input = cx.new(|cx| TextInput::new("略称（例: クロコ）", "", cx));
+        let alias_token_input = cx.new(|cx| TextInput::new("例: 水おじ", "", cx));
         cx.subscribe(&alias_token_input, |_, _, _: &text_input::Changed, cx| {
             cx.notify();
         })
@@ -600,15 +605,18 @@ impl Rio {
             |this, _, _: &text_input::Submitted, window, cx| {
                 let alias = this.alias_token_input.read(cx).text().to_owned();
                 let target = this.alias_target_input.read(cx).text().to_owned();
-                if sheet::validate_alias_draft(
+                let orig = this.editing_custom_alias().map(str::to_owned);
+                if sheet::validate_alias_edit(
                     &alias,
                     &target,
+                    orig.as_deref(),
                     crate::cached_students(),
+                    &this.default_aliases,
                     &this.custom_aliases,
                 )
                 .is_ok()
                 {
-                    this.add_custom_alias(cx);
+                    this.save_alias_draft(cx);
                 } else {
                     this.alias_target_input.focus_handle(cx).focus(window, cx);
                     cx.notify();
@@ -617,20 +625,76 @@ impl Rio {
         )
         .detach();
         let alias_target_input =
-            cx.new(|cx| TextInput::new("生徒名で検索（例: シロコ、臨戦）", "", cx));
-        cx.subscribe(&alias_target_input, |_, _, _: &text_input::Changed, cx| {
-            cx.notify();
-        })
-        .detach();
+            cx.new(|cx| TextInput::new("例: ホシノ、水着（入力で候補表示）", "", cx));
         cx.subscribe(
             &alias_target_input,
-            |this, _, _: &text_input::Submitted, cx| {
-                this.add_custom_alias(cx);
+            |this, _, _: &text_input::Changed, cx| {
+                this.alias_suggest_open =
+                    !this.alias_target_input.read(cx).text().trim().is_empty();
+                cx.notify();
             },
         )
         .detach();
-        let custom_aliases =
-            sheet::load_custom_aliases(&core.places.aliases_csv(), crate::cached_students());
+        cx.subscribe_in(
+            &alias_target_input,
+            window,
+            |this, _, _: &text_input::Submitted, window, cx| {
+                let alias = this.alias_token_input.read(cx).text().to_owned();
+                let target = this.alias_target_input.read(cx).text().to_owned();
+                let orig = this.editing_custom_alias().map(str::to_owned);
+                let students = crate::cached_students();
+                if sheet::validate_alias_edit(
+                    &alias,
+                    &target,
+                    orig.as_deref(),
+                    students,
+                    &this.default_aliases,
+                    &this.custom_aliases,
+                )
+                .is_ok()
+                {
+                    this.save_alias_draft(cx);
+                    return;
+                }
+                let suggestions = sheet::suggest_alias_targets(&target, students, 2);
+                if suggestions.len() == 1 {
+                    let label = sheet::student_display_label(suggestions[0]);
+                    this.pick_alias_target_student(&label, window, cx);
+                }
+            },
+        )
+        .detach();
+        let alias_filter_input = cx.new(|cx| TextInput::new("略称・生徒名で検索", "", cx));
+        cx.subscribe(
+            &alias_filter_input,
+            |this, _, _: &text_input::Changed, cx| {
+                this.alias_table_scroll
+                    .scroll_to_item(0, gpui::ScrollStrategy::Top);
+                cx.notify();
+            },
+        )
+        .detach();
+        let students = crate::cached_students();
+        let default_aliases = sheet::default_alias_entries(students);
+        let mut custom_aliases = sheet::load_custom_aliases(&core.places.aliases_csv(), students);
+        // One-way migration: absorb any legacy `settings.sheet_alias_csv` file into `<data_dir>/aliases.csv`
+        // and clear `sheet_alias_csv` from `settings.json` so deleted rows never resurrect.
+        if let Some(ext_path) = settings.sheet_alias_csv.take() {
+            let trimmed = ext_path.trim();
+            if !trimmed.is_empty()
+                && let Ok(ext_text) = std::fs::read_to_string(trimmed)
+                && sheet::import_alias_csv_into_custom(
+                    &ext_text,
+                    students,
+                    &default_aliases,
+                    &mut custom_aliases,
+                )
+                .1 > 0
+            {
+                let _ = sheet::save_custom_aliases(&core.places.aliases_csv(), &custom_aliases);
+            }
+            let _ = settings.save(&core.places.settings);
+        }
         let sheet_report = core.sheet_sync().ok().flatten();
         let deduction_note_input =
             cx.new(|cx| TextInput::new("短いメモ（例: 夕方アクティブ・D2マリナ多め）", "", cx));
@@ -658,6 +722,7 @@ impl Rio {
             tab: Tab::Match,
             history_sub: HistorySub::Records,
             sub: Sub::Add,
+            external_sub: ExternalSub::Import,
             settings_open: false,
             root_focus: cx.focus_handle(),
             names: Rc::new(names),
@@ -667,6 +732,8 @@ impl Rio {
             content: ScrollHandle::new(),
             defense_scroll: ScrollHandle::new(),
             ranking_scroll: ScrollHandle::new(),
+            external_import_scroll: ScrollHandle::new(),
+            alias_table_scroll: gpui::UniformListScrollHandle::new(),
             menu: None,
             not_kept: None,
             defense_battles: Rc::default(),
@@ -682,14 +749,18 @@ impl Rio {
             picking,
             ranking,
             sheet_url_input,
-            sheet_alias_input,
             alias_token_input,
             alias_target_input,
+            alias_filter_input,
+            default_aliases,
             custom_aliases,
-            alias_section_open: None,
+            loaded_alias_row: None,
+            alias_suggest_open: false,
+            alias_table_filter: AliasTableFilter::All,
             system_opener: |path, cx| cx.open_with_system(path),
             sheet_report,
             sheet_syncing: false,
+            sheet_sync_gen: 0,
             pending_alias_resync: None,
             sheet_error: None,
             deduction,
@@ -997,9 +1068,6 @@ impl Rio {
             .child(glyph(Glyph::Menu, px(20.), settings_icon_color))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.settings_open = !this.settings_open;
-                if !this.settings_open {
-                    this.alias_section_open = None;
-                }
                 cx.notify();
             }));
         div()
@@ -1031,14 +1099,13 @@ impl Rio {
     fn open_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         if self.tab != tab {
             self.deduction_editor = None;
-        }
-        if self.settings_open {
-            self.alias_section_open = None;
+            self.alias_suggest_open = false;
         }
         (self.tab, self.settings_open) = (tab, false);
         match tab {
             Tab::Match => self.reload_deduction(cx),
             Tab::Register => self.open_sub(self.sub, cx),
+            Tab::External => {}
             Tab::History if self.history_sub == HistorySub::Defense => self.reload_defense(cx),
             Tab::History if self.history_sub == HistorySub::Ranking => {
                 self.reload_ranking(cx);
@@ -1531,7 +1598,13 @@ impl Rio {
 
     /// The page that shows.
     fn page(&self) -> Page {
-        (self.tab, self.history_sub, self.sub, self.settings_open)
+        (
+            self.tab,
+            self.history_sub,
+            self.sub,
+            self.external_sub,
+            self.settings_open,
+        )
     }
 
     /// The field itself, to give the keys to and to paste into.
@@ -1542,9 +1615,9 @@ impl Rio {
             Field::Wins => &self.told.wins,
             Field::Page => &self.told.url,
             Field::SheetUrl => &self.sheet_url_input,
-            Field::SheetAliasCsv => &self.sheet_alias_input,
             Field::AliasToken => &self.alias_token_input,
             Field::AliasTarget => &self.alias_target_input,
+            Field::AliasFilter => &self.alias_filter_input,
             Field::DeductionNote => &self.deduction_note_input,
         }
     }
@@ -1792,370 +1865,9 @@ impl Rio {
         matches!(self.update, Some(UpdateState::Available { .. }))
     }
 
-    /// Whether the custom nickname & external CSV fold is expanded.
-    fn is_alias_section_open(&self) -> bool {
-        self.alias_section_open.unwrap_or_else(|| {
-            !self.custom_aliases.is_empty()
-                || self.settings.sheet_alias_csv.is_some()
-                || self
-                    .sheet_report
-                    .as_ref()
-                    .is_some_and(|r| !r.unresolved.is_empty())
-        })
-    }
-
-    /// Toggles the custom nickname & external CSV fold in settings.
-    fn toggle_alias_section(&mut self, cx: &mut Context<Self>) {
-        self.alias_section_open = Some(!self.is_alias_section_open());
-        cx.notify();
-    }
-
-    /// Pre-fills an unresolved spreadsheet token into the nickname field and focuses the
-    /// student target field so the user can map it in one step.
-    fn pick_unresolved_alias(&mut self, token: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.alias_section_open = Some(true);
-        self.alias_token_input
-            .update(cx, |input, cx| input.set_text(token, cx));
-        self.alias_target_input.focus_handle(cx).focus(window, cx);
-        cx.notify();
-    }
-
-    /// Fills the student target field from a clicked student suggestion chip.
-    fn pick_alias_target_student(
-        &mut self,
-        canonical_key: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.alias_target_input
-            .update(cx, |input, cx| input.set_text(canonical_key, cx));
-        self.alias_target_input.focus_handle(cx).focus(window, cx);
-        cx.notify();
-    }
-
-    /// Adds or updates a custom nickname in Rio's local `aliases.csv` and immediately
-    /// re-imports the configured spreadsheet if present.
-    fn add_custom_alias(&mut self, cx: &mut Context<Self>) {
-        let alias = self.alias_token_input.read(cx).text().trim().to_owned();
-        let target = self.alias_target_input.read(cx).text().trim().to_owned();
-        let Ok(student) = sheet::validate_alias_draft(
-            &alias,
-            &target,
-            crate::cached_students(),
-            &self.custom_aliases,
-        ) else {
-            return;
-        };
-        sheet::upsert_custom_alias(&mut self.custom_aliases, &alias, student);
-        if let Err(error) =
-            sheet::save_custom_aliases(&self.core.places.aliases_csv(), &self.custom_aliases)
-        {
-            self.sheet_error = Some(error);
-            cx.notify();
-            return;
-        }
-        self.alias_token_input
-            .update(cx, |input, cx| input.set_text("", cx));
-        self.alias_target_input
-            .update(cx, |input, cx| input.set_text("", cx));
-        self.alias_section_open = Some(true);
-        let fallback = format!("略称「{alias}」を保存しました");
-        let synced_msg = format!("略称「{alias}」を追加して反映しました");
-        self.resync_after_alias_change(&fallback, &synced_msg, cx);
-    }
-
-    /// Deletes a custom nickname from Rio's local `aliases.csv` and immediately re-imports
-    /// the configured spreadsheet if present.
-    fn delete_custom_alias(&mut self, alias: &str, cx: &mut Context<Self>) {
-        if !sheet::remove_custom_alias(&mut self.custom_aliases, alias) {
-            return;
-        }
-        if let Err(error) =
-            sheet::save_custom_aliases(&self.core.places.aliases_csv(), &self.custom_aliases)
-        {
-            self.sheet_error = Some(error);
-            cx.notify();
-            return;
-        }
-        let fallback = format!("略称「{alias}」を削除しました");
-        let synced_msg = format!("略称「{alias}」を削除して反映しました");
-        self.resync_after_alias_change(&fallback, &synced_msg, cx);
-    }
-
-    /// Opens the native file chooser to pick an external UTF-8 CSV dictionary (`正式名,略称`),
-    /// then saves and immediately re-imports.
-    fn browse_sheet_alias_csv(&mut self, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: None,
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = receiver.await else {
-                return;
-            };
-            let Some(chosen) = paths.into_iter().next() else {
-                return;
-            };
-            let chosen_str = chosen.to_string_lossy().into_owned();
-            let _ = this.update(cx, |this, cx| {
-                this.alias_section_open = Some(true);
-                this.sheet_alias_input
-                    .update(cx, |input, cx| input.set_text(&chosen_str, cx));
-                this.save_sheet_alias(cx);
-            });
-        })
-        .detach();
-    }
-
-    /// Saves the external alias CSV path typed in settings and immediately re-imports the
-    /// configured spreadsheet when a URL is active.
-    fn save_sheet_alias(&mut self, cx: &mut Context<Self>) {
-        let typed = self.sheet_alias_input.read(cx).text().trim().to_owned();
-        if !typed.is_empty() {
-            let mut probe = sheet::StudentResolver::from_students(crate::cached_students());
-            if let Err(error) = probe.apply_alias_file(std::path::Path::new(&typed)) {
-                self.sheet_error = Some(error);
-                cx.notify();
-                return;
-            }
-        }
-        self.sheet_error = None;
-        self.settings.sheet_alias_csv = (!typed.is_empty()).then_some(typed);
-        self.keep_settings();
-        if self.settings.sheet_alias_csv.is_some() {
-            self.resync_after_alias_change(
-                "外部の辞書 CSV を設定しました",
-                "外部の辞書 CSV をスプレッドシートへ反映しました",
-                cx,
-            );
-        } else {
-            self.resync_after_alias_change(
-                "外部の辞書 CSV の指定をクリアしました",
-                "外部の辞書 CSV の解除を反映しました",
-                cx,
-            );
-        }
-    }
-
-    /// Re-runs spreadsheet import if a valid URL is configured (using the in-memory CSV cache
-    /// when available, or queueing behind an in-flight download), or shows `saved_toast` directly.
-    fn resync_after_alias_change(
-        &mut self,
-        saved_toast: &str,
-        synced_toast: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let valid_url = self
-            .settings
-            .sheet_url
-            .clone()
-            .filter(|url| sheet::export_url(url).is_ok());
-        let Some(url) = valid_url else {
-            self.notify_toast(Some(saved_toast), Some(TOAST_STAYS), cx);
-            return;
-        };
-        if self.sheet_syncing {
-            self.pending_alias_resync = Some(synced_toast.to_owned());
-            cx.notify();
-            return;
-        }
-        if let Some(outcome) = self
-            .core
-            .reimport_cached_sheet(&url, self.settings.sheet_alias_csv.as_deref())
-        {
-            match outcome {
-                Ok(report) => {
-                    self.sheet_error = None;
-                    if !report.unresolved.is_empty() {
-                        self.alias_section_open = Some(true);
-                    }
-                    self.sheet_report = Some(report.clone());
-                    let message = format!("{synced_toast}（保存 {}件）", report.total);
-                    self.notify_toast(Some(&message), Some(TOAST_STAYS), cx);
-                }
-                Err(error) => {
-                    self.sheet_error = Some(error);
-                    cx.notify();
-                }
-            }
-            return;
-        }
-        self.sync_sheet_with_toast(false, Some(synced_toast.to_owned()), cx);
-    }
-
-    /// Restores the default spreadsheet URL in settings.
-    fn reset_sheet_url(&mut self, cx: &mut Context<Self>) {
-        self.sheet_url_input
-            .update(cx, |input, cx| input.set_text(sheet::DEFAULT_URL, cx));
-        self.settings.sheet_url = Some(sheet::DEFAULT_URL.to_owned());
-        self.sheet_error = None;
-        self.keep_settings();
-        self.notify_toast(
-            Some("スプレッドシートの URL を既定に戻しました"),
-            Some(TOAST_STAYS),
-            cx,
-        );
-    }
-
-    /// Clears the spreadsheet URL and removes imported spreadsheet reference data.
-    fn clear_sheet_url(&mut self, cx: &mut Context<Self>) {
-        self.sheet_url_input
-            .update(cx, |input, cx| input.set_text("", cx));
-        self.settings.sheet_url = None;
-        self.sheet_report = None;
-        self.sheet_error = None;
-        self.keep_settings();
-        match self.core.clear_sheet_data() {
-            Ok(()) => self.notify_toast(
-                Some("スプレッドシートの設定と参考データをクリアしました"),
-                Some(TOAST_STAYS),
-                cx,
-            ),
-            Err(error) => {
-                self.sheet_error = Some(error);
-                cx.notify();
-            }
-        }
-    }
-
-    /// Clears the optional external alias CSV path and immediately re-imports if a URL is set.
-    fn clear_sheet_alias(&mut self, cx: &mut Context<Self>) {
-        self.sheet_alias_input
-            .update(cx, |input, cx| input.set_text("", cx));
-        self.sheet_error = None;
-        self.settings.sheet_alias_csv = None;
-        self.keep_settings();
-        self.resync_after_alias_change(
-            "外部の辞書 CSV の指定をクリアしました",
-            "外部の辞書 CSV の解除を反映しました",
-            cx,
-        );
-    }
-
-    /// Updates how `統計 = FALSE` spreadsheet rows are treated and refreshes live counsel.
-    fn set_sheet_bias(&mut self, policy: SheetBiasPolicy, cx: &mut Context<Self>) {
-        self.settings.sheet_bias = policy;
-        self.keep_settings();
-        self.not_kept = self.core.set_sheet_bias(policy).err();
-        cx.notify();
-    }
-
-    /// Starts an asynchronous spreadsheet fetch and import without blocking the UI thread.
-    fn sync_sheet(&mut self, manual: bool, cx: &mut Context<Self>) {
-        self.sync_sheet_with_toast(manual, None, cx);
-    }
-
-    fn sync_sheet_with_toast(
-        &mut self,
-        manual: bool,
-        custom_done_toast: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.sheet_syncing {
-            return;
-        }
-        if manual {
-            let typed_url = self.sheet_url_input.read(cx).text().trim().to_owned();
-            if typed_url.is_empty() {
-                self.sheet_error = Some("スプレッドシートの URL が空です。".to_owned());
-                cx.notify();
-                return;
-            }
-            if let Err(error) = sheet::export_url(&typed_url) {
-                self.sheet_error = Some(error);
-                cx.notify();
-                return;
-            }
-            self.settings.sheet_url = Some(typed_url);
-            self.keep_settings();
-        }
-        let Some(url) = self.settings.sheet_url.clone() else {
-            return;
-        };
-        let alias_path = self.settings.sheet_alias_csv.clone();
-        self.sheet_syncing = true;
-        self.sheet_error = None;
-        if manual || custom_done_toast.is_some() {
-            self.notify_toast(Some("スプレッドシートを更新しています…"), None, cx);
-        } else {
-            cx.notify();
-        }
-        let fetch = self.sheet_fetcher.fetch;
-        let core = Arc::clone(&self.core);
-        let done = cx.background_executor().spawn(async move {
-            let csv = fetch(&url)?;
-            core.import_sheet_csv(&url, &csv, alias_path.as_deref())
-        });
-        cx.spawn(async move |this, cx| {
-            let outcome = done.await;
-            let _ = this.update(cx, |this, cx| {
-                this.sheet_syncing = false;
-                match outcome {
-                    Ok(report) => {
-                        this.sheet_error = None;
-                        if !report.unresolved.is_empty() {
-                            this.alias_section_open = Some(true);
-                        }
-                        this.sheet_report = Some(report.clone());
-                        if let Some(custom) = custom_done_toast {
-                            let message = format!("{custom}（保存 {}件）", report.total);
-                            this.notify_toast(Some(&message), Some(TOAST_STAYS), cx);
-                        } else if manual {
-                            let message = format!(
-                                "スプレッドシートを更新しました（保存 {}件・新規 {}件）",
-                                report.total, report.imported
-                            );
-                            this.notify_toast(Some(&message), Some(TOAST_STAYS), cx);
-                        }
-                    }
-                    Err(error) => {
-                        if manual || custom_done_toast.is_some() {
-                            this.notify_toast(None, None, cx);
-                        }
-                        this.sheet_error = Some(error);
-                    }
-                }
-                if let Some(queued) = this.pending_alias_resync.take() {
-                    this.resync_after_alias_change(&queued, &queued, cx);
-                    return;
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Triggers a startup background sync when a spreadsheet URL is configured and either
-    /// has never been synced, changed URL, or exceeded `AUTO_SYNC_INTERVAL_SECS`.
-    pub(crate) fn maybe_auto_sync(&mut self, cx: &mut Context<Self>) {
-        let Some(url) = self.settings.sheet_url.as_deref() else {
-            return;
-        };
-        let needs_sync = match &self.sheet_report {
-            None => true,
-            Some(report) => {
-                report.source_url != url
-                    || watch::clock().saturating_sub(report.synced_at_epoch)
-                        >= sheet::AUTO_SYNC_INTERVAL_SECS
-            }
-        };
-        if needs_sync {
-            self.sync_sheet(false, cx);
-        }
-    }
-
-    /// The settings, in the tabs' place: the update first (as in Aoi), the theme, the
-    /// external reference spreadsheet (with built-in nickname notice, `taikoi2t` attribution,
-    /// and progressive-disclosure custom nickname / external CSV controls), and where the
-    /// records are kept.
-    fn settings_page(
-        &mut self,
-        theme: &Theme,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// The settings, in the tabs' place: the update first (as in Aoi), the theme, and where
+    /// the records are kept.
+    fn settings_page(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let update = div()
             .flex()
             .flex_wrap()
@@ -2181,531 +1893,6 @@ impl Rio {
             }))
         });
 
-        let input_box = |id: &'static str, asked: Field, input: &Entity<TextInput>| {
-            let focused = input.focus_handle(cx).is_focused(window);
-            div()
-                .id(id)
-                .debug_selector(move || id.to_owned())
-                .role(gpui::Role::TextInput)
-                .aria_label(asked.name())
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                        this.asks_field(asked, event.position, window, cx);
-                    }),
-                )
-                .h(px(32.))
-                .px(SP_2)
-                .border_1()
-                .border_color(if focused { theme.accent } else { theme.border })
-                .rounded(RADIUS_SM)
-                .bg(theme.surface)
-                .text_size(FS_SM)
-                .child(input.clone())
-        };
-        let caption = |label: &'static str| {
-            div()
-                .text_size(FS_CAPTION)
-                .text_color(theme.muted)
-                .mb(SP_1)
-                .child(text(label))
-        };
-
-        let taikoi2t_tip = format!("{}\n押すとブラウザで開きます。", sheet::TAIKOI2T_URL);
-        let sheet_intro = div()
-            .flex()
-            .flex_col()
-            .gap(SP_1)
-            .mb(SP_3)
-            .child(widgets::quiet(
-                theme,
-                "公開スプレッドシートの対戦結果を取り込み、「対戦」タブの参考候補に使います。「バネル」「水シロコ」「防ホシノ」などの一般的な略称は内蔵データで自動変換するため、事前設定や辞書ファイルの用意は不要です。",
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .text_size(FS_CAPTION)
-                    .text_color(theme.muted)
-                    .child(text("略称の規則と CSV 辞書の形式は "))
-                    .child(
-                        div()
-                            .id("sheet-taikoi2t-link")
-                            .debug_selector(|| "sheet-taikoi2t-link".to_owned())
-                            .role(gpui::Role::Link)
-                            .aria_label("d371ed/taikoi2t（GitHub リポジトリ）")
-                            .tab_index(0)
-                            .text_color(theme.muted)
-                            .underline()
-                            .cursor_pointer()
-                            .tooltip(widgets::tooltip(taikoi2t_tip))
-                            .on_click(|_, _, cx| cx.open_url(sheet::TAIKOI2T_URL))
-                            .child(text("d371ed/taikoi2t")),
-                    )
-                    .child(text(" の設計を参考にしています。")),
-            );
-
-        let typed_url = self.sheet_url_input.read(cx).text().trim().to_owned();
-        let sync_blocked = if self.sheet_syncing {
-            Some("スプレッドシートを取得しています。")
-        } else if typed_url.is_empty() {
-            Some("スプレッドシートの URL を入力すると更新できます。")
-        } else if sheet::export_url(&typed_url).is_err() {
-            Some("URL は http:// か https:// で始まる有効なアドレスを入れます。")
-        } else {
-            None
-        };
-        let sync_label = if self.sheet_syncing {
-            "更新中…"
-        } else {
-            "今すぐ更新"
-        };
-        // Keep Primary unique on the page: if an app update banner offers `更新して再起動`,
-        // `sheet-sync` drops to Secondary so two Primary buttons never compete.
-        let sync_primary = sync_blocked.is_none() && !self.update_has_primary();
-        let sync_button = widgets::outlined_button(theme, "sheet-sync", sync_label, sync_primary)
-            .when_some(sync_blocked, |button, why| {
-                button
-                    .tab_stop(false)
-                    .aria_description(why)
-                    .tooltip(widgets::tooltip(why))
-                    .text_color(theme.muted)
-                    .cursor_default()
-            })
-            .when(sync_blocked.is_none(), |button| {
-                button.on_click(cx.listener(|this, _, _, cx| this.sync_sheet(true, cx)))
-            });
-        let sheet_buttons = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(SP_2)
-            .mt(SP_2)
-            .mb(SP_2)
-            .child(sync_button)
-            .child(
-                widgets::outlined_button(theme, "sheet-default", "既定に戻す", false)
-                    .on_click(cx.listener(|this, _, _, cx| this.reset_sheet_url(cx))),
-            )
-            .child(
-                widgets::outlined_button(theme, "sheet-clear", "クリア", false)
-                    .on_click(cx.listener(|this, _, _, cx| this.clear_sheet_url(cx))),
-            );
-
-        let sheet_status = self
-            .sheet_syncing
-            .then(|| widgets::quiet(theme, "スプレッドシートを取得しています…").mb(SP_2));
-        let sheet_error = self
-            .sheet_error
-            .clone()
-            .map(|error| widgets::error(theme, "sheet-error", error));
-        let sheet_summary = self.sheet_report.clone().map(|report| {
-            let summary =
-                widgets::quiet(theme, view::sheet_summary(&report)).font_features(theme::tabular());
-            let unresolved = (!report.unresolved.is_empty()).then(|| {
-                let shown: Vec<&str> = report
-                    .unresolved
-                    .iter()
-                    .take(30)
-                    .map(String::as_str)
-                    .collect();
-                let mut line = format!(
-                    "未解決の表記（{}種）: {}",
-                    report.unresolved.len(),
-                    shown.join("、")
-                );
-                if report.unresolved.len() > 30 {
-                    line.push_str(&format!(" …ほか {}種", report.unresolved.len() - 30));
-                }
-                let chips = report
-                    .unresolved
-                    .iter()
-                    .take(20)
-                    .cloned()
-                    .enumerate()
-                    .map(|(idx, token)| {
-                        let label = format!("+ {token}");
-                        compact_button(
-                            theme,
-                            &format!("unresolved-chip-{idx}"),
-                            format!("unresolved-chip:{idx}"),
-                            &label,
-                            false,
-                        )
-                        .tooltip(widgets::tooltip(
-                            "押すと下の「略称」欄に入ります。対応する生徒を選んで「追加」すると反映されます。",
-                        ))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.pick_unresolved_alias(&token, window, cx);
-                        }))
-                    });
-                div()
-                    .mt(SP_1)
-                    .flex()
-                    .flex_col()
-                    .gap(SP_1)
-                    .child(
-                        div()
-                            .text_size(FS_CAPTION)
-                            .text_color(theme.muted)
-                            .child(text(line)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(SP_1)
-                            .children(chips),
-                    )
-            });
-            div()
-                .id("sheet-report")
-                .debug_selector(|| "sheet-report".to_owned())
-                .mb(SP_3)
-                .child(summary)
-                .children(unresolved)
-        });
-
-        let bias_choices = SheetBiasPolicy::ALL.into_iter().map(|(policy, label)| {
-            widgets::choice(
-                theme,
-                &format!("sheet-bias-{}", policy.to_u8()),
-                label,
-                self.settings.sheet_bias == policy,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| this.set_sheet_bias(policy, cx)))
-        });
-
-        let alias_open = self.is_alias_section_open();
-        let toggle_label = if alias_open {
-            "▾ 略称の追加・外部 CSV 設定"
-        } else {
-            "▸ 略称の追加・外部 CSV 設定"
-        };
-        let alias_count_badge = (!self.custom_aliases.is_empty()
-            || self.settings.sheet_alias_csv.is_some())
-        .then(|| {
-            let mut parts = Vec::new();
-            if !self.custom_aliases.is_empty() {
-                parts.push(format!("追加 {}件", self.custom_aliases.len()));
-            }
-            if self.settings.sheet_alias_csv.is_some() {
-                parts.push("外部CSV設定済み".to_owned());
-            }
-            div()
-                .text_size(FS_CAPTION)
-                .text_color(theme.muted)
-                .font_features(theme::tabular())
-                .child(text(parts.join("・")))
-        });
-        let hover_wash = theme.wash_base;
-        let focus_ring = theme.muted;
-        let alias_toggle = div()
-            .id("sheet-alias-toggle")
-            .debug_selector(|| "sheet-alias-toggle".to_owned())
-            .role(gpui::Role::Button)
-            .aria_label("略称の追加・外部 CSV 設定")
-            .aria_toggled(if alias_open {
-                gpui::Toggled::True
-            } else {
-                gpui::Toggled::False
-            })
-            .tab_index(0)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(SP_2)
-            .px(SP_2)
-            .py(SP_1)
-            .mb(if alias_open { SP_2 } else { SP_3 })
-            .border_1()
-            .border_color(theme.border)
-            .rounded(RADIUS_SM)
-            .text_size(FS_SM)
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_wash))
-            .focus_visible(move |s| s.border_color(focus_ring))
-            .child(text(toggle_label))
-            .children(alias_count_badge)
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_alias_section(cx)));
-
-        let alias_panel = alias_open.then(|| {
-            let typed_token = self.alias_token_input.read(cx).text().to_owned();
-            let typed_target = self.alias_target_input.read(cx).text().to_owned();
-            let draft_check = sheet::validate_alias_draft(
-                &typed_token,
-                &typed_target,
-                crate::cached_students(),
-                &self.custom_aliases,
-            );
-            let add_blocked = draft_check.err();
-            let add_btn = widgets::outlined_button(theme, "alias-add", "追加", false)
-                .when_some(add_blocked, |btn, why| {
-                    btn.tab_stop(false)
-                        .aria_description(why)
-                        .tooltip(widgets::tooltip(why))
-                        .text_color(theme.muted)
-                        .cursor_default()
-                })
-                .when(add_blocked.is_none(), |btn| {
-                    btn.on_click(cx.listener(|this, _, _, cx| this.add_custom_alias(cx)))
-                });
-
-            let add_row = div()
-                .flex()
-                .items_center()
-                .gap(SP_2)
-                .child(
-                    input_box(
-                        "alias-token-input",
-                        Field::AliasToken,
-                        &self.alias_token_input,
-                    )
-                    .w(px(136.))
-                    .flex_none(),
-                )
-                .child(text("→").text_size(FS_SM).text_color(theme.muted))
-                .child(
-                    input_box(
-                        "alias-target-input",
-                        Field::AliasTarget,
-                        &self.alias_target_input,
-                    )
-                    .flex_1()
-                    .min_w(px(140.)),
-                )
-                .child(add_btn);
-
-            let target_check = sheet::validate_alias_draft(
-                "仮",
-                &typed_target,
-                crate::cached_students(),
-                &self.custom_aliases,
-            );
-            let suggestions = if typed_target.trim().is_empty() {
-                Vec::new()
-            } else {
-                sheet::suggest_alias_targets(&typed_target, crate::cached_students(), 6)
-            };
-            let target_feedback = (!typed_target.trim().is_empty()).then(|| {
-                let status_line = match (&target_check, suggestions.is_empty()) {
-                    (Ok(student), _) => div()
-                        .text_size(FS_CAPTION)
-                        .text_color(theme.ok)
-                        .child(text(format!(
-                            "対象生徒: {}",
-                            sheet::student_display_label(student)
-                        ))),
-                    (Err(_), false) => div()
-                        .text_size(FS_CAPTION)
-                        .text_color(theme.muted)
-                        .child(text("候補を押すと生徒名を入力できます:")),
-                    (Err(reason), true) => div()
-                        .text_size(FS_CAPTION)
-                        .text_color(theme.muted)
-                        .child(text(*reason)),
-                };
-                let chips = (!suggestions.is_empty()
-                    && (target_check.is_err() || suggestions.len() > 1))
-                    .then(|| {
-                        let items = suggestions.into_iter().map(|student| {
-                            let id = student.id;
-                            let label = sheet::student_display_label(student);
-                            let key = sheet::canonical_student_key(student);
-                            let selector = format!("alias-suggest:{id}");
-                            div()
-                                .id(SharedString::from(format!("alias-suggest-{id}")))
-                                .debug_selector(move || selector.clone())
-                                .role(gpui::Role::Button)
-                                .aria_label(label.clone())
-                                .tab_index(0)
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .gap(SP_1)
-                                .px(SP_2)
-                                .py(px(2.))
-                                .border_1()
-                                .border_color(theme.border)
-                                .rounded(RADIUS_SM)
-                                .bg(theme.surface)
-                                .text_size(FS_CAPTION)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hover_wash))
-                                .focus_visible(move |s| s.border_color(focus_ring))
-                                .child(
-                                    div()
-                                        .size(px(18.))
-                                        .rounded(px(3.))
-                                        .overflow_hidden()
-                                        .child(icons::student(id, px(18.))),
-                                )
-                                .child(text(label))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.pick_alias_target_student(&key, window, cx);
-                                }))
-                        });
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(SP_1)
-                            .children(items)
-                    });
-                div()
-                    .mt(SP_1)
-                    .flex()
-                    .flex_col()
-                    .gap(SP_1)
-                    .child(status_line)
-                    .children(chips)
-            });
-
-            let saved_list = (!self.custom_aliases.is_empty()).then(|| {
-                let rows =
-                    self.custom_aliases
-                        .iter()
-                        .cloned()
-                        .enumerate()
-                        .map(|(idx, entry)| {
-                            let alias_to_del = entry.alias.clone();
-                            let row_sel = format!("custom-alias:{idx}");
-                            div()
-                                .id(SharedString::from(format!("custom-alias-{idx}")))
-                                .debug_selector(move || row_sel.clone())
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(SP_2)
-                                .py(SP_1)
-                                .border_b_1()
-                                .border_color(theme.border)
-                                .text_size(FS_SM)
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .items_center()
-                                        .gap(SP_2)
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .size(px(22.))
-                                                .rounded(px(4.))
-                                                .overflow_hidden()
-                                                .border_1()
-                                                .border_color(theme.border)
-                                                .child(icons::student(entry.student_id, px(22.))),
-                                        )
-                                        .child(
-                                            text(entry.alias)
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .whitespace_nowrap(),
-                                        )
-                                        .child(text("→").text_color(theme.muted))
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_color(theme.muted)
-                                                .child(text(entry.student_label)),
-                                        ),
-                                )
-                                .child(
-                                    compact_button(
-                                        theme,
-                                        &format!("custom-alias-del-{idx}"),
-                                        format!("custom-alias-del:{idx}"),
-                                        "削除",
-                                        false,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.delete_custom_alias(&alias_to_del, cx);
-                                        },
-                                    )),
-                                )
-                        });
-                div()
-                    .id("custom-alias-list")
-                    .debug_selector(|| "custom-alias-list".to_owned())
-                    .mt(SP_2)
-                    .flex()
-                    .flex_col()
-                    .children(rows)
-            });
-
-            let external_csv_buttons = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(SP_2)
-                .mt(SP_2)
-                .child(
-                    widgets::outlined_button(theme, "sheet-alias-browse", "ファイルを選ぶ…", false)
-                        .on_click(cx.listener(|this, _, _, cx| this.browse_sheet_alias_csv(cx))),
-                )
-                .child(
-                    widgets::outlined_button(theme, "sheet-alias-save", "反映", false)
-                        .on_click(cx.listener(|this, _, _, cx| this.save_sheet_alias(cx))),
-                )
-                .child(
-                    widgets::outlined_button(theme, "sheet-alias-clear", "クリア", false)
-                        .on_click(cx.listener(|this, _, _, cx| this.clear_sheet_alias(cx))),
-                );
-
-            div()
-                .id("sheet-alias-panel")
-                .debug_selector(|| "sheet-alias-panel".to_owned())
-                .ml(SP_1)
-                .pl(SP_3)
-                .mb(SP_3)
-                .border_l_2()
-                .border_color(theme.border)
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .text_size(FS_SM)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .mb(px(2.))
-                        .child(text("独自の略称を追加")),
-                )
-                .child(caption(
-                    "内蔵データに無い呼び名を登録します（アプリ内に保存され、外部ツール無しで動作します）",
-                ))
-                .child(add_row)
-                .children(target_feedback)
-                .children(saved_list)
-                .child(
-                    div()
-                        .mt(SP_3)
-                        .pt(SP_3)
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .text_size(FS_SM)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .mb(px(2.))
-                                .child(text("外部の辞書 CSV ファイルを併用（任意）")),
-                        )
-                        .child(caption(
-                            "お手元に taikoi2t 形式（正式名,略称）の UTF-8 CSV がある場合のみ指定します",
-                        ))
-                        .child(input_box(
-                            "sheet-alias-csv",
-                            Field::SheetAliasCsv,
-                            &self.sheet_alias_input,
-                        ))
-                        .child(external_csv_buttons),
-                )
-        });
-
         let data_dir = self.core.places.data_dir();
         let records = self.core.places.database.display().to_string();
         scroll("settings", &self.content)
@@ -2714,33 +1901,6 @@ impl Rio {
             .child(update)
             .child(group(theme, "テーマ", None))
             .child(div().flex().flex_wrap().gap(SP_1).mb(SP_4).children(themes))
-            .child(group(theme, "参考スプレッドシート", None))
-            .child(sheet_intro)
-            .child(caption(
-                "スプレッドシートの URL（Google スプレッドシートまたは CSV）",
-            ))
-            .child(input_box(
-                "sheet-url",
-                Field::SheetUrl,
-                &self.sheet_url_input,
-            ))
-            .child(sheet_buttons)
-            .children(sheet_status)
-            .children(sheet_error)
-            .children(sheet_summary)
-            .child(alias_toggle)
-            .children(alias_panel)
-            .child(caption(
-                "勝ち報告のみの参考データ（シートの「統計」オフ）の扱い",
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(SP_1)
-                    .mb(SP_4)
-                    .children(bias_choices),
-            )
             .child(group(theme, "記録の保存先", None))
             .child(
                 div()
@@ -3337,15 +2497,16 @@ impl Render for Rio {
         let not_kept =
             (self.not_kept.clone()).map(|message| widgets::error(&theme, "keep-error", message));
         let content = if self.settings_open {
-            self.settings_page(&theme, window, cx)
+            self.settings_page(&theme, cx)
         } else {
             match self.tab {
                 Tab::Match => self.match_tab(&theme, window, cx),
                 Tab::History => self.history_tab(&theme, window, cx),
                 Tab::Register => self.register_tab(&theme, window, cx),
+                Tab::External => self.external_tab(&theme, window, cx),
             }
         };
-        // The toast that tells a registration was taken away offers to put it back.
+        // The toast that tells a registration or custom alias was taken away offers to put it back.
         let undo = self.undo.is_some().then(|| {
             widgets::outlined_button(&theme, "undo", "元に戻す", false)
                 .on_click(cx.listener(|this, _, _, cx| this.put_back(cx)))
@@ -3357,11 +2518,24 @@ impl Render for Rio {
             .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &FocusPrev, window, cx| window.focus_prev(cx)))
             .on_action(cx.listener(|this, _: &Escape, _, cx| {
-                // The menu first (it lies over the page), then the deduction editor, then settings.
-                if this.menu.take().is_none() && this.deduction_editor.take().is_none() {
-                    this.settings_open = false;
-                    this.alias_section_open = None;
+                // Menu first, then deduction editor, then open alias autocomplete, then loaded alias row, then settings.
+                if this.menu.take().is_some() || this.deduction_editor.take().is_some() {
+                    cx.notify();
+                    return;
                 }
+                if this.alias_suggest_open {
+                    this.alias_suggest_open = false;
+                    cx.notify();
+                    return;
+                }
+                if this.loaded_alias_row.is_some()
+                    && !this.settings_open
+                    && this.tab == Tab::External
+                {
+                    this.cancel_alias_edit(cx);
+                    return;
+                }
+                this.settings_open = false;
                 cx.notify();
             }))
             .relative()

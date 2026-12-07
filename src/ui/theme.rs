@@ -93,6 +93,10 @@ pub struct Theme {
     pub danger_subtle: Hsla,
     pub ok: Hsla,
     pub wash_base: Hsla,
+    /// Subtle blue background for built-in default rows in the 2D nickname dictionary table.
+    pub alias_default_bg: Hsla,
+    /// Subtle green background for user-added/overridden rows in the 2D nickname dictionary table.
+    pub alias_added_bg: Hsla,
 }
 
 impl Global for Theme {}
@@ -112,6 +116,8 @@ impl Theme {
             danger_subtle: rgb(0x003a_1a1a).into(),
             ok: rgb(0x006f_cf8a).into(),
             wash_base: rgb(0x0023_2323).into(),
+            alias_default_bg: rgb(0x0018_2638).into(),
+            alias_added_bg: rgb(0x0017_2b20).into(),
         }
     }
 
@@ -129,6 +135,8 @@ impl Theme {
             danger_subtle: rgb(0x00f9_e9e4).into(),
             ok: rgb(0x001d_6b35).into(),
             wash_base: rgb(0x00f6_efe0).into(),
+            alias_default_bg: rgb(0x00ea_f2fb).into(),
+            alias_added_bg: rgb(0x00e8_f5ec).into(),
         }
     }
 

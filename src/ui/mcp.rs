@@ -36,7 +36,7 @@ use crate::{
     watch::{Choice, Opponent, Status},
 };
 
-use super::{HistorySub, Rio, Sub, Tab, theme::Theme};
+use super::{ExternalSub, HistorySub, Rio, Sub, Tab, theme::Theme};
 
 /// Default timeout for waiting on a GPUI UI thread response. Kept below `http_mcp`'s
 /// 5-second socket I/O timeout so callers always receive a structured JSON-RPC response.
@@ -72,6 +72,7 @@ pub struct NavigateArgs {
     pub tab: Option<Tab>,
     pub sub_tab: Option<Sub>,
     pub history_sub_tab: Option<HistorySub>,
+    pub external_sub_tab: Option<ExternalSub>,
     pub settings_open: Option<bool>,
     pub search: Option<String>,
     pub search_target: Option<SearchTarget>,
@@ -288,6 +289,7 @@ fn parse_tab(raw: &str) -> Option<Tab> {
         "match" => Some(Tab::Match),
         "history" => Some(Tab::History),
         "register" => Some(Tab::Register),
+        "external" => Some(Tab::External),
         _ => None,
     }
 }
@@ -306,6 +308,14 @@ fn parse_history_sub(raw: &str) -> Option<HistorySub> {
         "records" => Some(HistorySub::Records),
         "defense" => Some(HistorySub::Defense),
         "ranking" => Some(HistorySub::Ranking),
+        _ => None,
+    }
+}
+
+fn parse_external_sub(raw: &str) -> Option<ExternalSub> {
+    match raw {
+        "import" => Some(ExternalSub::Import),
+        "dictionary" => Some(ExternalSub::Dictionary),
         _ => None,
     }
 }
@@ -444,13 +454,13 @@ fn parse_navigate_args(args: &Map<String, Value>) -> Result<NavigateArgs, Valida
         Some(Value::String(s)) => Some(parse_tab(s).ok_or_else(|| {
             ValidationError::new(
                 "invalid_tab",
-                "tab は \"match\" / \"history\" / \"register\" のいずれかを指定してください",
+                "tab は \"match\" / \"history\" / \"register\" / \"external\" のいずれかを指定してください",
             )
         })?),
         Some(_) => {
             return Err(ValidationError::new(
                 "invalid_tab",
-                "tab は文字列（\"match\" / \"history\" / \"register\"）で指定してください",
+                "tab は文字列（\"match\" / \"history\" / \"register\" / \"external\"）で指定してください",
             ));
         }
     };
@@ -504,10 +514,39 @@ fn parse_navigate_args(args: &Map<String, Value>) -> Result<NavigateArgs, Valida
             "history_sub_tab は \"history\" タブでのみ指定できます",
         ));
     }
-    if sub_tab.is_some() && history_sub_tab.is_some() {
+
+    let external_sub_tab = match args.get("external_sub_tab") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(parse_external_sub(s).ok_or_else(|| {
+            ValidationError::new(
+                "invalid_external_sub_tab",
+                "external_sub_tab は \"import\" / \"dictionary\" のいずれかを指定してください",
+            )
+        })?),
+        Some(_) => {
+            return Err(ValidationError::new(
+                "invalid_external_sub_tab",
+                "external_sub_tab は文字列（\"import\" / \"dictionary\"）で指定してください",
+            ));
+        }
+    };
+
+    if let (Some(tab), Some(_)) = (tab, external_sub_tab)
+        && tab != Tab::External
+    {
         return Err(ValidationError::new(
             "invalid_arguments",
-            "sub_tab と history_sub_tab は同時に指定できません",
+            "external_sub_tab は \"external\" タブでのみ指定できます",
+        ));
+    }
+
+    let sub_count = usize::from(sub_tab.is_some())
+        + usize::from(history_sub_tab.is_some())
+        + usize::from(external_sub_tab.is_some());
+    if sub_count > 1 {
+        return Err(ValidationError::new(
+            "invalid_arguments",
+            "sub_tab / history_sub_tab / external_sub_tab は同時に指定できません",
         ));
     }
 
@@ -552,12 +591,13 @@ fn parse_navigate_args(args: &Map<String, Value>) -> Result<NavigateArgs, Valida
     if tab.is_none()
         && sub_tab.is_none()
         && history_sub_tab.is_none()
+        && external_sub_tab.is_none()
         && settings_open.is_none()
         && search.is_none()
     {
         return Err(ValidationError::new(
             "invalid_arguments",
-            "tab / sub_tab / history_sub_tab / settings_open / search のいずれか 1 つ以上を指定してください",
+            "tab / sub_tab / history_sub_tab / external_sub_tab / settings_open / search のいずれか 1 つ以上を指定してください",
         ));
     }
 
@@ -565,6 +605,7 @@ fn parse_navigate_args(args: &Map<String, Value>) -> Result<NavigateArgs, Valida
         tab,
         sub_tab,
         history_sub_tab,
+        external_sub_tab,
         settings_open,
         search,
         search_target,
@@ -940,12 +981,14 @@ impl Rio {
                     HistorySub::Ranking => "history.ranking".to_owned(),
                 },
                 Tab::Register => format!("register.{}", self.sub.id()),
+                Tab::External => format!("external.{}", self.external_sub.id()),
             }
         };
         json!({
             "tab": self.tab.id(),
             "sub_tab": self.sub.id(),
             "history_sub_tab": self.history_sub.id(),
+            "external_sub_tab": self.external_sub.id(),
             "settings_open": self.settings_open,
             "active_view": active_view,
         })
@@ -1084,10 +1127,19 @@ impl Rio {
             self.history_sub = hsub;
             switched_page = true;
         }
+        if let Some(esub) = args.external_sub_tab {
+            self.tab = Tab::External;
+            self.external_sub = esub;
+            switched_page = true;
+        }
         if let Some(open) = args.settings_open {
             self.settings_open = open;
             switched_page = true;
-        } else if args.tab.is_some() || args.sub_tab.is_some() || args.history_sub_tab.is_some() {
+        } else if args.tab.is_some()
+            || args.sub_tab.is_some()
+            || args.history_sub_tab.is_some()
+            || args.external_sub_tab.is_some()
+        {
             self.settings_open = false;
         }
 
@@ -1633,7 +1685,7 @@ impl ToolProvider for UiTools {
                     "properties": {
                         "tab": {
                             "type": "string",
-                            "enum": ["match", "history", "register"],
+                            "enum": ["match", "history", "register", "external"],
                             "description": "切り替えるタブ",
                         },
                         "sub_tab": {
@@ -1645,6 +1697,11 @@ impl ToolProvider for UiTools {
                             "type": "string",
                             "enum": ["records", "defense", "ranking"],
                             "description": "履歴タブ内のサブタブ（指定時は自動的に history タブを開く）",
+                        },
+                        "external_sub_tab": {
+                            "type": "string",
+                            "enum": ["import", "dictionary"],
+                            "description": "外部編成タブ内のサブタブ（指定時は自動的に external タブを開く）",
                         },
                         "settings_open": {
                             "type": "boolean",

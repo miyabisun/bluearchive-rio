@@ -26,6 +26,13 @@ pub const DEFAULT_URL: &str = "https://docs.google.com/spreadsheets/d/1viqIQlDYs
 /// design were referenced.
 pub const TAIKOI2T_URL: &str = "https://github.com/d371ed/taikoi2t";
 
+/// Rio's built-in default nickname dictionary CSV (`正式名,略称`), authored from SchaleDB and
+/// standard Blue Archive PvP player nicknames (such as `クロコ`).
+pub const DEFAULT_ALIASES_CSV: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/data/default_aliases.csv"
+));
+
 /// Maximum CSV download size accepted (16 MiB).
 const MAX_CSV_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -293,7 +300,7 @@ impl StudentResolver {
                     insert_auto(format!("{costume}{base}"), student.id);
                     let short = match costume {
                         "バニーガール" => Some("バニー"),
-                        "チアリーダー" => Some("チア"),
+                        "応援団" | "チアリーダー" => Some("チア"),
                         "キャンプ" => Some("キャン"),
                         "ライディング" => Some("ライ"),
                         _ => None,
@@ -345,7 +352,9 @@ impl StudentResolver {
             }
         }
 
-        Self { aliases, squads }
+        let mut resolver = Self { aliases, squads };
+        resolver.apply_alias_csv(DEFAULT_ALIASES_CSV);
+        resolver
     }
 
     /// Loads additional or overriding `正式名,略称` entries from CSV text.
@@ -379,12 +388,8 @@ impl StudentResolver {
 
     /// Loads additional or overriding `正式名,略称` entries from a local CSV file.
     pub fn apply_alias_file(&mut self, path: &Path) -> Result<(), String> {
-        let text = std::fs::read_to_string(path).map_err(|e| {
-            format!(
-                "外部の辞書 CSV を読めませんでした ({}): {e}（「外部の辞書 CSV」を選び直すか「クリア」を押してください）",
-                path.display()
-            )
-        })?;
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("略称辞書 CSV を読めませんでした ({}): {e}", path.display()))?;
         self.apply_alias_csv(&text);
         Ok(())
     }
@@ -564,13 +569,346 @@ pub fn remove_custom_alias(entries: &mut Vec<CustomAlias>, alias: &str) -> bool 
     entries.len() < before
 }
 
+/// Origin of a row in Rio's merged 2D nickname dictionary table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AliasRowKind {
+    /// Built-in default row from `data/default_aliases.csv` (rendered on a Blue background).
+    Default,
+    /// User-added row in `<data_dir>/aliases.csv` (rendered on a Green background).
+    Added,
+    /// User row in `<data_dir>/aliases.csv` overriding a default alias (rendered on a Green background).
+    Override,
+}
+
+impl AliasRowKind {
+    /// Short badge label shown in the first column of the 2D dictionary table.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "既定",
+            Self::Added => "追加",
+            Self::Override => "上書き",
+        }
+    }
+
+    /// Whether this row belongs to the user's custom dictionary (`aliases.csv`).
+    pub fn is_custom(self) -> bool {
+        matches!(self, Self::Added | Self::Override)
+    }
+}
+
+/// Filter mode for the 2D nickname dictionary table.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AliasTableFilter {
+    #[default]
+    All,
+    Added,
+    Default,
+}
+
+/// What saving the current row draft in the 2D dictionary editor will perform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AliasEditAction {
+    /// Appends a new user row (`追加`).
+    Add,
+    /// Updates an existing user row (`更新`).
+    Update,
+    /// Overrides a built-in default row with a different target student (`上書き`).
+    OverrideDefault,
+}
+
+impl AliasEditAction {
+    pub fn button_label(self) -> &'static str {
+        match self {
+            Self::Add => "追加",
+            Self::Update => "更新",
+            Self::OverrideDefault => "上書き",
+        }
+    }
+}
+
+/// One row of the merged 2D nickname dictionary table shown in the `外部編成` tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergedAliasRow {
+    pub alias: String,
+    pub student_id: i64,
+    pub student_label: String,
+    pub canonical_target: String,
+    pub kind: AliasRowKind,
+}
+
+/// Returns Rio's built-in default nickname entries (`data/default_aliases.csv` plus any
+/// unambiguous 1-character prefix for newly added costumed students in `students`).
+pub fn default_alias_entries(students: &[Student]) -> Vec<CustomAlias> {
+    let mut entries = parse_custom_aliases(DEFAULT_ALIASES_CSV, students);
+    let mut known_aliases: HashSet<String> = entries.iter().map(|e| e.alias.clone()).collect();
+
+    let mut by_formal: HashMap<&str, usize> = HashMap::new();
+    for s in students {
+        *by_formal.entry(s.name.as_str()).or_default() += 1;
+    }
+    let mut short_cands: HashMap<String, Option<&Student>> = HashMap::new();
+    for s in students {
+        if by_formal.get(s.name.as_str()) == Some(&1)
+            && let Some((base, costume)) = split_costume(&s.name)
+            && let Some(prefix) = costume.chars().next()
+        {
+            let key = format!("{prefix}{base}");
+            if !by_formal.contains_key(key.as_str()) {
+                short_cands
+                    .entry(key)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(s));
+            }
+        }
+    }
+    let mut extra: Vec<CustomAlias> = short_cands
+        .into_iter()
+        .filter_map(|(alias, student)| {
+            let s = student?;
+            (!known_aliases.contains(&alias)).then(|| {
+                known_aliases.insert(alias.clone());
+                CustomAlias::of(s, &alias)
+            })
+        })
+        .collect();
+    extra.sort_by(|a, b| {
+        a.student_label
+            .cmp(&b.student_label)
+            .then_with(|| a.alias.cmp(&b.alias))
+    });
+    entries.extend(extra);
+    entries
+}
+
+/// Merges built-in default rows (Blue) and user custom rows (Green) into a single 2D table,
+/// placing user rows first (most recently added/edited at the top) and deduplicating by `alias`.
+pub fn merge_alias_table(defaults: &[CustomAlias], custom: &[CustomAlias]) -> Vec<MergedAliasRow> {
+    let default_by_alias: HashMap<&str, i64> = defaults
+        .iter()
+        .map(|e| (e.alias.as_str(), e.student_id))
+        .collect();
+    let mut seen_aliases: HashSet<&str> = HashSet::with_capacity(custom.len());
+    let mut rows = Vec::with_capacity(defaults.len() + custom.len());
+
+    for entry in custom.iter().rev() {
+        seen_aliases.insert(entry.alias.as_str());
+        let kind = match default_by_alias.get(entry.alias.as_str()) {
+            Some(&def_id) if def_id != entry.student_id => AliasRowKind::Override,
+            _ => AliasRowKind::Added,
+        };
+        rows.push(MergedAliasRow {
+            alias: entry.alias.clone(),
+            student_id: entry.student_id,
+            student_label: entry.student_label.clone(),
+            canonical_target: entry.canonical_target.clone(),
+            kind,
+        });
+    }
+
+    for entry in defaults {
+        if seen_aliases.contains(entry.alias.as_str()) {
+            continue;
+        }
+        rows.push(MergedAliasRow {
+            alias: entry.alias.clone(),
+            student_id: entry.student_id,
+            student_label: entry.student_label.clone(),
+            canonical_target: entry.canonical_target.clone(),
+            kind: AliasRowKind::Default,
+        });
+    }
+    rows
+}
+
+/// Filters `rows` by `AliasTableFilter` and an optional search `query` (matching nickname,
+/// formal student name, disambiguated label, or reading in hiragana/katakana).
+pub fn filter_alias_rows<'a>(
+    rows: &'a [MergedAliasRow],
+    filter: AliasTableFilter,
+    query: &str,
+    students: &[Student],
+) -> Vec<&'a MergedAliasRow> {
+    let tokens: Vec<String> = trim_cell(query)
+        .split(|c: char| c.is_whitespace() || c == '\u{3000}')
+        .map(fold_alias_search)
+        .filter(|t| !t.is_empty())
+        .collect();
+    let readings: HashMap<i64, String> = if tokens.is_empty() {
+        HashMap::new()
+    } else {
+        students
+            .iter()
+            .map(|s| {
+                (
+                    s.id,
+                    fold_alias_search(s.reading.as_deref().unwrap_or_default()),
+                )
+            })
+            .collect()
+    };
+
+    rows.iter()
+        .filter(|row| match filter {
+            AliasTableFilter::All => true,
+            AliasTableFilter::Added => row.kind.is_custom(),
+            AliasTableFilter::Default => row.kind == AliasRowKind::Default,
+        })
+        .filter(|row| {
+            if tokens.is_empty() {
+                return true;
+            }
+            let reading = readings
+                .get(&row.student_id)
+                .map(String::as_str)
+                .unwrap_or("");
+            let combined = format!(
+                "{} {} {} {}",
+                fold_alias_search(&row.alias),
+                fold_alias_search(&row.student_label),
+                fold_alias_search(&row.canonical_target),
+                reading
+            );
+            tokens.iter().all(|tok| combined.contains(tok.as_str()))
+        })
+        .collect()
+}
+
+/// Validates a 2D table row draft (`alias_raw`, `target_raw`) for adding, updating an existing
+/// custom row (`editing_original`), or overriding a built-in default row.
+pub fn validate_alias_edit<'a>(
+    alias_raw: &str,
+    target_raw: &str,
+    editing_original: Option<&str>,
+    students: &'a [Student],
+    defaults: &[CustomAlias],
+    custom: &[CustomAlias],
+) -> Result<(&'a Student, AliasEditAction), &'static str> {
+    let student = validate_alias_draft(alias_raw, target_raw, students, custom)?;
+    let alias = trim_cell(alias_raw);
+    let alias_norm = alias.replace('(', "（").replace(')', "）");
+    let orig = editing_original.map(trim_cell).filter(|s| !s.is_empty());
+
+    // Guard against registering any student's formal name as an alias (either redundant self-alias
+    // or swapped input columns that would corrupt formal student names during sheet import).
+    let matches_own_formal =
+        alias_norm == student.name || alias_norm == student_display_label(student);
+    if matches_own_formal {
+        return Err("正式名称そのものは自動で認識されるため、略称として登録する必要はありません。");
+    }
+    if students.iter().any(|s| {
+        s.id != student.id && (s.name == alias_norm || student_display_label(s) == alias_norm)
+    }) {
+        return Err(
+            "別の生徒の正式名称は略称にできません（入力欄の左右が逆になっていないか確認してください）。",
+        );
+    }
+
+    let builtin = StudentResolver::from_students(students);
+    let builtin_resolved = builtin.resolve(alias);
+
+    if let Some(orig_alias) = orig {
+        if alias == orig_alias {
+            if custom
+                .iter()
+                .any(|e| e.alias == orig_alias && e.student_id == student.id)
+            {
+                return Err("変更がありません。略称または生徒を変更してください。");
+            }
+            return Ok((student, AliasEditAction::Update));
+        }
+        if custom.iter().any(|e| e.alias == alias) {
+            return Err("その略称はすでに追加されています。表の「編集」から変更してください。");
+        }
+        if builtin_resolved == Some(student.id) {
+            return Err("その表記はすでに既定の辞書で自動変換されるため、登録不要です。");
+        }
+        return Ok((student, AliasEditAction::Update));
+    }
+
+    if custom.iter().any(|e| e.alias == alias) {
+        return Err("その略称はすでに追加されています。表の「編集」から変更してください。");
+    }
+    if let Some(def) = defaults.iter().find(|e| e.alias == alias) {
+        if def.student_id == student.id {
+            return Err("その略称はすでに既定の辞書（青背景の行）に登録されています。");
+        }
+        return Ok((student, AliasEditAction::OverrideDefault));
+    }
+    if let Some(builtin_id) = builtin_resolved {
+        if builtin_id == student.id {
+            return Err("その表記はすでに既定の辞書で自動変換されるため、登録不要です。");
+        }
+        return Ok((student, AliasEditAction::OverrideDefault));
+    }
+    Ok((student, AliasEditAction::Add))
+}
+
+/// Applies an add or rename-aware update to `custom`, placing updated/added items at the end
+/// so `merge_alias_table` displays them at the top of the Green section.
+pub fn apply_alias_edit(
+    entries: &mut Vec<CustomAlias>,
+    editing_original: Option<&str>,
+    alias: &str,
+    student: &Student,
+) {
+    if let Some(orig) = editing_original.map(trim_cell).filter(|s| !s.is_empty()) {
+        entries.retain(|e| e.alias != orig);
+    }
+    let trimmed = trim_cell(alias);
+    if trimmed.is_empty() {
+        return;
+    }
+    entries.retain(|e| e.alias != trimmed);
+    entries.push(CustomAlias::of(student, trimmed));
+}
+
+/// Imports external `正式名,略称` CSV rows into `custom`, skipping rows already identical to
+/// `defaults` or `custom`. Returns `(valid_rows_parsed, newly_added_or_updated)`.
+pub fn import_alias_csv_into_custom(
+    csv_text: &str,
+    students: &[Student],
+    defaults: &[CustomAlias],
+    custom: &mut Vec<CustomAlias>,
+) -> (usize, usize) {
+    let parsed = parse_custom_aliases(csv_text, students);
+    let valid_count = parsed.len();
+    let default_map: HashMap<&str, i64> = defaults
+        .iter()
+        .map(|e| (e.alias.as_str(), e.student_id))
+        .collect();
+    let by_id: HashMap<i64, &Student> = students.iter().map(|s| (s.id, s)).collect();
+    let mut changed = 0usize;
+
+    for item in parsed {
+        let Some(&student) = by_id.get(&item.student_id) else {
+            continue;
+        };
+        let existing_custom = custom.iter().find(|e| e.alias == item.alias);
+        if let Some(cur) = existing_custom {
+            if cur.student_id == item.student_id {
+                continue;
+            }
+            apply_alias_edit(custom, None, &item.alias, student);
+            changed += 1;
+            continue;
+        }
+        if default_map.get(item.alias.as_str()) == Some(&item.student_id) {
+            continue;
+        }
+        apply_alias_edit(custom, None, &item.alias, student);
+        changed += 1;
+    }
+    (valid_count, changed)
+}
+
 /// Validates an in-app custom alias draft, returning the resolved `Student` or a human-readable
-/// explanation for why the `追加` button is disabled.
+/// explanation for why the `追加` button is disabled. Resolves `target_raw` strictly against
+/// built-in `StudentResolver::from_students` so user aliases can never poison formal-name lookup.
 pub fn validate_alias_draft<'a>(
     alias_raw: &str,
     target_raw: &str,
     students: &'a [Student],
-    custom: &[CustomAlias],
+    _custom: &[CustomAlias],
 ) -> Result<&'a Student, &'static str> {
     let alias = trim_cell(alias_raw);
     let target = trim_cell(target_raw);
@@ -584,23 +922,20 @@ pub fn validate_alias_draft<'a>(
         return Err("「#」で始まる文字列はコメント扱いのため略称にできません。");
     }
     if target.is_empty() {
-        return Err("対応する生徒名を入力するか、下の候補から選んでください。");
+        return Err("対応する生徒名を入力するか、候補から選んでください。");
     }
     let normalized = target.replace('(', "（").replace(')', "）");
     if normalized == "ホシノ（臨戦）" || target == "臨ホシノ" {
         return Err(
-            "「ホシノ（臨戦）」は 2 種類あるため、「防ホシノ」または「攻ホシノ」を選んでください。",
+            "「ホシノ（臨戦）」は 2 種類あるため、「ホシノ（臨戦・防御）」または「ホシノ（臨戦・攻撃）」を選んでください。",
         );
     }
     if normalized == "シュン（水着）" {
         return Err(
-            "「シュン（水着）」は 2 種類あるため、「水シュン」または「水シュエリン」を選んでください。",
+            "「シュン（水着）」は 2 種類あるため、「シュン（水着・通常）」または「シュン（水着・水シュエリン）」を選んでください。",
         );
     }
-    let mut resolver = StudentResolver::from_students(students);
-    for item in custom {
-        resolver.aliases.insert(item.alias.clone(), item.student_id);
-    }
+    let resolver = StudentResolver::from_students(students);
     let resolved_id = target
         .parse::<i64>()
         .ok()
@@ -624,7 +959,7 @@ fn fold_alias_search(text: &str) -> String {
                 )
         })
         .map(|c| match c {
-            'ぁ'..='ん' => char::from_u32(u32::from(c) + 0x60).unwrap_or(c),
+            'ぁ'..='ゖ' => char::from_u32(u32::from(c) + 0x60).unwrap_or(c),
             _ => c.to_ascii_lowercase(),
         })
         .collect()
@@ -1083,7 +1418,7 @@ mod tests {
         assert!(validate_alias_draft("", "シロコ＊テラー", students, &[]).is_err());
         assert!(validate_alias_draft("クロコ", "", students, &[]).is_err());
         let ambig = validate_alias_draft("臨ホシ", "ホシノ（臨戦）", students, &[]).unwrap_err();
-        assert!(ambig.contains("防ホシノ") && ambig.contains("攻ホシノ"));
+        assert!(ambig.contains("ホシノ（臨戦・防御）") && ambig.contains("ホシノ（臨戦・攻撃）"));
 
         // Valid target resolves by formal name, disambiguated style label, or existing nickname.
         let terror = validate_alias_draft("クロコ", "シロコ＊テラー", students, &[]).unwrap();
@@ -1146,7 +1481,9 @@ mod tests {
     #[test]
     fn external_alias_csv_adds_and_overrides_entries() {
         let mut r = resolver();
-        assert_eq!(r.resolve("クロコ"), None);
+        // `クロコ` is now built into `data/default_aliases.csv` out of the box!
+        assert_eq!(r.resolve("クロコ"), Some(10100));
+        assert_eq!(r.resolve("水おじ"), None);
         let csv = "\u{feff}正式名,略称\n\
                    シロコ＊テラー,クロコ\n\
                    防ホシノ,タンクホシノ\n\
@@ -1161,6 +1498,112 @@ mod tests {
         assert_eq!(r.resolve("水おじ"), Some(10045));
         // Explicit override takes precedence over built-in auto alias
         assert_eq!(r.resolve("水シロコ"), Some(20016));
+    }
+
+    #[test]
+    fn merged_alias_table_distinguishes_default_added_and_override_rows_and_filters() {
+        let students = crate::cached_students();
+        let defaults = default_alias_entries(students);
+        assert!(
+            defaults
+                .iter()
+                .any(|e| e.alias == "クロコ" && e.student_id == 10100),
+            "default_aliases.csv must contain クロコ -> シロコ＊テラー"
+        );
+        assert!(
+            defaults
+                .iter()
+                .any(|e| e.alias == "バネル" && e.student_id == 10026)
+        );
+
+        // Adding a duplicate of an existing default row is rejected, while overriding to a
+        // different student produces `OverrideDefault`.
+        assert!(
+            validate_alias_edit("クロコ", "シロコ＊テラー", None, students, &defaults, &[])
+                .is_err()
+        );
+        let (iroha, act) =
+            validate_alias_edit("水シロコ", "イロハ", None, students, &defaults, &[]).unwrap();
+        assert_eq!(iroha.id, 20016);
+        assert_eq!(act, AliasEditAction::OverrideDefault);
+
+        let (mizu_hoshino, add_act) =
+            validate_alias_edit("水おじ", "ホシノ（水着）", None, students, &defaults, &[])
+                .unwrap();
+        assert_eq!(add_act, AliasEditAction::Add);
+
+        let mut custom = Vec::new();
+        apply_alias_edit(&mut custom, None, "水シロコ", iroha);
+        apply_alias_edit(&mut custom, None, "水おじ", mizu_hoshino);
+
+        let merged = merge_alias_table(&defaults, &custom);
+        // Most recent custom row stands first (Green `Added`), followed by overridden row (Green `Override`),
+        // then non-overridden Blue `Default` rows, with zero duplicate `水シロコ`.
+        assert_eq!(merged[0].alias, "水おじ");
+        assert_eq!(merged[0].kind, AliasRowKind::Added);
+        assert_eq!(merged[1].alias, "水シロコ");
+        assert_eq!(merged[1].kind, AliasRowKind::Override);
+        assert_eq!(
+            merged.iter().filter(|r| r.alias == "水シロコ").count(),
+            1,
+            "overridden default alias must not appear twice"
+        );
+
+        let only_added = filter_alias_rows(&merged, AliasTableFilter::Added, "", students);
+        assert_eq!(only_added.len(), 2);
+        let only_default = filter_alias_rows(&merged, AliasTableFilter::Default, "", students);
+        assert_eq!(only_default.len(), defaults.len() - 1);
+
+        // Filtering by hiragana reading or nickname finds matching rows across both sections.
+        let kuroko_hits = filter_alias_rows(&merged, AliasTableFilter::All, "くろこ", students);
+        assert!(kuroko_hits.iter().any(|r| r.alias == "クロコ"));
+
+        // Renaming an existing custom row via `editing_original` replaces the old alias cleanly.
+        let (same_hoshino, upd_act) = validate_alias_edit(
+            "水着おじ",
+            "ホシノ（水着）",
+            Some("水おじ"),
+            students,
+            &defaults,
+            &custom,
+        )
+        .unwrap();
+        assert_eq!(upd_act, AliasEditAction::Update);
+        apply_alias_edit(&mut custom, Some("水おじ"), "水着おじ", same_hoshino);
+        assert!(!custom.iter().any(|e| e.alias == "水おじ"));
+        assert!(custom.iter().any(|e| e.alias == "水着おじ"));
+
+        // Self-aliases and swapped formal-name aliases are rejected cleanly.
+        assert!(validate_alias_edit("ホシノ", "ホシノ", None, students, &defaults, &[]).is_err());
+        assert!(
+            validate_alias_edit("イロハ", "ホシノ（水着）", None, students, &defaults, &[])
+                .is_err()
+        );
+        // `チアヒビキ` resolves automatically via `"応援団" => "チア"`.
+        assert_eq!(resolver().resolve("チアヒビキ"), Some(16010));
+
+        // Importing external CSV skips rows already matching `defaults` or `custom`, and returns `(valid, changed)`.
+        let (valid, imported) = import_alias_csv_into_custom(
+            "正式名,略称\nシロコ＊テラー,クロコ\nホシノ（水着）,水着おじ\nシュン（幼女）,シュエリン\n",
+            students,
+            &defaults,
+            &mut custom,
+        );
+        assert_eq!((valid, imported), (3, 1));
+        assert_eq!(
+            import_alias_csv_into_custom(
+                "水おじ,ホシノ（水着）\n",
+                students,
+                &defaults,
+                &mut custom
+            ),
+            (0, 0)
+        );
+        assert!(
+            custom
+                .iter()
+                .any(|e| e.alias == "シュエリン" && e.student_id == 10025)
+        );
     }
 
     #[test]

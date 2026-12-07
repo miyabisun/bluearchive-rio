@@ -1394,7 +1394,18 @@ fn a_rows_strikers_stand_before_its_specials_each_by_name(cx: &mut TestAppContex
 #[gpui::test]
 fn the_window_has_three_tabs_and_the_third_has_its_sub_tabs(cx: &mut TestAppContext) {
     let (_, _, vcx) = open(cx);
-    assert!(has(vcx, "tab:対戦") && has(vcx, "tab:履歴") && has(vcx, "tab:編成登録"));
+    assert!(
+        has(vcx, "tab:対戦")
+            && has(vcx, "tab:履歴")
+            && has(vcx, "tab:編成登録")
+            && has(vcx, "tab:外部編成")
+    );
+    let reg_tab = bounds(vcx, "tab:編成登録").expect("register tab");
+    let ext_tab = bounds(vcx, "tab:外部編成").expect("external tab");
+    assert!(
+        reg_tab.right() <= ext_tab.left() && reg_tab.top() == ext_tab.top(),
+        "外部編成 stands immediately to the right of 編成登録 on one header row"
+    );
     for gone in ["編成NG", "編成追加", "編成Tier"] {
         assert!(
             !has(vcx, &format!("tab:{gone}")),
@@ -1425,6 +1436,8 @@ fn the_window_has_three_tabs_and_the_third_has_its_sub_tabs(cx: &mut TestAppCont
     assert!(shows(vcx, "「追加」で登録した編成が、ここに並びます。"));
     assert_eq!(places(vcx), [add, edit, table]);
     // The sub-tab open stays open while another tab shows.
+    click(vcx, "tab:外部編成");
+    assert!(has(vcx, "sub:シート取り込み") && has(vcx, "sub:略称辞書"));
     click(vcx, "tab:履歴");
     assert!(!has(vcx, "sub:編集"));
     click(vcx, "tab:編成登録");
@@ -2526,8 +2539,13 @@ fn settings_sheet_sync_bias_policy_and_clear_work_offline(cx: &mut TestAppContex
         snapshot.opponent = Some(opp);
     });
 
+    // Settings (`☰`) holds only app-level controls (`アップデート`, `テーマ`, `記録の保存先`),
+    // while spreadsheet import lives in `tab:外部編成`.
     click(vcx, "settings-button");
-    assert!(shows(vcx, "参考スプレッドシート"));
+    assert!(!has(vcx, "sheet-url") && has(vcx, "open-data-dir"));
+
+    click(vcx, "tab:外部編成");
+    assert!(shows(vcx, "公開スプレッドシートの取り込み"));
     click(vcx, "sheet-sync");
     vcx.run_until_parked();
 
@@ -2540,11 +2558,8 @@ fn settings_sheet_sync_bias_policy_and_clear_work_offline(cx: &mut TestAppContex
     assert_eq!(counsel.likely[0].attacks.len(), 2);
 
     // Switching bias policy to Exclude hides the stats=FALSE row immediately and saves settings.
-    // (Unresolved tokens auto-expanded `sheet-alias-panel` above `bias_choices`, so scroll down.)
     rio.update_in(vcx, |this, _, cx| {
         this.notify_toast(None, None, cx);
-        this.content.set_offset(gpui::point(px(0.), px(-280.)));
-        cx.notify();
     });
     vcx.run_until_parked();
     click(vcx, "choice-sheet-bias-2");
@@ -2556,21 +2571,24 @@ fn settings_sheet_sync_bias_policy_and_clear_work_offline(cx: &mut TestAppContex
     assert_eq!(counsel.likely[0].attacks.len(), 1);
 
     // Clearing the sheet URL removes sheet rows and saves sheet_url: null.
-    rio.update_in(vcx, |this, _, cx| {
-        this.content.set_offset(gpui::point(px(0.), px(0.)));
-        cx.notify();
-    });
-    vcx.run_until_parked();
     click(vcx, "sheet-clear");
     assert_eq!(Settings::load(&core.places.settings).sheet_url, None);
     assert!(!has(vcx, "sheet-report"));
     assert!(core.snapshot().opponent.unwrap().counsel.likely.is_empty());
 
-    // Resetting restores the default URL.
+    // Resetting restores the default URL and immediately syncs so SQLite and UI report match.
     click(vcx, "sheet-default");
+    vcx.run_until_parked();
     assert_eq!(
         Settings::load(&core.places.settings).sheet_url.as_deref(),
         Some(crate::sheet::DEFAULT_URL)
+    );
+    assert!(has(vcx, "sheet-report"));
+    assert_eq!(
+        core.snapshot().opponent.unwrap().counsel.likely[0]
+            .attacks
+            .len(),
+        1
     );
 }
 
@@ -2589,9 +2607,10 @@ fn settings_alias_flow_resolves_unknown_nicknames_in_app_and_browses_external_cs
     fn mock_fetch_with_slang(_url: &str) -> Result<String, String> {
         FETCH_CALLS.fetch_add(1, Ordering::Relaxed);
         let header = "A1,A2,A3,A4,D1,D2,D3,D4,A勝利,A勝利,A1,A2,A3,A4,A5,A6,D1,D2,D3,D4,D5,D6,動画,備考,推定バージョン,(準備中),統計";
-        let row_slang = ",,,,,,,,✅,TRUE,クロコ,マリナ,ミカ,イオリ,イロハ,アコ,ユウカ,マリナ,トキ,イオリ,イロハ,ドミチル,,,,TRUE";
-        let row_ext = ",,,,,,,,✅,TRUE,水おじ,マリナ,ミカ,イオリ,イロハ,アコ,ユウカ,マリナ,トキ,イオリ,イロハ,ドミチル,,,,TRUE";
-        Ok([header, row_slang, row_ext].join("\n"))
+        // `クロコ` resolves out-of-the-box via `data/default_aliases.csv`; only `水おじ` is unknown!
+        let row_kuroko = ",,,,,,,,✅,TRUE,クロコ,マリナ,ミカ,イオリ,イロハ,アコ,ユウカ,マリナ,トキ,イオリ,イロハ,ドミチル,,,,TRUE";
+        let row_slang = ",,,,,,,,✅,TRUE,水おじ,マリナ,ミカ,イオリ,イロハ,アコ,ユウカ,マリナ,トキ,イオリ,イロハ,ドミチル,,,,TRUE";
+        Ok([header, row_kuroko, row_slang].join("\n"))
     }
 
     OPENED_DIR.store(0, Ordering::Relaxed);
@@ -2604,167 +2623,162 @@ fn settings_alias_flow_resolves_unknown_nicknames_in_app_and_browses_external_cs
         this.system_opener = record_opener;
     });
 
+    // 1. Settings (`☰`) keeps `open-data-dir`, while `外部編成` holds `d371ed/taikoi2t` attribution & 2D table.
     click(vcx, "settings-button");
-    // 1. Default state: attribution link is visible, advanced alias panel is collapsed, data-dir button works.
-    assert!(has(vcx, "sheet-taikoi2t-link") && shows(vcx, "d371ed/taikoi2t"));
-    assert!(
-        !has(vcx, "sheet-alias-panel"),
-        "alias panel stays collapsed when no unresolved tokens or custom aliases exist"
-    );
     click(vcx, "open-data-dir");
     assert_eq!(OPENED_DIR.load(Ordering::Relaxed), 1);
 
-    // 2. Manually opening and closing the fold must still auto-expand when a sync finds unresolved tokens.
-    click(vcx, "sheet-alias-toggle");
-    assert!(has(vcx, "sheet-alias-panel"));
-    click(vcx, "sheet-alias-toggle");
-    assert!(!has(vcx, "sheet-alias-panel"));
+    click(vcx, "tab:外部編成");
+    assert!(has(vcx, "sheet-taikoi2t-link") && shows(vcx, "d371ed/taikoi2t"));
 
+    // 2. Syncing sheet: `クロコ` is already resolved by default CSV (1 imported), leaving only `水おじ` unresolved!
     click(vcx, "sheet-sync");
     vcx.run_until_parked();
     assert_eq!(FETCH_CALLS.load(Ordering::Relaxed), 1);
-    assert!(shows(vcx, "未解決の表記（2種）: クロコ、水おじ"));
     assert!(
-        has(vcx, "sheet-alias-panel"),
-        "alias panel auto-expands whenever unresolved tokens appear, even after manual close"
+        shows(vcx, "未解決の表記（1種）: 水おじ"),
+        "クロコ must resolve out-of-the-box without user setup"
     );
-    assert!(has(vcx, "unresolved-chip:0") && has(vcx, "unresolved-chip:1"));
+    assert!(has(vcx, "unresolved-chip:0"));
 
-    // 3. Click `+ クロコ` chip -> pre-fills token; unmatched query shows exact reason without dangling colon;
-    // hiragana query `しろこてらー` (without `＊`) surfaces `alias-suggest:10100` -> `追加` re-imports from RAM cache!
+    // 3. Clicking `+ 水おじ` chip switches straight to `略称辞書` (2D table) with `水おじ` pre-filled!
     click(vcx, "unresolved-chip:0");
+    assert!(has(vcx, "alias-table-box") && has(vcx, "alias-row:0"));
+    assert!(shows(vcx, "クロコ") && shows(vcx, "既定"));
+    let table_top_initial = bounds(vcx, "alias-table-box")
+        .expect("initial table bounds")
+        .top();
+
+    // Unmatched query shows exact reason without a dangling colon; formal-name search surfaces
+    // floating suggestions WITHOUT shifting `alias-table-box` vertically (`DESIGN.md` L182)!
     let target_field = rio.read_with(vcx, |this, _| this.alias_target_input.clone());
     type_into(vcx, &target_field, "存在しない生徒名");
-    assert!(
-        !shows(vcx, "候補を押すと生徒名を入力できます:"),
-        "empty suggestion list must not show a dangling colon prompt"
-    );
+    assert!(!shows(vcx, "候補を押すと正式名称を入力できます:"));
     assert!(shows(
         vcx,
         "一致する生徒が見つかりません。正式名を入力するか検索語を変えてください。"
     ));
+    assert_eq!(
+        bounds(vcx, "alias-table-box").unwrap().top(),
+        table_top_initial,
+        "table_box must never shift vertically on validation messages"
+    );
 
     rio.update_in(vcx, |this, _, cx| {
         this.alias_target_input
             .update(cx, |input, cx| input.set_text("", cx));
     });
-    type_into(vcx, &target_field, "しろこてらー");
+    type_into(vcx, &target_field, "ほしの 水着");
     assert!(
-        has(vcx, "alias-suggest:10100"),
-        "hiragana query without full-width ＊ surfaces シロコ＊テラー chip"
+        has(vcx, "alias-suggest-popup") && has(vcx, "alias-suggest:10045"),
+        "hiragana + costume query opens floating suggestion popup with ホシノ（水着）"
     );
-    click(vcx, "alias-suggest:10100");
+    assert_eq!(
+        bounds(vcx, "alias-table-box").unwrap().top(),
+        table_top_initial,
+        "floating suggestion popup must not push table_box downward"
+    );
+    click(vcx, "alias-suggest:10045");
+    assert!(!has(vcx, "alias-suggest-popup"));
+    assert_eq!(
+        rio.read_with(vcx, |this, cx| this
+            .alias_target_input
+            .read(cx)
+            .text()
+            .to_owned()),
+        "ホシノ（水着）"
+    );
     click(vcx, "alias-add");
     vcx.run_until_parked();
 
-    assert_eq!(
-        FETCH_CALLS.load(Ordering::Relaxed),
-        1,
-        "alias addition re-imports from in-memory cached CSV without a second HTTP fetch"
-    );
+    // 4. Added Green row stands at `alias-row:0`, `aliases.csv` is saved, and cached sheet re-imports immediately!
+    assert_eq!(FETCH_CALLS.load(Ordering::Relaxed), 1);
     assert!(core.places.aliases_csv().exists());
-    assert!(has(vcx, "custom-alias:0"));
-    assert!(
-        shows(vcx, "未解決の表記（1種）: 水おじ"),
-        "adding custom alias automatically re-imports spreadsheet in 1 step"
-    );
-
-    // 4. Invalid external CSV path is rejected before saving to `settings.json`, and `sheet-sync`
-    // does not implicitly persist unapplied text from `sheet-alias-csv`.
-    let missing_csv = core.places.data_dir().join("does_not_exist.csv");
-    let ext_field = rio.read_with(vcx, |this, _| this.sheet_alias_input.clone());
-    type_into(vcx, &ext_field, missing_csv.to_str().unwrap());
-    rio.update_in(vcx, |this, _, cx| {
-        this.notify_toast(None, None, cx);
-        this.content.set_offset(gpui::point(px(0.), px(-240.)));
-        cx.notify();
-    });
-    vcx.run_until_parked();
-    click(vcx, "sheet-alias-save");
-    vcx.run_until_parked();
-    assert!(has(vcx, "sheet-error"));
-    assert_eq!(
-        Settings::load(&core.places.settings).sheet_alias_csv,
-        None,
-        "unreadable external CSV path must not be saved to settings.json"
-    );
-
-    rio.update_in(vcx, |this, _, cx| {
-        this.content.set_offset(gpui::point(px(0.), px(0.)));
-        cx.notify();
-    });
-    vcx.run_until_parked();
-    click(vcx, "sheet-sync");
-    vcx.run_until_parked();
-    assert_eq!(
-        Settings::load(&core.places.settings).sheet_alias_csv,
-        None,
-        "manual sheet sync must not implicitly save unapplied external CSV input"
-    );
-
-    // 5. Browse valid external CSV via native file chooser -> immediately saves and re-imports `水おじ`!
-    rio.update_in(vcx, |this, _, cx| {
-        this.notify_toast(None, None, cx);
-        this.content.set_offset(gpui::point(px(0.), px(-240.)));
-        cx.notify();
-    });
-    vcx.run_until_parked();
-
-    let ext_csv = core.places.data_dir().join("external_taikoi2t.csv");
-    std::fs::write(&ext_csv, "ホシノ（水着）,水おじ\n").unwrap();
-    click(vcx, "sheet-alias-browse");
-    let chosen_path = ext_csv.clone();
-    vcx.simulate_path_prompt_response(move |_| Some(vec![chosen_path]));
-    vcx.run_until_parked();
-
-    assert_eq!(
-        Settings::load(&core.places.settings)
-            .sheet_alias_csv
-            .as_deref(),
-        ext_csv.to_str()
-    );
     let report = core.sheet_sync().unwrap().unwrap();
     assert!(
         report.unresolved.is_empty() && report.total == 2,
-        "both in-app alias and external CSV applied automatically: {report:?}"
+        "adding Green row in 2D table immediately resolves 水おじ from RAM cache: {report:?}"
     );
+    assert!(shows(vcx, "水おじ") && shows(vcx, "追加"));
 
-    // 5. Minimum window width (528x670) fits the expanded alias panel without overflowing.
-    let (wide, tall) = super::WINDOW_LEAST;
-    vcx.simulate_resize(size(px(wide), px(tall)));
-    rio.update_in(vcx, |this, _, cx| {
-        this.notify_toast(None, None, cx);
-        this.content.set_offset(gpui::point(px(0.), px(-420.)));
-        cx.notify();
-    });
+    // 5. Editing both Green (`alias-row:0`) and Blue (`alias-row:1`) rows shows `やめる` + guidance,
+    // keeps `table_box` stationary, and cancels cleanly via `Escape`!
+    rio.update_in(vcx, |this, _, cx| this.notify_toast(None, None, cx));
     vcx.run_until_parked();
-    let panel = bounds(vcx, "sheet-alias-panel").expect("alias panel bounds");
+    click(vcx, "alias-row-edit:0");
+    assert!(has(vcx, "alias-edit-cancel"));
+    assert_eq!(
+        bounds(vcx, "alias-table-box").unwrap().top(),
+        table_top_initial
+    );
+    rio.update_in(vcx, |this, window, cx| this.root_focus.focus(window, cx));
+    vcx.simulate_keystrokes("escape");
+    assert!(!has(vcx, "alias-edit-cancel"));
+
+    click(vcx, "alias-row-edit:1");
     assert!(
-        panel.left() >= px(0.) && panel.right() <= px(wide),
-        "alias panel fits within minimum width: {panel:?}"
+        has(vcx, "alias-edit-cancel")
+            && shows(
+                vcx,
+                "既定「クロコ」を参照中: 略称を変えると新規「追加」、生徒を変えると「上書き」"
+            ),
+        "clicking 編集 on a Blue default row provides explicit guidance and やめる/Escape"
     );
+    rio.update_in(vcx, |this, window, cx| this.root_focus.focus(window, cx));
+    vcx.simulate_keystrokes("escape");
+    assert!(!has(vcx, "alias-edit-cancel"));
 
-    // 6. Clearing external CSV and deleting in-app alias both auto-resync cleanly.
-    click(vcx, "sheet-alias-clear");
+    click(vcx, "alias-row-del:0");
     vcx.run_until_parked();
-    assert_eq!(Settings::load(&core.places.settings).sheet_alias_csv, None);
+    assert!(!core.places.aliases_csv().exists());
+    assert!(has(vcx, "undo") && shows(vcx, "略称「水おじ」を削除しました"));
     assert_eq!(
         core.sheet_sync().unwrap().unwrap().unresolved,
         vec!["水おじ"]
     );
 
-    rio.update_in(vcx, |this, _, cx| {
-        this.notify_toast(None, None, cx);
-        this.content.set_offset(gpui::point(px(0.), px(-320.)));
-        cx.notify();
-    });
+    click(vcx, "undo");
     vcx.run_until_parked();
-    click(vcx, "custom-alias-del:0");
+    assert!(core.places.aliases_csv().exists());
+    assert!(core.sheet_sync().unwrap().unwrap().unresolved.is_empty());
+
+    // 6. Importing a malformed/reversed CSV shows `sheet-error` instead of a false toast,
+    // while a valid CSV merges only non-duplicate entries into Green rows!
+    rio.update_in(vcx, |this, _, cx| this.notify_toast(None, None, cx));
     vcx.run_until_parked();
-    assert!(!core.places.aliases_csv().exists());
-    assert_eq!(
-        core.sheet_sync().unwrap().unwrap().unresolved,
-        vec!["クロコ", "水おじ"]
+    let bad_csv = core.places.data_dir().join("reversed.csv");
+    std::fs::write(&bad_csv, "シュエリン,シュン（幼女）\n").unwrap();
+    click(vcx, "sheet-alias-browse");
+    vcx.simulate_path_prompt_response(move |_| Some(vec![bad_csv]));
+    vcx.run_until_parked();
+    assert!(
+        has(vcx, "sheet-error"),
+        "CSV with 0 valid rows must show error instead of false 'already registered' toast"
+    );
+
+    let ext_csv = core.places.data_dir().join("external_taikoi2t.csv");
+    std::fs::write(
+        &ext_csv,
+        "シロコ＊テラー,クロコ\nシュン（幼女）,シュエリン\n",
+    )
+    .unwrap();
+    click(vcx, "sheet-alias-browse");
+    let chosen_path = ext_csv.clone();
+    vcx.simulate_path_prompt_response(move |_| Some(vec![chosen_path]));
+    vcx.run_until_parked();
+    assert!(!has(vcx, "sheet-error"));
+
+    click(vcx, "alias-filter:added");
+    assert!(shows(vcx, "2件") && shows(vcx, "シュエリン") && shows(vcx, "水おじ"));
+
+    // 7. Minimum window size (`528x670`) fits the 2D table and toolbar cleanly without horizontal overflow.
+    let (wide, tall) = super::WINDOW_LEAST;
+    vcx.simulate_resize(size(px(wide), px(tall)));
+    vcx.run_until_parked();
+    let table = bounds(vcx, "alias-table-box").expect("2D alias table bounds");
+    assert!(
+        table.left() >= px(0.) && table.right() <= px(wide) && table.size.height >= px(200.),
+        "2D alias table fits comfortably within 528x670 minimum window: {table:?}"
     );
 }
 
@@ -3669,12 +3683,12 @@ fn history_records_and_ranking_support_deduction_hints_tentative_links_and_memos
 #[gpui::test]
 fn keyboard_tab_focus_reaches_controls_and_defense_period_bar_keeps_width(cx: &mut TestAppContext) {
     let (rio, core, vcx) = open(cx);
-    click(vcx, "settings-button");
+    click(vcx, "tab:外部編成");
     rio.update_in(vcx, |this, window, cx| this.root_focus.focus(window, cx));
     vcx.run_until_parked();
 
     // Pressing Tab repeatedly from root_focus must advance through `.tab_index(0)` controls
-    // and eventually reach `sheet_url_input`, proving `Div` controls participate in Tab order.
+    // (4 header tabs, status badge, settings button, 2 sub-tabs, taikoi2t link) and reach `sheet_url_input`.
     let sheet_url_field = rio.read_with(vcx, |this, _| this.sheet_url_input.clone());
     let mut non_root_stops = 0usize;
     let mut reached_url = false;
@@ -3691,53 +3705,55 @@ fn keyboard_tab_focus_reaches_controls_and_defense_period_bar_keeps_width(cx: &m
     }
     assert!(
         non_root_stops >= 9,
-        "Tab must step across header tabs, settings button, update check, 3 theme radios, and taikoi2t link before sheet_url_input (got {non_root_stops} stops)"
+        "Tab must step across header tabs, status, settings, sub-tabs, and taikoi2t link before sheet_url_input (got {non_root_stops} stops)"
     );
     assert!(reached_url, "Tab must reach sheet_url_input");
 
-    // When `sheet_url_input` is cleared, `sheet-sync` becomes disabled (`.tab_stop(false)`),
-    // so 1 Tab from `sheet_url_input` skips `sheet-sync` and lands on `sheet-default`
-    // (2 Tabs -> `sheet-clear`, 3 Tabs -> `sheet-alias-toggle`, 7 Tabs -> `open-data-dir`,
-    // 8 Tabs wraps back to header). Compare stop count to reach `alias_token_input` when panel open:
-    click(vcx, "sheet-clear");
-    click(vcx, "sheet-alias-toggle");
-    assert!(has(vcx, "sheet-alias-panel"));
-    rio.update_in(vcx, |this, window, cx| {
-        this.sheet_url_input.focus_handle(cx).focus(window, cx);
-    });
-    vcx.run_until_parked();
-    // From `sheet_url_input` with `sheet-sync` disabled:
-    // 1: sheet-default, 2: sheet-clear, 3: sheet-alias-toggle, 4: alias_token_input!
-    let token_field = rio.read_with(vcx, |this, _| this.alias_token_input.clone());
-    for _ in 0..4 {
-        vcx.simulate_keystrokes("tab");
-    }
-    assert!(
-        typing_in(vcx, &token_field),
-        "disabled sheet-sync (.tab_stop(false)) is skipped, landing on alias_token_input in 4 Tabs"
-    );
-
-    // From `alias_target_input` with `alias-add` disabled (`.tab_stop(false)`):
-    // 1 Tab skips `alias-add` and lands directly on `sheet_alias_input`!
+    // In `略称辞書`, when `alias-add` is disabled (`.tab_stop(false)`), 1 Tab from `alias_target_input`
+    // skips `alias-add` and lands directly on `alias_filter_input`!
+    click(vcx, "sub:略称辞書");
     let target_field = rio.read_with(vcx, |this, _| this.alias_target_input.clone());
-    let alias_csv_field = rio.read_with(vcx, |this, _| this.sheet_alias_input.clone());
+    let filter_field = rio.read_with(vcx, |this, _| this.alias_filter_input.clone());
     rio.update_in(vcx, |this, window, cx| {
         this.alias_target_input.focus_handle(cx).focus(window, cx);
     });
     vcx.run_until_parked();
-    assert!(!typing_in(vcx, &alias_csv_field));
     assert!(typing_in(vcx, &target_field));
     vcx.simulate_keystrokes("tab");
     assert!(
-        typing_in(vcx, &alias_csv_field),
-        "disabled alias-add (.tab_stop(false)) is skipped, landing directly on sheet_alias_input"
+        typing_in(vcx, &filter_field),
+        "disabled alias-add (.tab_stop(false)) is skipped, landing directly on alias_filter_input"
     );
 
-    // Escape closes settings and resets manual alias_section_open override.
+    // Filter bar segments on `略称辞書` maintain constant width when switching segments.
+    let w_added_unsel = bounds(vcx, "alias-filter:added")
+        .expect("added unsel")
+        .size
+        .width;
+    let w_all_sel = bounds(vcx, "alias-filter-selected:all")
+        .expect("all sel")
+        .size
+        .width;
+    click(vcx, "alias-filter:added");
+    let w_added_sel = bounds(vcx, "alias-filter-selected:added")
+        .expect("added sel")
+        .size
+        .width;
+    let w_all_unsel = bounds(vcx, "alias-filter:all")
+        .expect("all unsel")
+        .size
+        .width;
+    assert!(
+        (w_added_sel - w_added_unsel).abs() < px(0.5) && (w_all_sel - w_all_unsel).abs() < px(0.5),
+        "alias filter bar segments must not shift width on selection"
+    );
+
+    // Escape closes settings cleanly.
+    click(vcx, "settings-button");
+    assert!(rio.read_with(vcx, |this, _| this.settings_open));
     rio.update_in(vcx, |this, window, cx| this.root_focus.focus(window, cx));
     vcx.simulate_keystrokes("escape");
     assert!(!rio.read_with(vcx, |this, _| this.settings_open));
-    assert_eq!(rio.read_with(vcx, |this, _| this.alias_section_open), None);
 
     // Defense period bar maintains constant segment widths when switching periods.
     use crate::history::{Battle, Fighter, Party, Plate};
