@@ -1483,6 +1483,12 @@ mod tests {
         let mut r = resolver();
         // `クロコ` is now built into `data/default_aliases.csv` out of the box!
         assert_eq!(r.resolve("クロコ"), Some(10100));
+        assert_eq!(r.resolve("チャリコ"), Some(10024));
+        assert_eq!(r.resolve("カジコ"), Some(20027));
+        assert_eq!(r.resolve("美琴"), Some(10079));
+        assert_eq!(r.resolve("佐天"), Some(26011));
+        assert_eq!(r.resolve("ミク"), Some(20007));
+        assert_eq!(r.resolve("食蜂"), Some(10080));
         assert_eq!(r.resolve("水おじ"), None);
         let csv = "\u{feff}正式名,略称\n\
                    シロコ＊テラー,クロコ\n\
@@ -1510,6 +1516,21 @@ mod tests {
                 .any(|e| e.alias == "クロコ" && e.student_id == 10100),
             "default_aliases.csv must contain クロコ -> シロコ＊テラー"
         );
+        for (alias, expected_id) in [
+            ("チャリコ", 10024),
+            ("カジコ", 20027),
+            ("美琴", 10079),
+            ("佐天", 26011),
+            ("ミク", 20007),
+            ("食蜂", 10080),
+        ] {
+            assert!(
+                defaults
+                    .iter()
+                    .any(|e| e.alias == alias && e.student_id == expected_id),
+                "default_aliases.csv must contain {alias} -> {expected_id}"
+            );
+        }
         assert!(
             defaults
                 .iter()
