@@ -977,24 +977,209 @@ impl Store {
         row.optional()
     }
 
+    /// Loads one `list_rows` entry by id.
+    fn list_row(&self, id: i64) -> rusqlite::Result<Option<Listed>> {
+        self.0
+            .query_row(
+                "SELECT id, above, attacked, won, opponent, earliest, latest, battle
+                 FROM list_rows WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok(Listed {
+                        id: row.get(0)?,
+                        above: row.get(1)?,
+                        fight: Fight {
+                            attacked: row.get(2)?,
+                            won: row.get(3)?,
+                            opponent: row.get(4)?,
+                        },
+                        range: (row.get(5)?, row.get(6)?),
+                        battle: row.get(7)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    /// Loads the `list_rows` entry standing directly below `id`, if any.
+    fn list_row_below(&self, id: i64) -> rusqlite::Result<Option<Listed>> {
+        self.0
+            .query_row(
+                "SELECT id, above, attacked, won, opponent, earliest, latest, battle
+                 FROM list_rows WHERE above = ?1",
+                [id],
+                |row| {
+                    Ok(Listed {
+                        id: row.get(0)?,
+                        above: row.get(1)?,
+                        fight: Fight {
+                            attacked: row.get(2)?,
+                            won: row.get(3)?,
+                            opponent: row.get(4)?,
+                        },
+                        range: (row.get(5)?, row.get(6)?),
+                        battle: row.get(7)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    /// Summarizes the connected `above` run containing `id`: `(root_id, battles, rows)`.
+    fn list_run_summary(&self, id: i64) -> rusqlite::Result<(i64, usize, usize)> {
+        let mut root = id;
+        for _ in 0..10_000 {
+            let parent: Option<i64> = self
+                .0
+                .query_row("SELECT above FROM list_rows WHERE id = ?1", [root], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .flatten();
+            match parent {
+                Some(p) if p != root => root = p,
+                _ => break,
+            }
+        }
+        let (battles, rows): (i64, i64) = self.0.query_row(
+            "WITH RECURSIVE run (id, battle) AS (
+                 SELECT id, battle FROM list_rows WHERE id = ?1
+                 UNION ALL
+                 SELECT r.id, r.battle FROM list_rows r JOIN run ON r.above = run.id
+             )
+             SELECT COALESCE(SUM(CASE WHEN battle IS NOT NULL THEN 1 ELSE 0 END), 0), COUNT(*)
+             FROM run",
+            [root],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((root, battles.max(0) as usize, rows.max(0) as usize))
+    }
+
     /// Takes a battle kept for the record of a row: the row's time is the battle's from
     /// here on, and no other row's. A row that had it and tells the same fight takes the
     /// record this row had instead: of rows that tell the same, Rio may have taken one for
     /// another, and neither is left without its record.
+    ///
+    /// When `row` is an unlinked duplicate (`battle IS NULL`) in a separate run from an
+    /// already-linked duplicate `other` of the same fight and overlapping time (at least
+    /// one in a multi-row run, with compatible neighbors), the two duplicate rows are
+    /// consolidated into the stronger run instead of stripping `battle` back and forth.
     pub fn link(&self, row: i64, battle: i64) -> rusqlite::Result<()> {
-        let had: Option<i64> =
-            self.0
-                .query_row("SELECT battle FROM list_rows WHERE id = ?1", [row], |row| {
-                    row.get(0)
-                })?;
-        let other = self.0.query_row(
-            "SELECT o.id FROM list_rows o JOIN list_rows r ON r.id = ?1
-             WHERE o.battle = ?2 AND o.id <> ?1 AND o.attacked = r.attacked AND o.won = r.won
-                   AND o.opponent IS r.opponent",
-            [row, battle],
-            |row| row.get::<_, i64>(0),
-        );
-        let other = other.optional()?;
+        let target = self
+            .list_row(row)?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let other = self
+            .0
+            .query_row(
+                "SELECT o.id, o.above, o.attacked, o.won, o.opponent, o.earliest, o.latest, o.battle
+                 FROM list_rows o JOIN list_rows r ON r.id = ?1
+                 WHERE o.battle = ?2 AND o.id <> ?1 AND o.attacked = r.attacked AND o.won = r.won
+                       AND o.opponent IS r.opponent",
+                [row, battle],
+                |r| {
+                    Ok(Listed {
+                        id: r.get(0)?,
+                        above: r.get(1)?,
+                        fight: Fight {
+                            attacked: r.get(2)?,
+                            won: r.get(3)?,
+                            opponent: r.get(4)?,
+                        },
+                        range: (r.get(5)?, r.get(6)?),
+                        battle: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?;
+        if target.battle.is_none()
+            && let Some(other) = other
+            && listing::ranges_overlap_half(target.range, other.range)
+        {
+            let target_run = self.list_run_summary(target.id)?;
+            let other_run = self.list_run_summary(other.id)?;
+            if target_run.0 != other_run.0 && (target_run.2 >= 2 || other_run.2 >= 2) {
+                let target_above = target
+                    .above
+                    .map(|id| self.list_row(id))
+                    .transpose()?
+                    .flatten();
+                let other_above = other
+                    .above
+                    .map(|id| self.list_row(id))
+                    .transpose()?
+                    .flatten();
+                let target_below = self.list_row_below(target.id)?;
+                let other_below = self.list_row_below(other.id)?;
+                let compatible = |a: Option<&Listed>, b: Option<&Listed>| match (a, b) {
+                    (Some(a), Some(b)) => {
+                        a.fight.attacked == b.fight.attacked
+                            && a.fight.won == b.fight.won
+                            && a.range.0 <= b.range.1 + 60
+                            && b.range.0 <= a.range.1 + 60
+                    }
+                    _ => true,
+                };
+                if compatible(target_above.as_ref(), other_above.as_ref())
+                    && compatible(target_below.as_ref(), other_below.as_ref())
+                {
+                    let (survivor, victim, survivor_below, victim_below) =
+                        if (other_run.1, other_run.2, std::cmp::Reverse(other.id))
+                            >= (target_run.1, target_run.2, std::cmp::Reverse(target.id))
+                        {
+                            (other, target, other_below, target_below)
+                        } else {
+                            (target, other, target_below, other_below)
+                        };
+                    let merged = listing::narrowed(survivor.range, victim.range);
+                    let tx = self.0.unchecked_transaction()?;
+                    if merged != survivor.range {
+                        tx.execute(
+                            "UPDATE list_rows SET earliest = ?2, latest = ?3 WHERE id = ?1",
+                            rusqlite::params![survivor.id, merged.0, merged.1],
+                        )?;
+                    }
+                    tx.execute(
+                        "UPDATE list_rows SET above = NULL WHERE id = ?1",
+                        [victim.id],
+                    )?;
+                    tx.execute(
+                        "UPDATE list_rows SET above = NULL WHERE above = ?1",
+                        [victim.id],
+                    )?;
+                    if survivor.id != other.id {
+                        tx.execute(
+                            "UPDATE list_rows SET battle = NULL WHERE id = ?1",
+                            [victim.id],
+                        )?;
+                        tx.execute(
+                            "UPDATE list_rows SET battle = ?2 WHERE id = ?1",
+                            [survivor.id, battle],
+                        )?;
+                    }
+                    tx.execute("DELETE FROM list_rows WHERE id = ?1", [victim.id])?;
+                    if survivor.above.is_none()
+                        && let Some(va) = victim.above
+                    {
+                        tx.execute(
+                            "UPDATE list_rows SET above = ?2 WHERE id = ?1",
+                            [survivor.id, va],
+                        )?;
+                    }
+                    if survivor_below.is_none()
+                        && let Some(vb) = victim_below
+                    {
+                        tx.execute(
+                            "UPDATE list_rows SET above = ?2 WHERE id = ?1",
+                            [vb.id, survivor.id],
+                        )?;
+                    }
+                    tx.commit()?;
+                    return Ok(());
+                }
+            }
+        }
+        let had = target.battle;
+        let other = other.map(|o| o.id);
         self.0.execute(
             "UPDATE list_rows SET battle = NULL WHERE battle = ?2 AND id <> ?1",
             [row, battle],
@@ -2079,7 +2264,9 @@ impl Store {
             read: Some(known.battle.is_some()),
         };
         let mut rows = Vec::new();
+        let mut inserted_new = Vec::with_capacity(seen.len());
         for (((row, found), new), plate) in seen.iter().zip(matches).zip(new).zip(pending) {
+            let mut is_new = false;
             rows.push(match (row, found) {
                 (Some(row), Match::Kept(known)) => {
                     let known = &kept[known];
@@ -2091,6 +2278,7 @@ impl Store {
                 }
                 (_, Match::Likely(known)) => told(&kept[known], false),
                 (Some(row), Match::New) if *new => {
+                    is_new = true;
                     let mut row = *row;
                     if let Some(plate) = plate {
                         row.fight.opponent = self.opponent(Some(plate))?;
@@ -2108,11 +2296,32 @@ impl Store {
                 (_, Match::Unsure(read)) => Sight { row: None, read },
                 _ => Sight::default(),
             });
+            inserted_new.push(is_new);
         }
         let sure = |sight: &Sight| sight.row.filter(|row| row.sure && timed);
-        for pair in rows.windows(2) {
+        for (idx, pair) in rows.windows(2).enumerate() {
             if let (Some(upper), Some(lower)) = (sure(&pair[0]), sure(&pair[1])) {
-                self.join(upper.id, lower.id)?;
+                let (upper_new, lower_new) = (inserted_new[idx], inserted_new[idx + 1]);
+                // Never let a brand-new `Match::New` row sever an existing confirmed
+                // battle-linked edge of an already-kept row.
+                let severs_read_child = !upper_new
+                    && lower_new
+                    && self
+                        .list_row_below(upper.id)?
+                        .is_some_and(|child| child.id != lower.id && child.battle.is_some());
+                let severs_read_parent = upper_new
+                    && !lower_new
+                    && self
+                        .list_row(lower.id)?
+                        .and_then(|r| r.above)
+                        .filter(|&p| p != upper.id)
+                        .map(|p| self.list_row(p))
+                        .transpose()?
+                        .flatten()
+                        .is_some_and(|parent| parent.battle.is_some());
+                if !severs_read_child && !severs_read_parent {
+                    self.join(upper.id, lower.id)?;
+                }
             }
         }
         let beside = |sight: Option<&Sight>, above| match sight.and_then(sure) {
@@ -4222,6 +4431,246 @@ mod tests {
         assert_eq!(id_a, store.known(&plate(5)).unwrap());
         assert_eq!(player_count(), 2);
         assert_eq!(store.listed(0).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn store_see_with_one_flickered_row_preserves_read_rows_and_links_without_inserting() {
+        let store = store();
+        let player_count = || -> i64 {
+            store
+                .0
+                .query_row("SELECT COUNT(*) FROM players", [], |row| row.get(0))
+                .unwrap()
+        };
+        let mk_row = |strokes: u32, hours: u32| {
+            Some(Row {
+                attacked: false,
+                won: true,
+                opponent: Some(plate(strokes)),
+                ago: Ago {
+                    count: hours,
+                    unit: Unit::Hour,
+                },
+            })
+        };
+        // Seed a 3-row read chain: [plate(1), plate(2), plate(3)].
+        let seeded = store
+            .see(
+                &[mk_row(1, 1), mk_row(2, 1), mk_row(3, 1)],
+                &[None; 3],
+                &[true; 3],
+                Some(100_000),
+                100_000,
+            )
+            .unwrap();
+        let r0 = seeded.rows[0].row.expect("r0").id;
+        let r1 = seeded.rows[1].row.expect("r1").id;
+        let r2 = seeded.rows[2].row.expect("r2").id;
+        let b0 = store.keep(&battle(100)).unwrap().id;
+        let b1 = store.keep(&battle(200)).unwrap().id;
+        let b2 = store.keep(&battle(300)).unwrap().id;
+        store.link(r0, b0).unwrap();
+        store.link(r1, b1).unwrap();
+        store.link(r2, b2).unwrap();
+        let players_before = player_count();
+        assert_eq!(store.listed(0).unwrap().len(), 3);
+
+        // Top, middle, and bottom single-row plate flickers (unregistered plate(6)) with
+        // twice=[true; 3] and since=Some must NEVER duplicate the 2 intact rows, never
+        // insert a bogus player, and never sever the existing read chain.
+        for flickered in [
+            [mk_row(6, 1), mk_row(2, 1), mk_row(3, 1)],
+            [mk_row(1, 1), mk_row(6, 1), mk_row(3, 1)],
+            [mk_row(1, 1), mk_row(2, 1), mk_row(6, 1)],
+        ] {
+            let sights = store
+                .see(&flickered, &[None; 3], &[true; 3], Some(100_000), 100_000)
+                .unwrap();
+            let read_count = sights.rows.iter().filter(|s| s.read == Some(true)).count();
+            assert_eq!(read_count, 2, "both intact rows retain read status");
+            assert_eq!(
+                store.listed(0).unwrap().len(),
+                3,
+                "no duplicate list_rows inserted on 1-row flicker"
+            );
+            assert_eq!(
+                player_count(),
+                players_before,
+                "no bogus player inserted on 1-row flicker"
+            );
+            assert_eq!(
+                above(&store, &[r0, r1, r2]),
+                [None, Some(r0), Some(r1)],
+                "existing chain links remain intact"
+            );
+        }
+
+        // Carried intact rows with bottom row flickering also never sever r1 -> r2.
+        let carried_flicker = store
+            .see(
+                &[mk_row(1, 1), mk_row(2, 1), mk_row(6, 1)],
+                &[Some(r0), Some(r1), None],
+                &[true; 3],
+                Some(100_000),
+                100_000,
+            )
+            .unwrap();
+        assert_eq!(carried_flicker.rows[0].read, Some(true));
+        assert_eq!(carried_flicker.rows[1].read, Some(true));
+        assert_eq!(carried_flicker.rows[2].row, None);
+        assert_eq!(store.listed(0).unwrap().len(), 3);
+        assert_eq!(player_count(), players_before);
+        assert_eq!(above(&store, &[r0, r1, r2]), [None, Some(r0), Some(r1)]);
+    }
+
+    #[test]
+    fn store_link_consolidates_duplicate_list_rows_without_stripping_battle() {
+        let store = store();
+        let p1 = store.opponent(Some(&plate(1))).unwrap();
+        let p2 = store.opponent(Some(&plate(2))).unwrap();
+        let p3 = store.opponent(Some(&plate(3))).unwrap();
+        let p_flicker = store.opponent(Some(&plate(6))).unwrap();
+
+        // Original read run: a0 -> a1 -> a2 (all 3 have battles).
+        let a0 = store.list(&row(p1, 9000)).unwrap();
+        let a1 = store.list(&row(p2, 9000)).unwrap();
+        let a2 = store.list(&row(p3, 9000)).unwrap();
+        store.join(a0, a1).unwrap();
+        store.join(a1, a2).unwrap();
+        let b0 = store.keep(&battle(100)).unwrap().id;
+        let b1 = store.keep(&battle(200)).unwrap().id;
+        let b2 = store.keep(&battle(300)).unwrap().id;
+        store.link(a0, b0).unwrap();
+        store.link(a1, b1).unwrap();
+        store.link(a2, b2).unwrap();
+
+        // Pre-existing duplicate unread run: d0(flicker) -> d1(p2) -> d2(p3).
+        let d0 = store.list(&row(p_flicker, 9000)).unwrap();
+        let d1 = store.list(&row(p2, 9000)).unwrap();
+        let d2 = store.list(&row(p3, 9000)).unwrap();
+        store.join(d0, d1).unwrap();
+        store.join(d1, d2).unwrap();
+
+        // Linking battle b2 onto unread duplicate d2 must consolidate d2 into a2
+        // instead of stripping b2 from a2.
+        store.link(d2, b2).unwrap();
+        let listed = store.listed(0).unwrap();
+        assert!(
+            listed.iter().any(|r| r.id == a2 && r.battle == Some(b2)),
+            "original read row a2 keeps its battle"
+        );
+        assert!(
+            !listed.iter().any(|r| r.id == d2),
+            "unread duplicate row d2 is consolidated and removed"
+        );
+
+        // Now test stitching when the richer run holds the unread duplicate:
+        // Run R1 (2 battles): r_top -> r_mid(b_x)
+        // Run R2 (3 battles): r_dup(None) -> r_old1(b_y) -> r_old2(b_z) -> r_old3(b_w)
+        let r_top = store.list(&row(p1, 4000)).unwrap();
+        let r_mid = store.list(&row(p2, 4000)).unwrap();
+        store.join(r_top, r_mid).unwrap();
+        let bx = store.keep(&battle(400)).unwrap().id;
+        let by = store.keep(&battle(500)).unwrap().id;
+        let bz = store.keep(&battle(600)).unwrap().id;
+        let bw = store.keep(&battle(700)).unwrap().id;
+        store.link(r_mid, bx).unwrap();
+
+        let r_dup = store.list(&row(p2, 4000)).unwrap();
+        let r_old1 = store.list(&row(p3, 3000)).unwrap();
+        let r_old2 = store.list(&row(p1, 2000)).unwrap();
+        let r_old3 = store.list(&row(p3, 1000)).unwrap();
+        store.join(r_dup, r_old1).unwrap();
+        store.join(r_old1, r_old2).unwrap();
+        store.join(r_old2, r_old3).unwrap();
+        store.link(r_old1, by).unwrap();
+        store.link(r_old2, bz).unwrap();
+        store.link(r_old3, bw).unwrap();
+
+        store.link(r_dup, bx).unwrap();
+        let listed = store.listed(0).unwrap();
+        let kept_dup = listed
+            .iter()
+            .find(|r| r.id == r_dup)
+            .expect("richer run keeps r_dup");
+        assert_eq!(kept_dup.battle, Some(bx));
+        assert_eq!(
+            kept_dup.above,
+            Some(r_top),
+            "r_dup inherits above link from consolidated duplicate r_mid"
+        );
+        assert!(!listed.iter().any(|r| r.id == r_mid));
+    }
+
+    #[test]
+    fn store_tell_heals_polluted_duplicate_db_state_on_rescroll() {
+        let store = store();
+        let p1 = store.opponent(Some(&plate(1))).unwrap();
+        let p2 = store.opponent(Some(&plate(2))).unwrap();
+        let p3 = store.opponent(Some(&plate(3))).unwrap();
+        let p4 = store.opponent(Some(&plate(4))).unwrap();
+        let p_bad = store.opponent(Some(&plate(6))).unwrap();
+
+        // Reproduce polluted DB:
+        // Run A: r0(p1,r) -> r1(p2,r) -> r2(p3,r) -> dup_r3(p4,u)
+        // Run B: bad_r2(p_bad,u) -> r3(p4,r) -> r4(p1,r)
+        // Run C: dup_r1(p2,u) -> dup_r2(p3,u)
+        let r0 = store.list(&row(p1, 9000)).unwrap();
+        let r1 = store.list(&row(p2, 9000)).unwrap();
+        let r2 = store.list(&row(p3, 9000)).unwrap();
+        let dup_r3 = store.list(&row(p4, 9000)).unwrap();
+        store.join(r0, r1).unwrap();
+        store.join(r1, r2).unwrap();
+        store.join(r2, dup_r3).unwrap();
+
+        let bad_r2 = store.list(&row(p_bad, 9000)).unwrap();
+        let r3 = store.list(&row(p4, 9000)).unwrap();
+        let r4 = store.list(&row(p1, 9000)).unwrap();
+        store.join(bad_r2, r3).unwrap();
+        store.join(r3, r4).unwrap();
+
+        let dup_r1 = store.list(&row(p2, 9000)).unwrap();
+        let dup_r2 = store.list(&row(p3, 9000)).unwrap();
+        store.join(dup_r1, dup_r2).unwrap();
+
+        for (rid, dmg) in [(r0, 100), (r1, 200), (r2, 300), (r3, 400), (r4, 500)] {
+            let bid = store.keep(&battle(dmg)).unwrap().id;
+            store.link(rid, bid).unwrap();
+        }
+        let initial_rows = store.listed(0).unwrap().len();
+
+        // Re-scroll over [r2, r3, r4]: must pick all 3 read rows [r2, r3, r4] and heal r2 -> r3.
+        let s1 = store
+            .tell(
+                &[
+                    Some(row(p3, 9000)),
+                    Some(row(p4, 9000)),
+                    Some(row(p1, 9000)),
+                ],
+                &[None; 3],
+                &[true; 3],
+            )
+            .unwrap();
+        assert_eq!(ids(&s1), [Some(r2), Some(r3), Some(r4)]);
+        assert!(s1.rows.iter().all(|s| s.read == Some(true)));
+        assert_eq!(above(&store, &[r3]), [Some(r2)], "broken chain healed");
+        assert_eq!(store.listed(0).unwrap().len(), initial_rows);
+
+        // Scroll back up to [r1, r2, r3] and [r0, r1, r2]: read status stays 100% stable.
+        let s2 = store
+            .tell(
+                &[
+                    Some(row(p2, 9000)),
+                    Some(row(p3, 9000)),
+                    Some(row(p4, 9000)),
+                ],
+                &[None, Some(r2), Some(r3)],
+                &[true; 3],
+            )
+            .unwrap();
+        assert_eq!(ids(&s2), [Some(r1), Some(r2), Some(r3)]);
+        assert!(s2.rows.iter().all(|s| s.read == Some(true)));
+        assert_eq!(store.listed(0).unwrap().len(), initial_rows);
     }
 
     #[test]

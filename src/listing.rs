@@ -84,6 +84,25 @@ fn like(seen: &Sighting, kept: &Listed) -> bool {
         && kept.range.0 <= seen.range.1 + SLACK
 }
 
+/// Whether a row seen may be a name-plate flicker of a row kept: same side, same result,
+/// overlapping time range, both named players (anonymous `?` is never confused with a name
+/// plate), and only the opponent plate differs.
+fn plate_flicker(seen: &Sighting, kept: &Listed) -> bool {
+    seen.fight.attacked == kept.fight.attacked
+        && seen.fight.won == kept.fight.won
+        && seen.fight.opponent.is_some()
+        && kept.fight.opponent.is_some()
+        && seen.fight.opponent != kept.fight.opponent
+        && seen.range.0 <= kept.range.1 + SLACK
+        && kept.range.0 <= seen.range.1 + SLACK
+}
+
+/// Whether two time ranges overlap by at least half the narrower range's span.
+pub(crate) fn ranges_overlap_half(one: (i64, i64), other: (i64, i64)) -> bool {
+    let shared = one.1.min(other.1) - one.0.max(other.0);
+    shared * 2 >= (one.1 - one.0).min(other.1 - other.0)
+}
+
 /// Which of the rows kept each row in sight is (`seen`, from the top; `None` for a row that
 /// did not read). `carried` tells the rows that were told a frame ago (see `shift`): the
 /// numbers of the rows kept they are.
@@ -118,6 +137,35 @@ pub fn align(kept: &[Listed], seen: &[Option<Sighting>], carried: &[Option<i64>]
             .map_or((at, 0), |(down, top)| (top, down as isize))
     };
     let stands: Vec<(usize, isize)> = (0..kept.len()).map(stand).collect();
+    // The rows of each run, and those of them that have a record: by the run's top row.
+    let mut runs: HashMap<usize, (usize, usize)> = HashMap::new();
+    for (at, (run, _)) in stands.iter().enumerate() {
+        let (records, rows) = runs.entry(*run).or_default();
+        *records += usize::from(kept[at].battle.is_some());
+        *rows += 1;
+    }
+    // Two rows kept that are one row of the list, kept twice: in two runs, telling the
+    // same fight at the same time (half the time the narrower of them allows, at least).
+    let twice = |a: usize, b: usize| {
+        stands[a].0 != stands[b].0
+            && kept[a].fight == kept[b].fight
+            && ranges_overlap_half(kept[a].range, kept[b].range)
+    };
+    // Of rows kept that are one row kept twice, prefer one that already has a battle
+    // record, then the run with more records, then the longer run, then the row kept first;
+    // `None` if they are not all one row.
+    let one = |fitting: &[usize]| {
+        let first = *fitting.first()?;
+        let weight = |at: &&usize| {
+            (
+                kept[**at].battle.is_some(),
+                runs[&stands[**at].0],
+                std::cmp::Reverse(**at),
+            )
+        };
+        let all = fitting.iter().all(|at| *at == first || twice(*at, first));
+        fitting.iter().max_by_key(weight).filter(|_| all).copied()
+    };
     // A row told a frame ago that tells another fight now: its reading is off.
     let off = |(row, id): (&Option<Sighting>, &Option<i64>)| {
         let known = id.and_then(|id| index.get(&id)).map(|at| &kept[*at]);
@@ -136,7 +184,8 @@ pub fn align(kept: &[Listed], seen: &[Option<Sighting>], carried: &[Option<i64>]
     // Whether the row kept `at` may be the row in sight `row`, going by where it is kept:
     // not in the run of a row told at another place than the list shows it; and along its
     // run up and down, as far as the list shows rows, each row kept is the row in sight
-    // there (`backed` if a row that read and is not told yet says so too).
+    // there (or a `twice` duplicate of a row already told there; `backed` if a row that
+    // read or was told says so too).
     let fits = |told: &[Option<usize>], row: usize, at: usize| -> Option<bool> {
         // A row told that stands in the same run stands as far from it there as here.
         let apart = |(other, told): (usize, &Option<usize>)| {
@@ -153,7 +202,7 @@ pub fn align(kept: &[Listed], seen: &[Option<Sighting>], carried: &[Option<i64>]
             let inside = |shown: isize| usize::try_from(shown).ok().filter(|at| *at < seen.len());
             while let (Some(here), Some(at)) = (inside(shown), known) {
                 match (told[here], &seen[here]) {
-                    (Some(told), _) if told != at => return None,
+                    (Some(told), _) if told != at && !twice(told, at) => return None,
                     (None, Some(_)) if !same(here, at) || told.contains(&Some(at)) => return None,
                     (Some(_), _) | (None, Some(_)) => backed = true,
                     (None, None) => {}
@@ -163,29 +212,49 @@ pub fn align(kept: &[Listed], seen: &[Option<Sighting>], carried: &[Option<i64>]
         }
         Some(backed)
     };
-    // The rows of each run, and those of them that have a record: by the run's top row.
-    let mut runs: HashMap<usize, (usize, usize)> = HashMap::new();
-    for (at, (run, _)) in stands.iter().enumerate() {
-        let (records, rows) = runs.entry(*run).or_default();
-        *records += usize::from(kept[at].battle.is_some());
-        *rows += 1;
-    }
-    // Two rows kept that are one row of the list, kept twice: in two runs, telling the
-    // same fight at the same time (half the time the narrower of them allows, at least).
-    let twice = |a: usize, b: usize| {
-        let (one, other) = (kept[a].range, kept[b].range);
-        let shared = one.1.min(other.1) - one.0.max(other.0);
-        stands[a].0 != stands[b].0
-            && kept[a].fight == kept[b].fight
-            && shared * 2 >= (one.1 - one.0).min(other.1 - other.0)
-    };
-    // Of rows kept that are one row kept twice, the one of the run with more records, of
-    // the longer run, kept first; `None` if they are not all one row.
-    let one = |fitting: &[usize]| {
-        let first = *fitting.first()?;
-        let weight = |at: &&usize| (runs[&stands[**at].0], std::cmp::Reverse(**at));
-        let all = fitting.iter().all(|at| *at == first || twice(*at, first));
-        fitting.iter().max_by_key(weight).filter(|_| all).copied()
+    // Checks whether `at` (a read duplicate of an unread `told[row]`) can safely replace
+    // `told[row]` without hard-conflicting with any visible row along `at`'s run (tolerating
+    // `twice` duplicates and single-row polluted `plate_flicker` neighbors).
+    let fits_promoting_read = |told: &[Option<usize>], row: usize, at: usize| -> bool {
+        let apart = |(other, t): (usize, &Option<usize>)| {
+            if other == row {
+                return None;
+            }
+            let (run, down) = stands[(*t)?];
+            (run == stands[at].0).then_some((down - stands[at].1, other as isize - row as isize))
+        };
+        if told
+            .iter()
+            .enumerate()
+            .filter_map(apart)
+            .any(|(k, s)| k != s)
+        {
+            return false;
+        }
+        let inside = |shown: isize| usize::try_from(shown).ok().filter(|i| *i < seen.len());
+        for (step, next) in [(-1, &above), (1, &below)] {
+            let (mut shown, mut known) = (row as isize + step, next[at]);
+            while let (Some(here), Some(k)) = (inside(shown), known) {
+                match (told[here], &seen[here]) {
+                    (Some(t), _) if t == k || twice(t, k) => {}
+                    (Some(_), _) => {
+                        // A polluted flicker neighbor in `k`'s run does not disqualify `at`
+                        // if `seen[here]` matches `k` except for opponent plate.
+                        if !seen[here]
+                            .as_ref()
+                            .is_some_and(|s| plate_flicker(s, &kept[k]))
+                        {
+                            return false;
+                        }
+                    }
+                    (None, Some(s)) if same(here, k) || plate_flicker(s, &kept[k]) => {}
+                    (None, Some(_)) => return false,
+                    (None, None) => {}
+                }
+                (shown, known) = (shown + step, next[k]);
+            }
+        }
+        true
     };
     // Tells what the rows kept tell of the rows in sight, from the rows told already.
     let tell = |told: &mut Vec<Option<usize>>| {
@@ -221,11 +290,42 @@ pub fn align(kept: &[Listed], seen: &[Option<Sighting>], carried: &[Option<i64>]
             told[row] = Some(at);
         }
     };
+    // If an unread row in `told` has a `twice` duplicate in another run that already owns a
+    // battle record (and whose run does not hard-conflict with `seen`), promote to the read
+    // row and re-run `tell` so broken duplicate chains heal instead of hiding read badges.
+    let promote_read = |told: &mut Vec<Option<usize>>| {
+        let mut changed = false;
+        for row in 0..seen.len() {
+            let Some(cur) = told[row] else {
+                continue;
+            };
+            if kept[cur].battle.is_some() {
+                continue;
+            }
+            let read_dups: Vec<usize> = (0..kept.len())
+                .filter(|&cand| {
+                    kept[cand].battle.is_some()
+                        && twice(cur, cand)
+                        && same(row, cand)
+                        && !told.contains(&Some(cand))
+                        && fits_promoting_read(told, row, cand)
+                })
+                .collect();
+            if let Some(best) = one(&read_dups) {
+                told[row] = Some(best);
+                changed = true;
+            }
+        }
+        if changed {
+            tell(told);
+        }
+    };
     // What the rows kept tell by themselves stands, if they tell every row that read: what
     // was carried may be off where rows that tell the same stand side by side. Else, the
     // rows carried are those rows, and the rows kept tell the rest.
     let mut told: Vec<Option<usize>> = vec![None; seen.len()];
     tell(&mut told);
+    promote_read(&mut told);
     if told
         .iter()
         .zip(&seen)
@@ -249,6 +349,7 @@ pub fn align(kept: &[Listed], seen: &[Option<Sighting>], carried: &[Option<i64>]
                 }
             }
             tell(&mut told);
+            promote_read(&mut told);
             told.iter().any(Option::is_some).then_some(told)
         };
         // Whether the list shows, beside a row told, another row than the one kept there.
@@ -260,7 +361,10 @@ pub fn align(kept: &[Listed], seen: &[Option<Sighting>], carried: &[Option<i64>]
                 let sides = beside(row).into_iter().zip(kept_beside(at));
                 sides
                     .flat_map(|(shown, known)| shown.zip(known))
-                    .any(|(shown, known)| seen[shown].is_some() && told[shown] != Some(known))
+                    .any(|(shown, known)| {
+                        seen[shown].is_some()
+                            && told[shown].is_none_or(|t| t != known && !twice(t, known))
+                    })
             })
         };
         // What was carried may be a row or two off along a run of rows that tell the same
@@ -286,9 +390,153 @@ pub fn align(kept: &[Listed], seen: &[Option<Sighting>], carried: &[Option<i64>]
         .map(|told| told.map_or(Match::Unsure(None), Match::Kept))
         .collect();
     let mut taken: Vec<usize> = told.iter().flatten().copied().collect();
+    let mut handled: Vec<bool> = told.iter().map(Option::is_some).collect();
+
+    // Partial-run fallback for 1-row name-plate flicker: when >= 2 visible rows match a
+    // kept run at exact relative offsets and exactly 1 visible row differs only in opponent
+    // plate (`plate_flicker`, with zero hard conflicts), keep the intact rows as `Likely`
+    // and mark the flickered row `Unsure(None)` instead of duplicating all rows as `New`.
+    let unmatched_readable = (0..seen.len())
+        .filter(|&r| !handled[r] && seen[r].is_some())
+        .count();
+    if unmatched_readable >= 2 {
+        struct Partial {
+            run: usize,
+            matched: Vec<(usize, usize)>,
+            flickered: usize,
+            battles: usize,
+            min_kept: usize,
+        }
+        let mut seen_placements: Vec<(usize, isize)> = Vec::new();
+        let mut partials: Vec<Partial> = Vec::new();
+        let inside = |shown: isize| usize::try_from(shown).ok().filter(|i| *i < seen.len());
+        for row in 0..seen.len() {
+            if handled[row] || seen[row].is_none() {
+                continue;
+            }
+            for at in 0..kept.len() {
+                if !same(row, at) || taken.contains(&at) {
+                    continue;
+                }
+                let placement = (stands[at].0, stands[at].1 - row as isize);
+                if seen_placements.contains(&placement) {
+                    continue;
+                }
+                seen_placements.push(placement);
+                // Map every visible row in this run's span to its kept index.
+                let mut slots: Vec<Option<usize>> = vec![None; seen.len()];
+                slots[row] = Some(at);
+                for (step, next) in [(-1, &above), (1, &below)] {
+                    let (mut shown, mut known) = (row as isize + step, next[at]);
+                    while let (Some(here), Some(k)) = (inside(shown), known) {
+                        slots[here] = Some(k);
+                        (shown, known) = (shown + step, next[k]);
+                    }
+                }
+                // Verify consistency with any already-told rows.
+                let consistent_told = (0..seen.len()).all(|r| match (told[r], slots[r]) {
+                    (Some(t), Some(k)) => t == k || twice(t, k),
+                    (Some(t), None) => stands[t].0 != placement.0,
+                    _ => true,
+                });
+                if !consistent_told {
+                    continue;
+                }
+                let mut matched = Vec::new();
+                let mut total_matched = 0usize;
+                let mut flickered = Vec::new();
+                let mut hard_conflict = false;
+                for r in 0..seen.len() {
+                    let Some(k) = slots[r] else {
+                        continue;
+                    };
+                    if told[r].is_some() {
+                        total_matched += 1;
+                    } else if let Some(s) = &seen[r] {
+                        if same(r, k) && !taken.contains(&k) {
+                            total_matched += 1;
+                            matched.push((r, k));
+                        } else if plate_flicker(s, &kept[k]) {
+                            flickered.push(r);
+                        } else {
+                            hard_conflict = true;
+                            break;
+                        }
+                    }
+                }
+                if !hard_conflict
+                    && flickered.len() == 1
+                    && total_matched >= 2
+                    && !matched.is_empty()
+                {
+                    let battles = matched
+                        .iter()
+                        .filter(|&&(_, k)| kept[k].battle.is_some())
+                        .count();
+                    let min_kept = matched.iter().map(|&(_, k)| k).min().unwrap_or(usize::MAX);
+                    partials.push(Partial {
+                        run: placement.0,
+                        matched,
+                        flickered: flickered[0],
+                        battles,
+                        min_kept,
+                    });
+                }
+            }
+        }
+        if !partials.is_empty() {
+            let first = &partials[0];
+            let all_same_run = partials.iter().all(|p| {
+                p.flickered == first.flickered
+                    && p.matched.len() == first.matched.len()
+                    && p.matched
+                        .iter()
+                        .zip(&first.matched)
+                        .all(|(&(r1, k1), &(r2, k2))| r1 == r2 && (k1 == k2 || twice(k1, k2)))
+            });
+            if all_same_run {
+                let best = partials
+                    .iter()
+                    .max_by_key(|p| (p.battles, runs[&p.run], std::cmp::Reverse(p.min_kept)))
+                    .expect("non-empty partials");
+                for &(r, k) in &best.matched {
+                    matches[r] = Match::Likely(k);
+                    taken.push(k);
+                    handled[r] = true;
+                }
+                matches[best.flickered] = Match::Unsure(None);
+                handled[best.flickered] = true;
+            } else {
+                // Multiple distinct non-duplicate runs fit with 1 flicker: never duplicate
+                // into `New`; report `Unsure` (carrying read status if all candidates agree).
+                for r in 0..seen.len() {
+                    if handled[r] {
+                        continue;
+                    }
+                    let matched_kept: Vec<usize> = partials
+                        .iter()
+                        .filter_map(|p| p.matched.iter().find(|&&(mr, _)| mr == r).map(|&(_, k)| k))
+                        .collect();
+                    let touched_flicker = partials.iter().any(|p| p.flickered == r);
+                    if matched_kept.len() == partials.len() && !touched_flicker {
+                        let read = kept[matched_kept[0]].battle.is_some();
+                        let agreed = matched_kept
+                            .iter()
+                            .all(|&k| kept[k].battle.is_some() == read);
+                        matches[r] = Match::Unsure(agreed.then_some(read));
+                        handled[r] = true;
+                    } else if !matched_kept.is_empty() || touched_flicker {
+                        matches[r] = Match::Unsure(None);
+                        handled[r] = true;
+                    }
+                }
+            }
+        }
+    }
+
     let alone = |at: usize| above[at].is_none() && below[at].is_none();
     for row in (0..seen.len()).rev() {
-        let (None, Some(sighting)) = (told[row], &seen[row]) else {
+        let (false, Some(sighting)) = (handled[row], &seen[row]) else {
             continue;
         };
         let free = |at: &usize| same(row, *at) && !taken.contains(at);
@@ -312,7 +560,29 @@ pub fn align(kept: &[Listed], seen: &[Option<Sighting>], carried: &[Option<i64>]
         } else if let Some(one) = one(&fitting) {
             fitting = vec![one];
         }
+        // If this unmatched row sits immediately beside an already-told row whose existing
+        // kept neighbor matches it except for opponent plate, treat it as a plate flicker
+        // (`Unsure(None)`) rather than inserting a duplicate `New` row and severing the link.
+        let adjacent_flicker = || {
+            beside(row).into_iter().enumerate().any(|(side, adj)| {
+                let Some(adj_row) = adj else {
+                    return false;
+                };
+                let Some(adj_kept) = told[adj_row] else {
+                    return false;
+                };
+                // side 0 is `row - 1` (above `row`), so `row` is `below[adj_kept]`.
+                // side 1 is `row + 1` (below `row`), so `row` is `above[adj_kept]`.
+                let expected = if side == 0 {
+                    below[adj_kept]
+                } else {
+                    above[adj_kept]
+                };
+                expected.is_some_and(|exp| plate_flicker(sighting, &kept[exp]))
+            })
+        };
         matches[row] = match fitting[..] {
+            [] if adjacent_flicker() => Match::Unsure(None),
             [] => Match::New,
             [only] if alone(only) => {
                 told[row] = Some(only);
@@ -900,12 +1170,105 @@ mod tests {
 
     #[test]
     fn rows_side_by_side_are_two_kept_only_where_the_rows_beyond_them_fit_too() {
-        // The rows of the players 5, 6 and 7 were kept; the list shows 5, 6 and 8: other
-        // rows (the players 5 and 6 fought again).
+        // The rows of the players 5, 6 and 7 were kept; the list shows 5, 6 and 8 with a
+        // different fight result or non-overlapping time: genuinely other rows.
         let kept = kept(&[&[(5, 9000), (6, 8990), (7, 8980)]]);
+        let lost_8 = Some(Sighting {
+            fight: Fight {
+                won: false,
+                ..fight(8)
+            },
+            range: (8920, 8980),
+        });
+        assert_eq!(
+            fresh(&kept, &[seen(5, 9000), seen(6, 8990), lost_8]),
+            [New, New, New],
+            "different result on third row is not a plate flicker"
+        );
+        assert_eq!(
+            fresh(&kept, &[seen(5, 9000), seen(6, 8990), seen(8, 8500)]),
+            [New, New, New],
+            "non-overlapping time on third row is not a plate flicker"
+        );
+        // When only the opponent plate differs at the same (attacked, won, time), treat it
+        // as a 1-row plate flicker so the 2 intact rows are not duplicated into Match::New.
         assert_eq!(
             fresh(&kept, &[seen(5, 9000), seen(6, 8990), seen(8, 8980)]),
-            [New, New, New]
+            [Likely(0), Likely(1), Unsure(None)]
+        );
+    }
+
+    #[test]
+    fn one_flickered_row_in_three_does_not_duplicate_intact_rows() {
+        let mut rows = kept(&[&[(11, 9000), (45, 9000), (10, 9000)]]);
+        rows[0].battle = Some(308);
+        rows[1].battle = Some(307);
+        rows[2].battle = Some(306);
+
+        // Top row flickers to an unregistered (-1) or split plate.
+        assert_eq!(
+            fresh(&rows, &[seen(-1, 9000), seen(45, 9000), seen(10, 9000)]),
+            [Unsure(None), Likely(1), Likely(2)],
+            "top row flicker preserves middle and bottom rows"
+        );
+        // Middle row flickers.
+        assert_eq!(
+            fresh(&rows, &[seen(11, 9000), seen(-1, 9000), seen(10, 9000)]),
+            [Likely(0), Unsure(None), Likely(2)],
+            "middle row flicker preserves top and bottom rows"
+        );
+        // Bottom row flickers.
+        assert_eq!(
+            fresh(&rows, &[seen(11, 9000), seen(45, 9000), seen(-1, 9000)]),
+            [Likely(0), Likely(1), Unsure(None)],
+            "bottom row flicker preserves top and middle rows"
+        );
+        // Two of three rows flickering is rejected (no false match on 1 row alone).
+        assert_eq!(
+            fresh(&rows, &[seen(-1, 9000), seen(-2, 9000), seen(10, 9000)]),
+            [New, New, New],
+            "two flickering rows do not trigger 1-row partial fallback"
+        );
+        // Carried intact rows prevent an adjacent flickered row from becoming Match::New.
+        assert_eq!(
+            align(
+                &rows,
+                &[seen(11, 9000), seen(45, 9000), seen(-1, 9000)],
+                &[Some(100), Some(101), None],
+            ),
+            [Kept(0), Kept(1), Unsure(None)],
+            "carried rows block adjacent plate flicker from creating New row"
+        );
+    }
+
+    #[test]
+    fn broken_chain_with_duplicate_runs_prefers_read_rows_and_bridges_via_twice() {
+        // Reproduces the exact duplicate/split DB topology:
+        // Run A: 100(11,r) -> 101(45,r) -> 102(10,r) -> 103(20,u)   (103 is unread dup of 105)
+        // Run B: 104(999,u)-> 105(20,r) -> 106(11,r)                (104 is flicker of 102)
+        // Run C: 107(888,u)-> 108(45,u) -> 109(10,u)                (unread duplicate run)
+        let mut rows = kept(&[
+            &[(11, 9000), (45, 9000), (10, 9000), (20, 9000)],
+            &[(999, 9000), (20, 9000), (11, 9000)],
+            &[(888, 9000), (45, 9000), (10, 9000)],
+        ]);
+        rows[0].battle = Some(308);
+        rows[1].battle = Some(307);
+        rows[2].battle = Some(306);
+        rows[5].battle = Some(305);
+        rows[6].battle = Some(304);
+
+        // Viewing [10, 20, 11] must resolve to the read rows [102r, 105r, 106r], never
+        // the unread duplicates 109u or 103u.
+        assert_eq!(
+            fresh(&rows, &[seen(10, 9000), seen(20, 9000), seen(11, 9000)]),
+            [Kept(2), Kept(5), Kept(6)]
+        );
+        // Even with a flicker on the top row of [11, 45, 10], duplicate runs resolve to
+        // the read run (101r, 102r) rather than the unread duplicate run (108u, 109u).
+        assert_eq!(
+            fresh(&rows, &[seen(-1, 9000), seen(45, 9000), seen(10, 9000)]),
+            [Unsure(None), Likely(1), Likely(2)]
         );
     }
 

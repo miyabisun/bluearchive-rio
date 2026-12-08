@@ -121,7 +121,7 @@ fn the_opponents_name_is_the_plate_of_the_battle_records() {
     let attacker = record.attacker.plate.expect("a named attacker");
     assert!(own.same(&attacker), "one name on both screens");
     assert!(!name.same(&attacker), "the opponent is another player");
-    for width in [1600, 1920] {
+    for width in [1280, 1600, 1920] {
         let small = opponent::name(&drawn(&dialog, width)).expect("the name at {width}");
         assert!(small.same(&name), "the same name at {width}");
     }
@@ -135,7 +135,7 @@ fn the_word_in_a_hidden_names_place_is_told_from_a_players_name() {
     assert!(word.hidden(), "匿名");
     let user = history::name(&record, false).expect("the user's name");
     assert!(!user.hidden(), "a player's name");
-    for width in [1600, 1920] {
+    for width in [1280, 1600, 1920] {
         let small = history::name(&drawn(&record, width), true).expect("the word at {width}");
         assert!(small.hidden(), "匿名 at {width}");
     }
@@ -148,7 +148,7 @@ fn the_word_in_a_hidden_names_place_is_told_from_a_players_name() {
     let mut hiding = dialog.clone();
     let line = imageops::crop_imm(&record, 1836, 312, 428, 52).to_image();
     imageops::replace(&mut hiding, &line, 482, 487);
-    for width in [2370, 1920, 1600] {
+    for width in [2370, 1920, 1600, 1280] {
         let name = opponent::name(&drawn(&hiding, width));
         assert_eq!(Who::of(name.as_ref()), Who::Hidden, "匿名 at {width}");
     }

@@ -248,3 +248,206 @@ fn four_by_three_1280x960_centered_modal_list_reads_all_rows() {
         );
     }
 }
+
+#[test]
+fn four_by_three_1280x960_scroll_reobservation_keeps_read_state_stable() {
+    use std::{
+        path::Path,
+        time::{Duration, Instant},
+    };
+
+    use bluearchive_rio::{
+        history::{Battle, Fighter, Party, Plate},
+        store::Store,
+        watch::Listing,
+    };
+    use image::{GrayImage, Luma};
+
+    let reader = Reader::new();
+    let native = screen("list-six");
+    let scaled_1280 = drawn(&native, 1280);
+    let mut canvas = RgbImage::new(1280, 960);
+    imageops::replace(
+        &mut canvas,
+        &scaled_1280,
+        0,
+        ((960 - scaled_1280.height()) / 2) as i64,
+    );
+
+    let native_rows = reader.list(&native).expect("native list-six reads");
+    let rows_1280 = reader.list(&canvas).expect("1280x960 list-six reads");
+    let pic_1280 = list::picture(&canvas).expect("1280x960 picture");
+    assert_eq!(rows_1280.len(), 3);
+
+    // Plates read at 1280x960 must match native plates on all 3 rows.
+    for (idx, (n, s)) in native_rows.iter().zip(&rows_1280).enumerate() {
+        let np = n.row.as_ref().and_then(|r| r.opponent.as_ref()).unwrap();
+        let sp = s.row.as_ref().and_then(|r| r.opponent.as_ref()).unwrap();
+        assert!(
+            np.same(sp) && sp.same(np),
+            "list-six row {idx} plate matches between native and 1280x960"
+        );
+    }
+
+    // Seed all 3 rows from native frames and mark all 3 as read in SQLite.
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let mut listing = Listing::default();
+    let start = Instant::now();
+    let clock = 1_796_700_000i64;
+    let pic_native = list::picture(&native).expect("native picture");
+    let _ = listing
+        .see(&store, &native_rows, &pic_native, Some(clock), clock, start)
+        .unwrap();
+    let seeded = listing
+        .see(
+            &store,
+            &native_rows,
+            &pic_native,
+            Some(clock),
+            clock,
+            start + Duration::from_millis(50),
+        )
+        .unwrap()
+        .expect("seeded marks");
+    assert_eq!(seeded.len(), 3);
+    let listed = store.listed(0).unwrap();
+    assert_eq!(listed.len(), 3);
+    for (idx, item) in listed.iter().enumerate() {
+        let team = [10005, 10037, 16010, 10124, 20016, 20053].map(|student| Fighter {
+            student,
+            damage: 1000 + (idx as u32) * 100,
+        });
+        let b = Battle {
+            attacker: Party { plate: None, team },
+            defender: Party {
+                plate: native_rows[idx]
+                    .row
+                    .as_ref()
+                    .and_then(|r| r.opponent.clone()),
+                team,
+            },
+            attacker_won: item.fight.won,
+            user_attacked: item.fight.attacked,
+        };
+        let saved = store.keep(&b).unwrap();
+        store.link(item.id, saved.id).unwrap();
+    }
+
+    // Re-observe at 1280x960 (simulating reopening / scrolling back to the same 3 rows).
+    listing.miss(false);
+    let m1 = listing
+        .see(
+            &store,
+            &rows_1280,
+            &pic_1280,
+            Some(clock),
+            clock + 1,
+            start + Duration::from_secs(1),
+        )
+        .unwrap()
+        .expect("1280x960 frame 1");
+    assert!(
+        m1.iter().all(|&(_, read)| read),
+        "all 3 rows immediately read at 1280x960 frame 1"
+    );
+    let m2 = listing
+        .see(
+            &store,
+            &rows_1280,
+            &pic_1280,
+            Some(clock),
+            clock + 1,
+            start + Duration::from_secs(1) + Duration::from_millis(50),
+        )
+        .unwrap()
+        .expect("1280x960 frame 2");
+    assert!(
+        m2.iter().all(|&(_, read)| read),
+        "all 3 rows stay read at 1280x960 frame 2"
+    );
+    assert_eq!(
+        store.listed(0).unwrap().len(),
+        3,
+        "zero duplicates on 1280x960"
+    );
+
+    // Simulate 2 consecutive frames where row 1 has a garbled/occluded name plate at 1280x960
+    // (fresh scroll landing, carried empty).
+    let mut garbled_plate = GrayImage::new(72, 32);
+    for y in 6..26 {
+        for x in [8u32, 24, 40, 56] {
+            garbled_plate.put_pixel(x, y, Luma([240]));
+            garbled_plate.put_pixel(x + 1, y, Luma([240]));
+        }
+    }
+    let mut flickered = rows_1280.clone();
+    flickered[1].row.as_mut().unwrap().opponent = Some(Plate(garbled_plate));
+    listing.miss(false);
+    let f1 = listing
+        .see(
+            &store,
+            &flickered,
+            &pic_1280,
+            Some(clock),
+            clock + 2,
+            start + Duration::from_secs(2),
+        )
+        .unwrap()
+        .expect("flicker frame 1");
+    let f2 = listing
+        .see(
+            &store,
+            &flickered,
+            &pic_1280,
+            Some(clock),
+            clock + 2,
+            start + Duration::from_secs(2) + Duration::from_millis(50),
+        )
+        .unwrap()
+        .expect("flicker frame 2");
+    assert_eq!(
+        f1.iter().filter(|&&(_, read)| read).count(),
+        2,
+        "intact rows stay read during flicker frame 1"
+    );
+    assert_eq!(
+        f2.iter().filter(|&&(_, read)| read).count(),
+        2,
+        "intact rows stay read during flicker frame 2"
+    );
+    assert_eq!(
+        store.listed(0).unwrap().len(),
+        3,
+        "zero duplicate list_rows inserted during 1-row flicker"
+    );
+
+    // Dimmed frame (50% brightness): list reads 0 rows and leaves DB/state undisturbed.
+    let mut dimmed = canvas.clone();
+    for px in dimmed.pixels_mut() {
+        px.0 = px.0.map(|c| c / 2);
+    }
+    assert!(
+        reader.list(&dimmed).is_none_or(|r| r.is_empty()),
+        "dimmed 1280x960 frame yields no readable rows"
+    );
+
+    // Return to clean 1280x960 frame: all 3 rows remain read with zero duplicates.
+    listing.miss(false);
+    let recovered = listing
+        .see(
+            &store,
+            &rows_1280,
+            &pic_1280,
+            Some(clock),
+            clock + 3,
+            start + Duration::from_secs(3),
+        )
+        .unwrap()
+        .expect("recovered frame");
+    assert_eq!(recovered.len(), 3);
+    assert!(
+        recovered.iter().all(|&(_, read)| read),
+        "all 3 rows stay read after recovery"
+    );
+    assert_eq!(store.listed(0).unwrap().len(), 3);
+}

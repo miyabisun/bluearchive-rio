@@ -368,4 +368,27 @@ fn ranking_plate_matches_battle_record_plate_for_same_player() {
         !rank1_plate.same(attacker_plate),
         "different player plate does not match"
     );
+    for width in [1280, 1600, 1920] {
+        let rows_scaled = reader
+            .ranking(&drawn(&ranking, width))
+            .unwrap_or_else(|| panic!("ranking reads at {width}"));
+        let r2_scaled = rows_scaled[1]
+            .row
+            .as_ref()
+            .and_then(|r| r.plate.as_ref())
+            .unwrap_or_else(|| panic!("rank 2 plate at {width}"));
+        let r1_scaled = rows_scaled[0]
+            .row
+            .as_ref()
+            .and_then(|r| r.plate.as_ref())
+            .unwrap_or_else(|| panic!("rank 1 plate at {width}"));
+        assert!(
+            r2_scaled.same(attacker_plate) && attacker_plate.same(r2_scaled),
+            "same player ranking plate at {width} matches battle record plate"
+        );
+        assert!(
+            !r1_scaled.same(attacker_plate) && !attacker_plate.same(r1_scaled),
+            "different player ranking plate at {width} does not match battle record plate"
+        );
+    }
 }

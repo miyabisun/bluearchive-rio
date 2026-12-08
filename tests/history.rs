@@ -262,21 +262,259 @@ fn other_window_sizes_read_the_same_or_nothing() {
 fn a_player_is_known_by_the_name_drawn() {
     let reader = Reader::new();
     let native = reader.read(&fixture()).expect("the record reads");
-    let smaller = reader
-        .read(&drawn(&fixture(), 1920))
-        .expect("the record reads");
-    assert!(
-        plate(&native.attacker).same(&plate(&smaller.attacker)),
-        "the attacker at another window size"
-    );
-    assert!(
-        plate(&native.defender).same(&plate(&smaller.defender)),
-        "the defender at another window size"
-    );
+    for width in [1280, 1600, 1920] {
+        let smaller = reader
+            .read(&drawn(&fixture(), width))
+            .unwrap_or_else(|| panic!("the record reads at {width}"));
+        assert!(
+            plate(&native.attacker).same(&plate(&smaller.attacker)),
+            "the attacker at {width}"
+        );
+        assert!(
+            plate(&native.defender).same(&plate(&smaller.defender)),
+            "the defender at {width}"
+        );
+        assert!(
+            !plate(&native.attacker).same(&plate(&smaller.defender)),
+            "the attacker is not the defender at {width}"
+        );
+        assert!(
+            !plate(&native.defender).same(&plate(&smaller.attacker)),
+            "the defender is not the attacker at {width}"
+        );
+    }
     assert!(
         !plate(&native.attacker).same(&plate(&native.defender)),
         "the attacker is not the defender"
     );
+}
+
+#[test]
+fn cross_fixture_plates_match_across_1280_to_native_with_zero_false_positives() {
+    use std::path::Path;
+
+    let reader = Reader::new();
+    let widths = [1280u32, 1600, 1920, 2370];
+
+    // Collect guaranteed-distinct named player groups across history, list, opponent, and ranking.
+    // Each entry is `(group_id, label, Vec<Plate across widths>)`.
+    let mut groups: Vec<(usize, String, Vec<Plate>)> = Vec::new();
+    let mut next_group = 0usize;
+    let mut push_group = |label: String, plates: Vec<Plate>| {
+        assert!(!plates.is_empty(), "{label}: no plates extracted");
+        let gid = next_group;
+        next_group += 1;
+        groups.push((gid, label, plates));
+    };
+
+    // 1. Battle record fixtures: User (attacker of history), history.defender, defended.attacker,
+    // lost.attacker, attacked.defender.
+    let hist = fixture();
+    let def = defended();
+    let lst = lost();
+    let atk = attacked();
+
+    let mut user_plates = Vec::new();
+    let mut hist_def_plates = Vec::new();
+    let mut def_atk_plates = Vec::new();
+    let mut lost_atk_plates = Vec::new();
+    let mut atk_def_plates = Vec::new();
+
+    for width in widths {
+        let h = reader
+            .read(&drawn(&hist, width))
+            .unwrap_or_else(|| panic!("history@{width}"));
+        user_plates.push(plate(&h.attacker));
+        hist_def_plates.push(plate(&h.defender));
+
+        let d = reader
+            .read(&drawn(&def, width))
+            .unwrap_or_else(|| panic!("defended@{width}"));
+        user_plates.push(plate(&d.defender));
+        def_atk_plates.push(plate(&d.attacker));
+
+        let l = reader
+            .read(&drawn(&lst, width))
+            .unwrap_or_else(|| panic!("lost@{width}"));
+        user_plates.push(plate(&l.defender));
+        lost_atk_plates.push(plate(&l.attacker));
+
+        let a = reader
+            .read(&drawn(&atk, width))
+            .unwrap_or_else(|| panic!("attacked@{width}"));
+        user_plates.push(plate(&a.attacker));
+        atk_def_plates.push(plate(&a.defender));
+    }
+
+    // Also include opponent dialog name (distinct from User) and list fixtures.
+    let opp = screen("opponent");
+    let mut opp_plates = Vec::new();
+    for width in widths {
+        if let Some(p) = bluearchive_rio::opponent::name(&drawn(&opp, width)) {
+            opp_plates.push(p);
+        }
+    }
+    assert_eq!(
+        opp_plates.len(),
+        widths.len(),
+        "opponent reads at all widths"
+    );
+
+    // Verify battle-record plates match their own native plate at every width (1280..2370).
+    for (label, list) in [
+        ("user", &user_plates),
+        ("hist_def", &hist_def_plates),
+        ("def_atk", &def_atk_plates),
+        ("lost_atk", &lost_atk_plates),
+        ("atk_def", &atk_def_plates),
+        ("opponent", &opp_plates),
+    ] {
+        let native = list.last().expect("native plate");
+        for (idx, p) in list.iter().enumerate() {
+            assert!(
+                native.same(p) && p.same(native),
+                "{label}: sample {idx} must match native plate"
+            );
+            assert!(
+                !p.hidden(),
+                "{label}: named plate must not match hidden word"
+            );
+        }
+    }
+
+    // Known distinct history/opponent pairs: User vs every opponent, and distinct pairs
+    // established in unit tests (`defended.attacker` != `history.defender`,
+    // `lost.attacker` != `defended.attacker`, `attacked.defender` != `history.defender`).
+    for (la, a_list, lb, b_list) in [
+        ("user", &user_plates, "hist_def", &hist_def_plates),
+        ("user", &user_plates, "def_atk", &def_atk_plates),
+        ("user", &user_plates, "lost_atk", &lost_atk_plates),
+        ("user", &user_plates, "atk_def", &atk_def_plates),
+        ("user", &user_plates, "opponent", &opp_plates),
+        ("def_atk", &def_atk_plates, "hist_def", &hist_def_plates),
+        ("lost_atk", &lost_atk_plates, "def_atk", &def_atk_plates),
+        ("atk_def", &atk_def_plates, "hist_def", &hist_def_plates),
+    ] {
+        for pa in a_list {
+            for pb in b_list {
+                assert!(
+                    !pa.same(pb) && !pb.same(pa),
+                    "false positive between {la} and {lb}"
+                );
+            }
+        }
+    }
+
+    // 2. Battle-history list fixtures: verify 1280..2370 self-consistency and distinct rows.
+    let list_img = screen("list");
+    let mut list_r1 = Vec::new();
+    let mut list_r2 = Vec::new();
+    for width in widths {
+        let shown = reader
+            .list(&drawn(&list_img, width))
+            .unwrap_or_else(|| panic!("list@{width}"));
+        list_r1.push(
+            shown[1]
+                .row
+                .as_ref()
+                .and_then(|r| r.opponent.clone())
+                .unwrap_or_else(|| panic!("list row 1@{width}")),
+        );
+        list_r2.push(
+            shown[2]
+                .row
+                .as_ref()
+                .and_then(|r| r.opponent.clone())
+                .unwrap_or_else(|| panic!("list row 2@{width}")),
+        );
+    }
+    for (label, list) in [("list_r1", &list_r1), ("list_r2", &list_r2)] {
+        let native = list.last().expect("native");
+        for p in list {
+            assert!(native.same(p) && p.same(native), "{label} matches native");
+            assert!(!p.hidden());
+        }
+    }
+    for pa in &list_r1 {
+        for pb in &list_r2 {
+            assert!(!pa.same(pb), "list distinct rows must not match");
+        }
+    }
+
+    let list_six = screen("list-six");
+    let mut six_r0 = Vec::new();
+    let mut six_r1 = Vec::new();
+    let mut six_r2 = Vec::new();
+    for width in widths {
+        let shown = reader
+            .list(&drawn(&list_six, width))
+            .unwrap_or_else(|| panic!("list-six@{width}"));
+        six_r0.push(shown[0].row.as_ref().unwrap().opponent.clone().unwrap());
+        six_r1.push(shown[1].row.as_ref().unwrap().opponent.clone().unwrap());
+        six_r2.push(shown[2].row.as_ref().unwrap().opponent.clone().unwrap());
+    }
+    for (p1, p2) in six_r1.iter().zip(&six_r2) {
+        assert!(
+            p1.same(p2) && p2.same(p1),
+            "same opponent on two list-six rows"
+        );
+    }
+    for p0 in &six_r0 {
+        for p1 in &six_r1 {
+            assert!(!p0.same(p1), "distinct opponents on list-six");
+        }
+    }
+
+    // 3. Ranking fixtures: distinct ranks in the same roster are guaranteed distinct players.
+    for (fname, row_indices) in [
+        ("ranking_top_0", &[0usize, 1][..]),
+        ("ranking_45", &[0usize][..]),
+        ("ranking_mid_0", &[0usize][..]),
+        ("ranking_low_0", &[0usize][..]),
+        ("ranking_end_0", &[0usize, 1][..]),
+    ] {
+        let path = format!("tests/fixtures/{fname}.png");
+        if !Path::new(&path).exists() {
+            continue;
+        }
+        let img = screen(fname);
+        for &idx in row_indices {
+            let mut plates = Vec::new();
+            for width in widths {
+                if let Some(shown) = reader.ranking(&drawn(&img, width))
+                    && let Some(row) = shown.get(idx).and_then(|s| s.row.as_ref())
+                    && let Some(p) = &row.plate
+                {
+                    plates.push(p.clone());
+                }
+            }
+            let native = plates.last().expect("native ranking plate");
+            for p in &plates {
+                assert!(
+                    native.same(p) && p.same(native),
+                    "{fname}[{idx}] must match native across widths"
+                );
+                assert!(!p.hidden());
+            }
+            push_group(format!("{fname}[{idx}]"), plates);
+        }
+    }
+    // Every pair of distinct ranking players must have 0 false positives across all widths.
+    for i in 0..groups.len() {
+        for j in i + 1..groups.len() {
+            assert_ne!(groups[i].0, groups[j].0);
+            for pa in &groups[i].2 {
+                for pb in &groups[j].2 {
+                    assert!(
+                        !pa.same(pb) && !pb.same(pa),
+                        "false positive between ranking {} and {}",
+                        groups[i].1,
+                        groups[j].1
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]

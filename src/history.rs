@@ -691,19 +691,37 @@ fn digit_cuts(frame: &RgbImage, right: bool, slot: usize) -> Option<Vec<Vec<Gray
 /// A gap this wide (on the measured screen) parts the level from the name: within
 /// "Lv.90" and within a name the gaps measured 8 at most, between the two 17 at least.
 const NAME_GAP: f32 = 13.0;
+/// Minimum peak ink in a column to extend a name's left/right crop boundary (preserves
+/// thin edge strokes attenuated at 1280px without pulling in clean white/pink background).
+const PLATE_EDGE_INK: u8 = 64;
+/// Maximum allowed ink in clean background columns inside the gap between "Lv.90" and the
+/// player's name (lit white/pink background measures 0; dimmed/fading frames rise above).
+const PLATE_GAP_MAX_INK: u8 = 32;
+/// Minimum peak ink required in a valid name plate (lit plates measure >= 220 even at
+/// 1280px; white/translucent fade frames fall well below this and are rejected).
+const PLATE_MIN_PEAK: u8 = 180;
 
 /// The name of the line "Lv.90 name" in `line`: what follows the first wide gap.
 pub(crate) fn plate(line: &RgbImage, scale: f32) -> Option<Plate> {
-    let inked: Vec<bool> = (0..line.width())
-        .map(|x| (0..line.height()).any(|y| ink(line.get_pixel(x, y)) >= INKED))
+    let col_max: Vec<u8> = (0..line.width())
+        .map(|x| {
+            (0..line.height())
+                .map(|y| ink(line.get_pixel(x, y)))
+                .max()
+                .unwrap_or(0)
+        })
         .collect();
-    let end = inked.iter().rposition(|&inked| inked)? + 1;
+    let mut end = col_max.iter().rposition(|&m| m >= INKED)? + 1;
     let gap = (NAME_GAP * scale).round() as usize;
     let mut blank = 0;
     let mut seen = false;
-    let start = (0..end).find(|&x| {
-        if inked[x] {
+    let mut gap_start = 0;
+    let mut start = (0..end).find(|&x| {
+        if col_max[x] >= INKED {
             let starts = seen && blank >= gap;
+            if starts {
+                gap_start = x - blank;
+            }
             (seen, blank) = (true, 0);
             starts
         } else {
@@ -711,20 +729,68 @@ pub(crate) fn plate(line: &RgbImage, scale: f32) -> Option<Plate> {
             false
         }
     })?;
+    let min_clean = (gap / 2).max(1);
+    let clean_gap = col_max[gap_start..start]
+        .iter()
+        .filter(|&&m| m < PLATE_GAP_MAX_INK)
+        .count();
+    if clean_gap < min_clean {
+        return None;
+    }
+    let left_limit = gap_start + min_clean;
+    while start > left_limit && col_max[start - 1] >= PLATE_EDGE_INK {
+        start -= 1;
+    }
+    while end < col_max.len() && col_max[end] >= PLATE_EDGE_INK {
+        end += 1;
+    }
     let name =
         imageops::crop_imm(line, start as u32, 0, (end - start) as u32, line.height()).to_image();
     let width = (name.width() as f32 * PLATE_HEIGHT as f32 / line.height() as f32).round() as u32;
-    Some(Plate(shape(&name, ink, (width.max(1), PLATE_HEIGHT))))
+    let drawn = shape(&name, ink, (width.max(1), PLATE_HEIGHT));
+    if drawn.as_raw().iter().copied().max().unwrap_or(0) < PLATE_MIN_PEAK {
+        return None;
+    }
+    Some(Plate(drawn))
 }
 
 /// Two plates of one name may differ this much in width, and in this many strays.
 pub(crate) const PLATE_SLACK: u32 = 3;
 const PLATE_STRAYS: u32 = 4;
+/// Minimum ink in a 3x3 neighbor of the other plate to partner a dark stroke pixel (>= 160):
+/// at 1280px downscaling, thin 1px strokes attenuate from >= 64 down to ~28..63 while absent
+/// strokes stay at 0.
+const PLATE_NEIGHBOR_INK: u8 = 28;
+/// Minimum shifted ZNCC required alongside the stray bound so short names with touching
+/// anti-aliased fringes (which measure <= 0.743 across all distinct players) never collide.
+const PLATE_ZNCC_MIN: f32 = 0.80;
+/// Alignment shifts `(dy, dx)` searched by `Plate::same`: `(0, 0)` first for the common
+/// fast path, then vertical shifts up to +-2px (scroll quantization and cross-screen baseline
+/// differences) and slight +-1px horizontal shifts (edge-crop quantization at 1280px).
+const PLATE_SHIFTS: [(i32, i32); 15] = [
+    (0, 0),
+    (-1, 0),
+    (1, 0),
+    (-2, 0),
+    (2, 0),
+    (0, -1),
+    (0, 1),
+    (-1, -1),
+    (-1, 1),
+    (1, -1),
+    (1, 1),
+    (-2, -1),
+    (-2, 1),
+    (2, -1),
+    (2, 1),
+];
 
 impl Plate {
-    /// Whether two plates draw the same name: nearly as wide, and every stroke of the one
-    /// lies on or beside a stroke of the other. A window's size moves a stroke's edge by a
-    /// pixel; another letter leaves whole strokes without a partner, however long the name.
+    /// Whether two plates draw the same name: nearly as wide, and at some small alignment
+    /// shift (`dy in -2..=2, dx in -1..=1`), every stroke of the one lies on or beside a
+    /// stroke of the other (`strays <= PLATE_STRAYS`) with strong global correlation
+    /// (`ZNCC >= PLATE_ZNCC_MIN`). Another letter leaves whole strokes without a partner,
+    /// however long the name; distinct short names fail ZNCC even when fringes touch.
     pub fn same(&self, other: &Plate) -> bool {
         let (a, b) = (&self.0, &other.0);
         if a.height() != b.height() || a.width().abs_diff(b.width()) > PLATE_SLACK {
@@ -737,11 +803,17 @@ impl Plate {
             resized = imageops::resize(b, a.width(), a.height(), FilterType::Triangle);
             &resized
         };
-        let first = strays_up_to(a, b, PLATE_STRAYS);
-        if first > PLATE_STRAYS {
-            return false;
+        for (dy, dx) in PLATE_SHIFTS {
+            let first = strays_up_to_shifted(a, b, dy, dx, PLATE_STRAYS);
+            if first > PLATE_STRAYS {
+                continue;
+            }
+            let second = strays_up_to_shifted(b, a, -dy, -dx, PLATE_STRAYS - first);
+            if first + second <= PLATE_STRAYS && likeness_shifted(a, b, dy, dx) >= PLATE_ZNCC_MIN {
+                return true;
+            }
         }
-        first + strays_up_to(b, a, PLATE_STRAYS - first) <= PLATE_STRAYS
+        false
     }
 
     /// Whether the plate draws no player's name but "匿名", the word the game writes in the
@@ -775,30 +847,37 @@ impl Plate {
     }
 }
 
-/// Counts clearly inked pixels of `a` with no ink of `b` on or beside them, stopping early
-/// once the count exceeds `limit` (exact early-exit equivalent to `strays(a, b) <= limit`).
-fn strays_up_to(a: &GrayImage, b: &GrayImage, limit: u32) -> u32 {
+/// Counts clearly inked pixels (`>= 160`) of `a` at `(x, y)` with no ink (`>= PLATE_NEIGHBOR_INK`)
+/// of `b` in the 3x3 neighborhood around `(x + dx, y + dy)`, stopping early once the count
+/// exceeds `limit`.
+fn strays_up_to_shifted(a: &GrayImage, b: &GrayImage, dy: i32, dx: i32, limit: u32) -> u32 {
     let (width, height) = (a.width() as usize, a.height() as usize);
+    let (wi, hi) = (width as i32, height as i32);
     let a_raw = a.as_raw();
     let b_raw = b.as_raw();
     let mut count = 0u32;
     for y in 0..height {
-        let y0 = y.saturating_sub(1);
-        let y1 = (y + 1).min(height - 1);
+        let by = y as i32 + dy;
+        let ny0 = (by - 1).max(0);
+        let ny1 = (by + 1).min(hi - 1);
         let a_row = &a_raw[y * width..(y + 1) * width];
         for (x, &px) in a_row.iter().enumerate() {
             if px < 160 {
                 continue;
             }
-            let x0 = x.saturating_sub(1);
-            let x1 = (x + 1).min(width - 1);
+            let bx = x as i32 + dx;
+            let nx0 = (bx - 1).max(0);
+            let nx1 = (bx + 1).min(wi - 1);
             let mut has_neighbor = false;
-            'neighbor: for ny in y0..=y1 {
-                let b_row = &b_raw[ny * width..(ny + 1) * width];
-                for &bpx in &b_row[x0..=x1] {
-                    if bpx >= 64 {
-                        has_neighbor = true;
-                        break 'neighbor;
+            if ny0 <= ny1 && nx0 <= nx1 {
+                let (nx0, nx1) = (nx0 as usize, nx1 as usize);
+                'neighbor: for ny in ny0 as usize..=ny1 as usize {
+                    let b_row = &b_raw[ny * width..(ny + 1) * width];
+                    for &bpx in &b_row[nx0..=nx1] {
+                        if bpx >= PLATE_NEIGHBOR_INK {
+                            has_neighbor = true;
+                            break 'neighbor;
+                        }
                     }
                 }
             }
@@ -811,6 +890,42 @@ fn strays_up_to(a: &GrayImage, b: &GrayImage, limit: u32) -> u32 {
         }
     }
     count
+}
+
+/// Zero-mean normalized cross-correlation (ZNCC) between `a[y, x]` and `b[y + dy, x + dx]`
+/// over their overlapping rectangle; returns `-1.0` for an empty or flat overlap.
+fn likeness_shifted(a: &GrayImage, b: &GrayImage, dy: i32, dx: i32) -> f32 {
+    let (w, h) = (a.width() as i32, a.height() as i32);
+    let y0 = (-dy).max(0);
+    let y1 = (h - dy).min(h);
+    let x0 = (-dx).max(0);
+    let x1 = (w - dx).min(w);
+    if y0 >= y1 || x0 >= x1 {
+        return -1.0;
+    }
+    let width = a.width() as usize;
+    let a_raw = a.as_raw();
+    let b_raw = b.as_raw();
+    let n = ((y1 - y0) * (x1 - x0)) as f32;
+    let (mut sa, mut sb, mut saa, mut sbb, mut sab) = (0.0f32, 0.0, 0.0, 0.0, 0.0);
+    for y in y0..y1 {
+        let a_row = &a_raw[y as usize * width..(y as usize + 1) * width];
+        let b_row = &b_raw[(y + dy) as usize * width..((y + dy) as usize + 1) * width];
+        for x in x0..x1 {
+            let av = f32::from(a_row[x as usize]);
+            let bv = f32::from(b_row[(x + dx) as usize]);
+            sa += av;
+            sb += bv;
+            saa += av * av;
+            sbb += bv * bv;
+            sab += av * bv;
+        }
+    }
+    let (var_a, var_b) = (saa - sa * sa / n, sbb - sb * sb / n);
+    if var_a <= 0.0 || var_b <= 0.0 {
+        return -1.0;
+    }
+    (sab - sa * sb / n) / (var_a * var_b).sqrt()
 }
 
 /// "Win" is a fifth yellow and "Lose" has none; "Lose" is an eighth dark grey (its
@@ -1849,6 +1964,139 @@ mod tests {
         let m16 = spot_at(hd, hsc, pt, Anchor::Middle);
         let b16 = spot_at(hd, hsc, pt, Anchor::Bottom);
         assert!((t16.1 - m16.1).abs() < 0.2 && (b16.1 - m16.1).abs() < 0.2);
+    }
+
+    #[test]
+    fn plate_same_tolerates_vertical_shift_and_thin_low_res_strokes_without_false_positives() {
+        // Construct a synthetic multi-stroke name plate (width 64, height 32) with one thin
+        // stroke whose ink attenuates at 1280px downscaling.
+        let make_plate = |dy: i32, thin_ink: u8, extra_stroke: bool| -> Plate {
+            let mut img = GrayImage::new(64, 32);
+            let put = |img: &mut GrayImage, x: u32, y: i32, v: u8| {
+                if (0..32).contains(&y) {
+                    img.put_pixel(x, y as u32, Luma([v]));
+                }
+            };
+            // Three thick strokes.
+            for base_x in [6u32, 24, 46] {
+                for y in 7..25 {
+                    for dx in 0..3 {
+                        put(&mut img, base_x + dx, y + dy, 240);
+                    }
+                }
+            }
+            // Horizontal bar (thin stroke).
+            for x in 10..22 {
+                put(&mut img, x, 15 + dy, thin_ink);
+                put(&mut img, x, 16 + dy, thin_ink);
+            }
+            // Optional differing stroke in another character position.
+            if extra_stroke {
+                for y in 9..23 {
+                    for dx in 0..3 {
+                        put(&mut img, 34 + dx, y + dy, 240);
+                    }
+                }
+            }
+            Plate(img)
+        };
+
+        let native = make_plate(0, 220, false);
+        assert!(
+            native.same(&make_plate(-2, 220, false)),
+            "-2px vertical shift matches"
+        );
+        assert!(
+            native.same(&make_plate(2, 220, false)),
+            "+2px vertical shift matches"
+        );
+        assert!(
+            !native.same(&make_plate(-4, 220, false)),
+            "excessive vertical shift does not match"
+        );
+        assert!(
+            native.same(&make_plate(-1, 36, false)),
+            "1280px thinned stroke with -1px Y shift matches"
+        );
+        assert!(
+            !native.same(&make_plate(0, 0, false)),
+            "completely missing stroke must not match"
+        );
+        assert!(
+            !native.same(&make_plate(0, 220, true)),
+            "different character stroke must not match"
+        );
+
+        // Short-name false-positive guard: two different glyphs whose anti-aliased fringes
+        // overlap in a 3x3 neighborhood must still be rejected by ZNCC.
+        let mut a = GrayImage::new(24, 32);
+        let mut b = GrayImage::new(24, 32);
+        for y in 8..24 {
+            for x in 6..18 {
+                a.put_pixel(x, y, Luma([40]));
+                b.put_pixel(x, y, Luma([40]));
+            }
+        }
+        // Put strong ink on opposite halves (different shapes, low ZNCC, fringes >= 28 everywhere).
+        for y in 8..24 {
+            a.put_pixel(8, y, Luma([240]));
+            a.put_pixel(9, y, Luma([240]));
+            b.put_pixel(15, y, Luma([240]));
+            b.put_pixel(16, y, Luma([240]));
+        }
+        assert!(
+            !Plate(a).same(&Plate(b)),
+            "distinct shapes with low ZNCC must be rejected even when fringes touch"
+        );
+    }
+
+    #[test]
+    fn plate_extraction_preserves_thin_edges_and_rejects_faded_lines() {
+        use image::{Rgb, RgbImage};
+
+        let make_line = |bg: u8, text: u8, edge_val: u8| -> RgbImage {
+            let mut img = RgbImage::from_pixel(230, 28, Rgb([bg, bg, bg]));
+            // "Lv.90" block at x = 8..42.
+            for y in 6..22 {
+                for x in 8..42 {
+                    img.put_pixel(x, y, Rgb([text, text, text]));
+                }
+            }
+            // Gap x = 42..56 (> 13 * 0.54 = 7px).
+            // Name body x = 58..110, plus thin edge columns at x = 56..58 and 110..112.
+            for y in 6..22 {
+                for x in 58..110 {
+                    img.put_pixel(x, y, Rgb([text, text, text]));
+                }
+                for x in [56, 57, 110, 111] {
+                    img.put_pixel(x, y, Rgb([edge_val, edge_val, edge_val]));
+                }
+            }
+            img
+        };
+
+        let scale_1280 = 1280.0 / 2370.0;
+        // Lit background (250), dark ink (40 -> ink=255), thin edge (145 -> ink=90).
+        let sharp = super::plate(&make_line(250, 40, 40), scale_1280).expect("sharp plate");
+        let thin_edge =
+            super::plate(&make_line(250, 40, 145), scale_1280).expect("thin edge plate");
+        assert_eq!(
+            sharp.0.width(),
+            thin_edge.0.width(),
+            "thin edge columns (>= 64 ink) stay included in crop width"
+        );
+        // White/translucent faded frame (text RGB=120 -> ink=140 < 180) must be rejected.
+        assert_eq!(
+            super::plate(&make_line(250, 120, 145), scale_1280),
+            None,
+            "faded pale text rejected"
+        );
+        // Dimmed background (bg RGB=155 -> ink=70 >= 32) must be rejected.
+        assert_eq!(
+            super::plate(&make_line(155, 40, 40), scale_1280),
+            None,
+            "dimmed background rejected"
+        );
     }
 
     #[test]
