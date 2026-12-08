@@ -2002,31 +2002,43 @@ impl Store {
             .iter()
             .map(|twice| *twice && since.is_some())
             .collect();
-        let mut seen = Vec::new();
-        for (row, new) in rows.iter().zip(&new) {
-            // The opponent's number: none for a row that tells no row kept.
-            let opponent = match (row, new) {
-                (None, _) => None,
-                (Some(Row { opponent: None, .. }), _) => Some(None),
-                (Some(Row { opponent: name, .. }), true) => Some(self.opponent(name.as_ref())?),
-                (
-                    Some(Row {
-                        opponent: Some(name),
-                        ..
-                    }),
-                    false,
-                ) => self.known(name)?.map(Some),
-            };
-            seen.push(row.as_ref().zip(opponent).map(|(row, opponent)| Sighting {
-                fight: Fight {
-                    attacked: row.attacked,
-                    won: row.won,
-                    opponent,
-                },
-                range: row.ago.range(since.unwrap_or(0), clock),
-            }));
+        let mut seen = Vec::with_capacity(rows.len());
+        let mut pending: Vec<Option<&Plate>> = Vec::with_capacity(rows.len());
+        // Synthetic negative IDs represent unregistered opponents during `listing::align`
+        // without eagerly inserting rows into `players`: real SQLite IDs are always positive,
+        // and only rows saved as `Match::New` materialize a `players` row.
+        let mut next_temp_id: i64 = -1;
+        for row in rows {
+            match row {
+                None => {
+                    seen.push(None);
+                    pending.push(None);
+                }
+                Some(row) => {
+                    let (opponent, plate) = match &row.opponent {
+                        None => (None, None),
+                        Some(plate) => match self.known(plate)? {
+                            Some(id) => (Some(id), None),
+                            None => {
+                                let id = next_temp_id;
+                                next_temp_id -= 1;
+                                (Some(id), Some(plate))
+                            }
+                        },
+                    };
+                    seen.push(Some(Sighting {
+                        fight: Fight {
+                            attacked: row.attacked,
+                            won: row.won,
+                            opponent,
+                        },
+                        range: row.ago.range(since.unwrap_or(0), clock),
+                    }));
+                    pending.push(plate);
+                }
+            }
         }
-        self.tell(&seen, carried, &new)
+        self.tell_rows(&seen, carried, &new, &pending)
     }
 
     /// Tells the rows in sight of the game's list, from the top (`None` for a row that
@@ -2039,6 +2051,17 @@ impl Store {
         seen: &[Option<Sighting>],
         carried: &[Option<i64>],
         new: &[bool],
+    ) -> rusqlite::Result<Sights> {
+        let none = vec![None; seen.len()];
+        self.tell_rows(seen, carried, new, &none)
+    }
+
+    fn tell_rows(
+        &self,
+        seen: &[Option<Sighting>],
+        carried: &[Option<i64>],
+        new: &[bool],
+        pending: &[Option<&Plate>],
     ) -> rusqlite::Result<Sights> {
         let timed = new.contains(&true);
         // A row kept that ends two days before the oldest time in sight is no row in sight,
@@ -2056,7 +2079,7 @@ impl Store {
             read: Some(known.battle.is_some()),
         };
         let mut rows = Vec::new();
-        for ((row, found), new) in seen.iter().zip(matches).zip(new) {
+        for (((row, found), new), plate) in seen.iter().zip(matches).zip(new).zip(pending) {
             rows.push(match (row, found) {
                 (Some(row), Match::Kept(known)) => {
                     let known = &kept[known];
@@ -2067,15 +2090,21 @@ impl Store {
                     told(known, true)
                 }
                 (_, Match::Likely(known)) => told(&kept[known], false),
-                (Some(row), Match::New) if *new => Sight {
-                    row: Some(Told {
-                        id: self.list(row)?,
-                        sure: true,
-                        fight: row.fight,
-                        battle: None,
-                    }),
-                    read: Some(false),
-                },
+                (Some(row), Match::New) if *new => {
+                    let mut row = *row;
+                    if let Some(plate) = plate {
+                        row.fight.opponent = self.opponent(Some(plate))?;
+                    }
+                    Sight {
+                        row: Some(Told {
+                            id: self.list(&row)?,
+                            sure: true,
+                            fight: row.fight,
+                            battle: None,
+                        }),
+                        read: Some(false),
+                    }
+                }
                 (_, Match::Unsure(read)) => Sight { row: None, read },
                 _ => Sight::default(),
             });
@@ -4119,6 +4148,80 @@ mod tests {
         assert_eq!(store.known(&plate(7)).unwrap(), None, "no player is made");
         assert_eq!(ids(&told), [None, Some(first.id)]);
         assert_eq!(store.listed(0).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn store_see_does_not_insert_player_until_row_is_saved_as_new() {
+        let store = store();
+        let player_count = || -> i64 {
+            store
+                .0
+                .query_row("SELECT COUNT(*) FROM players", [], |row| row.get(0))
+                .unwrap()
+        };
+        let row = |name: u32, minutes: u32| {
+            Some(Row {
+                attacked: false,
+                won: true,
+                opponent: Some(plate(name)),
+                ago: Ago {
+                    count: minutes,
+                    unit: Unit::Minute,
+                },
+            })
+        };
+        // Seed one confirmed list row (player plate(2)).
+        let seeded = store
+            .see(&[row(2, 1)], &[None], &[true], Some(100_000), 100_000)
+            .unwrap();
+        let seeded_id = seeded.rows[0].row.expect("seeded row").id;
+        assert_eq!(player_count(), 1);
+
+        // Press-ring misread: carried points to `seeded_id` (plate(2)), while the row reads
+        // as an unregistered plate(3) with twice=true and since=Some. `align` rejects the
+        // misread as Unsure, so neither `list_rows` nor `players` may grow.
+        let rejected = store
+            .see(
+                &[row(3, 1)],
+                &[Some(seeded_id)],
+                &[true],
+                Some(100_000),
+                100_000,
+            )
+            .unwrap();
+        assert_eq!(rejected.rows[0].row, None);
+        assert_eq!(store.listed(0).unwrap().len(), 1);
+        assert_eq!(store.known(&plate(3)).unwrap(), None);
+        assert_eq!(player_count(), 1, "rejected frame must not insert player");
+
+        // Unconfirmed frames (twice=false or since=None) must not insert players either.
+        let _ = store
+            .see(&[row(4, 2)], &[None], &[false], Some(100_000), 100_000)
+            .unwrap();
+        let _ = store
+            .see(&[row(4, 2)], &[None], &[true], None, 100_000)
+            .unwrap();
+        assert_eq!(store.known(&plate(4)).unwrap(), None);
+        assert_eq!(player_count(), 1);
+
+        // Two Match::New rows sharing the same unregistered opponent in one frame create
+        // exactly one player row and reuse its positive ID on both `list_rows` rows.
+        let added = store
+            .see(
+                &[row(5, 3), row(5, 4)],
+                &[None, None],
+                &[true, true],
+                Some(100_000),
+                100_000,
+            )
+            .unwrap();
+        let id_a = added.rows[0].row.expect("first new row").fight.opponent;
+        let id_b = added.rows[1].row.expect("second new row").fight.opponent;
+        assert!(id_a.is_some_and(|id| id > 0));
+        assert_eq!(id_a, id_b);
+        assert_eq!(id_a, store.known(&plate(5)).unwrap());
+        assert_eq!(player_count(), 2);
+        assert_eq!(store.listed(0).unwrap().len(), 3);
     }
 
     #[test]

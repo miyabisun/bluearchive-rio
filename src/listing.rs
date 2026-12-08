@@ -556,8 +556,9 @@ pub enum Pointed {
     /// The row in full sight at this index.
     Row(usize),
     /// The row at this index, by the ring the game draws where a press lands: the press
-    /// that opened the record, whatever the pointer is over.
-    Pressed(usize),
+    /// that opened the record, whatever the pointer is over. `over` keeps the row under
+    /// the cursor, if any, as a fallback when the pressed row disagrees with the record.
+    Pressed { row: usize, over: Option<usize> },
     /// The game, but none of the rows in full sight.
     Elsewhere,
     /// Not known: the pointer is not over the game.
@@ -588,27 +589,66 @@ pub struct Told {
 }
 
 /// The row a record was opened from: the rows the list showed last (`None` for a row not
-/// told), what the pointer was over then, the fight the record shows and the battle's
-/// number. The row the press lay on, where the game's ring showed it, if it tells the
-/// record's fight, and no other. Without the ring, of the rows that tell the record's
-/// fight: the one under the pointer; or else the one that has this record already; or else
-/// the first that has none. A touch moves no pointer, so the pointer only chooses among
-/// rows that tell the same; a row that has another record is taken only from under the
-/// pointer.
+/// told), what the pointer or press ring showed then, the fight the record shows and the
+/// battle's number.
+///
+/// When a press ring was seen (`Pointed::Pressed`):
+/// - If the pressed row tells the record's fight, it is that row.
+/// - If the pressed row is untold (`None`), return `None` so another row is not mislinked.
+/// - If the pressed row tells another fight (stale or mismatched press), fall back to the
+///   cursor row (`over`) if it tells the fight (stopping with `None` if `over` is untold and
+///   no row already holds this `battle`), then to the row holding this `battle`, then to a
+///   unique unlinked matching row only when every visible row is told.
+///
+/// Without a press ring: of the rows that tell the record's fight, take the one under the
+/// pointer (stopping if the pointer is over an untold row and no row holds this `battle`),
+/// else the row holding this `battle`, else the first unlinked matching row.
 pub fn opened(rows: &[Option<Told>], pointed: Pointed, fight: Fight, battle: i64) -> Option<i64> {
-    if let Pointed::Pressed(at) = pointed {
-        let pressed = rows.get(at)?.as_ref().filter(|row| row.fight == fight);
-        return pressed.map(|row| row.id);
-    }
     let told = rows
         .iter()
         .enumerate()
         .filter_map(|(at, row)| Some((at, row.as_ref()?)));
     let like: Vec<(usize, &Told)> = told.filter(|(_, row)| row.fight == fight).collect();
-    let pointed = like.iter().find(|(at, _)| pointed == Pointed::Row(*at));
     let own = like.iter().find(|(_, row)| row.battle == Some(battle));
+    let cursor_at = |at: usize| match rows.get(at) {
+        Some(Some(row)) if row.fight == fight => Some(Some(row.id)),
+        Some(None) => Some(own.map(|(_, row)| row.id)),
+        _ => None,
+    };
+    if let Pointed::Pressed { row: at, over } = pointed {
+        match rows.get(at) {
+            Some(Some(row)) if row.fight == fight => return Some(row.id),
+            Some(None) => return None,
+            _ => {}
+        }
+        if let Some(at) = over
+            && let Some(resolved) = cursor_at(at)
+        {
+            return resolved;
+        }
+        if let Some((_, row)) = own {
+            return Some(row.id);
+        }
+        if rows.iter().any(Option::is_none) {
+            return None;
+        }
+        let free: Vec<&Told> = like
+            .iter()
+            .filter(|(_, row)| row.battle.is_none())
+            .map(|(_, row)| *row)
+            .collect();
+        return match free[..] {
+            [only] => Some(only.id),
+            _ => None,
+        };
+    }
+    if let Pointed::Row(at) = pointed
+        && let Some(resolved) = cursor_at(at)
+    {
+        return resolved;
+    }
     let free = like.iter().find(|(_, row)| row.battle.is_none());
-    pointed.or(own).or(free).map(|(_, row)| row.id)
+    own.or(free).map(|(_, row)| row.id)
 }
 
 #[cfg(test)]
@@ -1260,16 +1300,160 @@ mod tests {
     #[test]
     fn a_record_is_the_row_the_press_lay_on() {
         let twins = [told(11, 1, None), told(12, 1, None), None];
-        assert_eq!(opened(&twins, Pointed::Pressed(1), fight(1), 7), Some(12));
         assert_eq!(
-            opened(&twins, Pointed::Pressed(2), fight(1), 7),
+            opened(
+                &twins,
+                Pointed::Pressed {
+                    row: 1,
+                    over: Some(0)
+                },
+                fight(1),
+                7
+            ),
+            Some(12)
+        );
+        assert_eq!(
+            opened(
+                &twins,
+                Pointed::Pressed {
+                    row: 2,
+                    over: Some(0)
+                },
+                fight(1),
+                7
+            ),
             None,
             "a row not told: no other row is the record's"
         );
         assert_eq!(
-            opened(&twins, Pointed::Pressed(0), fight(2), 7),
+            opened(&twins, Pointed::Pressed { row: 0, over: None }, fight(2), 7),
             None,
-            "the row tells another fight"
+            "the row tells another fight and no row matches"
+        );
+    }
+
+    #[test]
+    fn mismatched_press_falls_back_to_cursor_or_unique_match_without_mislinking() {
+        // Stale press on row 0 (fight 1) while opening fight 2:
+        // 1. Cursor on row 1 (fight 2) recovers row 12 even when an untold `?` row exists.
+        let with_unknown = [told(11, 1, None), told(12, 2, None), None];
+        assert_eq!(
+            opened(
+                &with_unknown,
+                Pointed::Pressed {
+                    row: 0,
+                    over: Some(1)
+                },
+                fight(2),
+                7
+            ),
+            Some(12),
+            "cursor on matching row recovers from mismatched press"
+        );
+        // 2. Without cursor on row 1, presence of `?` blocks unique fallback to avoid mislinking.
+        assert_eq!(
+            opened(
+                &with_unknown,
+                Pointed::Pressed { row: 0, over: None },
+                fight(2),
+                7
+            ),
+            None,
+            "unknown row prevents unassisted unique fallback"
+        );
+        // 3. Cursor directly over `?` stops fallback without mislinking.
+        assert_eq!(
+            opened(
+                &with_unknown,
+                Pointed::Pressed {
+                    row: 0,
+                    over: Some(2)
+                },
+                fight(2),
+                7
+            ),
+            None,
+            "cursor on unknown row must not mislink to another row"
+        );
+        // 4. All rows known and a unique unlinked match exists -> safe fallback without cursor.
+        let all_known = [told(11, 1, None), told(12, 2, None)];
+        assert_eq!(
+            opened(
+                &all_known,
+                Pointed::Pressed { row: 0, over: None },
+                fight(2),
+                7
+            ),
+            Some(12),
+            "unique unlinked match recovers when no unknown rows exist"
+        );
+        // 5. Multiple unlinked rows with the same opponent: cursor resolves, absence stays None.
+        let twins = [told(11, 1, None), told(12, 2, None), told(13, 2, None)];
+        assert_eq!(
+            opened(&twins, Pointed::Pressed { row: 0, over: None }, fight(2), 7),
+            None,
+            "ambiguous twins must not mislink without cursor"
+        );
+        assert_eq!(
+            opened(
+                &twins,
+                Pointed::Pressed {
+                    row: 0,
+                    over: Some(2)
+                },
+                fight(2),
+                7
+            ),
+            Some(13),
+            "cursor disambiguates twins on mismatched press"
+        );
+        // 6. One twin already linked to battle 7, the other free: opening battle 7 finds own,
+        // opening new battle 8 uniquely finds the remaining free row.
+        let one_linked = [told(11, 1, None), told(12, 2, Some(7)), told(13, 2, None)];
+        assert_eq!(
+            opened(
+                &one_linked,
+                Pointed::Pressed { row: 0, over: None },
+                fight(2),
+                7
+            ),
+            Some(12),
+            "already-linked battle recovers via own match"
+        );
+        assert_eq!(
+            opened(
+                &one_linked,
+                Pointed::Pressed { row: 0, over: None },
+                fight(2),
+                8
+            ),
+            Some(13),
+            "only remaining unlinked row recovers uniquely when all rows are known"
+        );
+        // 7. Single matching row already linked to another battle: never overwrite without cursor.
+        let linked_other = [told(11, 1, None), told(12, 2, Some(7))];
+        assert_eq!(
+            opened(
+                &linked_other,
+                Pointed::Pressed { row: 0, over: None },
+                fight(2),
+                8
+            ),
+            None,
+            "do not overwrite another battle without cursor"
+        );
+        // 8. Without press ring, cursor directly over an untold `?` row must not mislink a
+        // new battle to another row (while an already-linked battle still finds its own row).
+        assert_eq!(
+            opened(&with_unknown, Pointed::Row(2), fight(2), 7),
+            None,
+            "cursor on unknown row must not mislink without press ring"
+        );
+        let with_unknown_owned = [told(11, 1, None), told(12, 2, Some(7)), None];
+        assert_eq!(
+            opened(&with_unknown_owned, Pointed::Row(2), fight(2), 7),
+            Some(12),
+            "already-linked battle still resolves via own"
         );
     }
 

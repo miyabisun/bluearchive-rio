@@ -120,6 +120,21 @@ pub fn cut(tops: &[f32]) -> (Option<f32>, Option<f32>) {
     )
 }
 
+/// Candidate row tops for press-ring detection on the current frame: the full-sight
+/// `row_tops` together with any edge-cut rows (`cut`), falling back to `fallback_tops` when
+/// the list is dimmed and no full-sight row is visible.
+pub fn press_tops(row_tops: &[f32], fallback_tops: &[f32]) -> Vec<f32> {
+    if row_tops.is_empty() {
+        return fallback_tops.to_vec();
+    }
+    let (above, below) = cut(row_tops);
+    above
+        .into_iter()
+        .chain(row_tops.iter().copied())
+        .chain(below)
+        .collect()
+}
+
 /// The face of the button "履歴", inside its slanted edges, in the row: the game's blue and
 /// the dark letters, nothing white, but for the ring the game draws where a press lands.
 const FACE: Area = (1665.0, 34.0, 1845.0, 130.0);
@@ -666,19 +681,20 @@ impl Reader {
         with_list_band(gpu, |roi| self.rows_from_roi(roi))
     }
 
-    /// Reads the entire battle-history list screen (`rows`, `picture`, and `pressed`) in a
-    /// single GPU sync (`(ROW_ACROSS.0, SIGHT.0)..(ROW_ACROSS.1, SIGHT.1)`), assuming the
-    /// list title ROI was already matched in Phase 1.
+    /// Reads the entire battle-history list screen (`rows`, `picture`, and `pressed` row top
+    /// Y coordinate) in a single GPU sync (`(ROW_ACROSS.0, SIGHT.0)..(ROW_ACROSS.1, SIGHT.1)`),
+    /// assuming the list title ROI was already matched in Phase 1.
     #[cfg(windows)]
     pub(crate) fn list_screen_gpu_body(
         &self,
         gpu: &mut crate::gpu::GpuEngine,
         listing_tops: &[f32],
-    ) -> Option<(Vec<Shown>, Vec<Band>, Option<usize>)> {
+    ) -> Option<(Vec<Shown>, Vec<Band>, Option<f32>)> {
         with_list_band(gpu, |roi| {
             let row_tops = self.row_tops_from_roi(roi)?;
             let picture = roi.picture().unwrap_or_default();
-            let pressed = roi.pressed(listing_tops);
+            let candidates = press_tops(&row_tops, listing_tops);
+            let pressed = roi.pressed(&candidates).map(|idx| candidates[idx]);
             let rows: Vec<Shown> = row_tops
                 .into_iter()
                 .map(|top| Shown {
@@ -946,6 +962,28 @@ mod tests {
         assert_eq!(above, None);
         assert_eq!(below.map(f32::round), Some(920.0));
         assert_eq!(cut(&[]), (None, None));
+    }
+
+    #[test]
+    fn press_tops_uses_current_frame_rows_with_cuts_and_falls_back_when_dimmed() {
+        let scrolled = super::press_tops(&[516.0, 691.0, 866.0], &[398.0, 573.0]);
+        assert_eq!(
+            scrolled.iter().map(|t| t.round()).collect::<Vec<_>>(),
+            vec![341.0, 516.0, 691.0, 866.0],
+            "lit frame ignores stale fallback_tops and includes its own cut row"
+        );
+        let at_top = super::press_tops(&[396.0, 570.7, 745.4], &[]);
+        assert_eq!(
+            at_top.iter().map(|t| t.round()).collect::<Vec<_>>(),
+            vec![396.0, 571.0, 745.0, 920.0],
+            "lit frame at top includes bottom cut row even when fallback is empty"
+        );
+        let dimmed = super::press_tops(&[], &[398.0, 572.0, 747.0]);
+        assert_eq!(
+            dimmed,
+            vec![398.0, 572.0, 747.0],
+            "dimmed frame with no full-sight rows falls back to prior listing tops"
+        );
     }
 
     fn column(runs: &[(usize, usize)], tall: usize) -> Vec<bool> {

@@ -154,6 +154,12 @@ pub struct Listing {
     picture: Vec<Band>,
     pressed: Option<(Instant, f32)>,
     settled: bool,
+    /// Set whenever a non-list screen is observed so returning to the list clears any stale
+    /// press position from a previous screen session.
+    away: bool,
+    /// Set while a battle record screen is active so leaving the record (to another screen
+    /// or back to the list) clears any press position that opened that record.
+    in_record: bool,
 }
 
 impl Listing {
@@ -183,8 +189,16 @@ impl Listing {
         clock: i64,
         now: Instant,
     ) -> rusqlite::Result<Option<Vec<(f32, bool)>>> {
+        if self.in_record {
+            self.pressed = None;
+            self.in_record = false;
+        }
         if rows.is_empty() {
             return Ok(None);
+        }
+        if self.away {
+            self.pressed = None;
+            self.away = false;
         }
         let read: Vec<Option<Row>> = rows.iter().map(|shown| shown.row.clone()).collect();
         let tops: Vec<f32> = rows.iter().map(|shown| shown.top).collect();
@@ -256,6 +270,7 @@ impl Listing {
                 (self.before, self.tops, self.known) = (read, tops, vec![None; rows.len()]);
                 return Ok(None);
             }
+            self.pressed = None;
             self.told = Some((now, known.clone(), tops.clone()));
             (self.before, self.tops, self.known) = (read, tops, known);
             return Ok(Some(marks));
@@ -295,6 +310,9 @@ impl Listing {
         let full = tops.iter().copied().zip(known.iter().copied());
         let told = ends[0].into_iter().chain(full).chain(ends[1]);
         let (shown, told): (Vec<f32>, Vec<Option<Told>>) = told.unzip();
+        if moved != Some(0) {
+            self.pressed = None;
+        }
         self.settled = stayed.iter().all(|&s| s)
             && read
                 .iter()
@@ -308,11 +326,24 @@ impl Listing {
     /// A frame that shows no list: a record (the list is still up under it, and comes back
     /// as it was), or another screen.
     pub fn miss(&mut self, record: bool) {
-        if !record {
+        self.away = true;
+        if record {
+            self.in_record = true;
+        } else {
+            if self.in_record {
+                self.pressed = None;
+                self.in_record = false;
+            }
             self.before.clear();
             self.known.clear();
             self.settled = false;
         }
+    }
+
+    /// Clears any remembered press-ring position once a record opened from the list has
+    /// been resolved, so it cannot carry over to a subsequent record.
+    pub fn clear_pressed(&mut self) {
+        self.pressed = None;
     }
 
     /// The tops of the rows last told, those the list's edges cut among them.
@@ -320,10 +351,10 @@ impl Listing {
         self.told.as_ref().map_or(&[], |(_, _, tops)| tops)
     }
 
-    /// The row of those last told that a press landed on in a frame read at `now` (see
-    /// `list::pressed`), if the frame shows one.
-    pub fn press(&mut self, row: Option<usize>, now: Instant) {
-        if let Some(top) = row.and_then(|row| self.tops().get(row).copied()) {
+    /// Records the measured-screen Y coordinate of the row whose button showed a press ring
+    /// in a frame read at `now` (see `list::pressed`).
+    pub fn press(&mut self, top: Option<f32>, now: Instant) {
+        if let Some(top) = top {
             self.pressed = Some((now, top));
         }
     }
@@ -346,15 +377,19 @@ impl Listing {
 
     /// What tells the row a record that first showed at `shown` was opened from: the press
     /// the game drew its ring for not long before, on a row that stands where it stood
-    /// then; or else the pointer.
+    /// then (keeping the cursor row as fallback); or else the pointer.
     fn pointed(&self, shown: Instant) -> Pointed {
         let lately = |(at, _): &(Instant, f32)| shown.saturating_duration_since(*at) <= OPENING;
         let row = |(_, top): (Instant, f32)| {
             let near = |row: &f32| (row - top).abs() <= 2.0;
             self.tops().iter().position(near)
         };
+        let over = match self.over {
+            Pointed::Row(at) => Some(at),
+            _ => None,
+        };
         let pressed = self.pressed.filter(lately).and_then(row);
-        pressed.map_or(self.over, Pointed::Pressed)
+        pressed.map_or(self.over, |row| Pointed::Pressed { row, over })
     }
 
     /// What the list told last, in a line for the trail: for each row from the top its
@@ -798,7 +833,7 @@ pub enum ReadScreen {
     List {
         rows: Vec<Shown>,
         picture: Vec<Band>,
-        pressed: Option<usize>,
+        pressed: Option<f32>,
     },
     Opponent {
         front: Front,
@@ -969,7 +1004,9 @@ pub fn inspect_cpu(
     }
     if let Some(rows) = reader.list(frame) {
         let picture = list::picture(frame).unwrap_or_default();
-        let pressed = list::pressed(frame, listing_tops);
+        let row_tops: Vec<f32> = rows.iter().map(|shown| shown.top).collect();
+        let candidates = list::press_tops(&row_tops, listing_tops);
+        let pressed = list::pressed(frame, &candidates).map(|idx| candidates[idx]);
         return ReadScreen::List {
             rows,
             picture,
@@ -1527,6 +1564,7 @@ fn run(
                 clock(),
                 format!("record: battle {battle} (new {new}) of {fight:?}; {list}; row {row:?}"),
             );
+            listing.clear_pressed();
             if let Some(row) = row {
                 store.link(row, saved.id).map_err(records)?;
             }
@@ -1981,6 +2019,11 @@ mod tests {
             assert_eq!(told.unwrap(), Some(vec![(398.0, false), (572.0, false)]));
         }
         assert_eq!(store.listed(0).unwrap().len(), 2, "no row is made of it");
+        assert_eq!(
+            store.known(&plate(6)).unwrap(),
+            None,
+            "misread opponent during press ring must not insert into players"
+        );
         let battle = store.keep(&record(5)).unwrap();
         let fight = Fight {
             attacked: false,
@@ -2382,10 +2425,10 @@ mod tests {
         );
         let now = Instant::now();
         listing.point(Some((1750.0, tops[0] + 100.0)));
-        listing.press(Some(2), now);
+        listing.press(Some(tops[2]), now);
         assert_eq!(listing.opened(now, fight, 1), Some(thrice[2]));
         // A press somewhere else since (the list did not move) is the press that counts.
-        listing.press(Some(1), now);
+        listing.press(Some(tops[1]), now);
         assert_eq!(listing.opened(now, fight, 1), Some(thrice[1]));
         // The list moved since the press: the press is of no row there now.
         listing.point(None);
@@ -3193,5 +3236,252 @@ mod tests {
             ),
             PaceMode::Active
         );
+    }
+
+    #[test]
+    fn consecutive_opens_clear_previous_press_within_opening_window() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let start = Instant::now();
+        let after = |ms: u64| start + Duration::from_millis(ms);
+        let mut listing = Listing::default();
+        // Two rows against the same opponent (twins) plus a third distinct opponent.
+        let rows = [shown(398.0, 5, 1), shown(572.0, 5, 2), shown(747.0, 7, 3)];
+        listing
+            .see(&store, &rows, &[], Some(1000), 1000, start)
+            .unwrap();
+        listing
+            .see(&store, &rows, &[], Some(1000), 1000, after(100))
+            .unwrap();
+        let ids: Vec<i64> = store.listed(0).unwrap().iter().map(|r| r.id).collect();
+        assert_eq!(ids.len(), 3);
+
+        let fight_5 = Fight {
+            attacked: false,
+            won: true,
+            opponent: store.known(&plate(5)).unwrap(),
+        };
+        let fight_7 = Fight {
+            attacked: false,
+            won: true,
+            opponent: store.known(&plate(7)).unwrap(),
+        };
+
+        // Open 1: press ring captured on row 0 (398.0) -> record opens and links row 0.
+        listing.point(Some((1750.0, 480.0)));
+        listing.press(Some(398.0), after(200));
+        listing.miss(true);
+        assert_eq!(listing.opened(after(400), fight_5, 101), Some(ids[0]));
+        listing.clear_pressed();
+
+        // Return to list 1.5s later (well within 10s OPENING), move pointer to twin row 1
+        // (572.0), miss the press ring, and open row 1: must link row 1 (not stale row 0!).
+        listing
+            .see(&store, &rows, &[], Some(1000), 1002, after(1700))
+            .unwrap();
+        listing.point(Some((1750.0, 650.0)));
+        listing.miss(true);
+        assert_eq!(
+            listing.opened(after(1900), fight_5, 102),
+            Some(ids[1]),
+            "stale press on row 0 must not hijack consecutive open of twin row 1"
+        );
+
+        // Even if the user closed Record 2 BEFORE `clear_pressed` (e.g. closed < STILL),
+        // returning to the list via `see` clears `pressed` so Open 3 (row 2, press ring
+        // missed) still links row 2 instead of failing with row = None.
+        listing.press(Some(398.0), after(2100));
+        listing.miss(true);
+        // Leave record before steady fires, returning through list re-entry.
+        listing
+            .see(&store, &rows, &[], Some(1000), 1003, after(2500))
+            .unwrap();
+        listing.point(Some((1750.0, 820.0)));
+        listing.miss(true);
+        assert_eq!(
+            listing.opened(after(2700), fight_7, 103),
+            Some(ids[2]),
+            "re-entering list after brief record clears stale press"
+        );
+
+        // Leaving record via a brief `Other` fade (`miss(false)`) also clears `pressed`.
+        listing
+            .see(&store, &rows, &[], Some(1000), 1004, after(3000))
+            .unwrap();
+        listing.press(Some(398.0), after(3100));
+        listing.miss(true);
+        listing.miss(false);
+        listing.point(Some((1750.0, 650.0)));
+        assert_eq!(
+            listing.opened(after(3500), fight_5, 104),
+            Some(ids[1]),
+            "leaving record to Other clears stale press"
+        );
+    }
+
+    #[test]
+    fn pressed_row_does_not_shift_when_cut_top_row_appears_or_disappears() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let start = Instant::now();
+        let after = |ms: u64| start + Duration::from_millis(ms);
+        let mut listing = Listing::default();
+
+        // Seed rows 0..8 of `LIST` into DB so jumps onto rows 3..6 resolve on frame 1.
+        let seed = [0.0; 3].into_iter().chain(scrolled(0.0, 900.0, 25.0));
+        look(&mut listing, &store, &LIST, 0, seed);
+        let listed = store.listed(0).unwrap();
+        assert!(listed.len() >= 7);
+        let fights_all = fights(&store, &LIST[..7]);
+
+        // Return to top [0, 1, 2].
+        listing.miss(false);
+        let top_rows = sight(&LIST, 0, 0.0);
+        let top_pic = drawn(&LIST, 0.0);
+        listing
+            .see(&store, &top_rows, &top_pic, Some(FIRST), FIRST, after(200))
+            .unwrap();
+        listing
+            .see(&store, &top_rows, &top_pic, Some(FIRST), FIRST, after(220))
+            .unwrap();
+
+        // Jump to down=580.0: row 3 top = 396 + 3*174.7 - 580 = 340.1 (cut above!),
+        // row 4 top = 514.8, row 5 top = 689.5, row 6 top = 864.2 (all 3 in full sight!).
+        let jump_down = 580.0;
+        let jump_rows = sight(&LIST, 0, jump_down);
+        let jump_pic = drawn(&LIST, jump_down);
+        assert_eq!(jump_rows.len(), 3, "rows 4, 5, 6 in full sight");
+        let row4_top = jump_rows[0].top;
+
+        // Frame 1 of jump: zero-overlap read-only path stores `tops` WITHOUT top-cut row (len=3).
+        let _ = listing
+            .see(
+                &store,
+                &jump_rows,
+                &jump_pic,
+                Some(FIRST),
+                FIRST,
+                after(240),
+            )
+            .unwrap();
+        assert_eq!(
+            listing.tops().len(),
+            3,
+            "jump frame 1 has no top-cut row yet"
+        );
+
+        // Frame 2: confirmed two-frame path adds the top-cut row (row 3 at ~340.1) so
+        // `listing.tops()` grows from 3 to 4 entries. Press detected on row 4 (`row4_top`)
+        // using Y coordinate still maps to row 4 (index 1 in new tops), NOT index 0 (row 3)!
+        let _ = listing
+            .see(
+                &store,
+                &jump_rows,
+                &jump_pic,
+                Some(FIRST),
+                FIRST,
+                after(260),
+            )
+            .unwrap();
+        assert_eq!(
+            listing.tops().len(),
+            4,
+            "confirmed frame adds top-cut row at index 0"
+        );
+        listing.press(Some(row4_top), after(260));
+        listing.miss(true);
+        assert_eq!(
+            listing.opened(after(300), fights_all[4], 501),
+            Some(listed[4].id),
+            "Y-based pressed top links row 4 instead of shifting up to top-cut row 3"
+        );
+
+        // Reverse case: top-cut row disappears when jumping back to top (`down = 0.0`) where
+        // `cut.0 == None` and `cut.1 == Some(...)`.
+        listing
+            .see(&store, &top_rows, &top_pic, Some(FIRST), FIRST, after(400))
+            .unwrap();
+        listing
+            .see(&store, &top_rows, &top_pic, Some(FIRST), FIRST, after(420))
+            .unwrap();
+        let row1_top = top_rows[1].top;
+        listing.press(Some(row1_top), after(420));
+        listing.miss(true);
+        assert_eq!(
+            listing.opened(after(460), fights_all[1], 502),
+            Some(listed[1].id),
+            "Y-based pressed top links row 1 after top-cut row disappears"
+        );
+    }
+
+    #[test]
+    fn inspect_cpu_and_gpu_detect_pressed_top_independent_of_stale_listing_tops() {
+        use super::{ReadScreen, Standing, inspect_cpu};
+        use crate::history::Reader;
+
+        let lit_path = Path::new("tests/fixtures/list-pressed.png");
+        let dim_path = Path::new("tests/fixtures/list-pressed-dim.png");
+        if !lit_path.exists() || !dim_path.exists() {
+            return;
+        }
+        let reader = Reader::new();
+        let lit = image::open(lit_path).unwrap().to_rgb8();
+        let dim = image::open(dim_path).unwrap().to_rgb8();
+
+        // On a lit list frame (`list-pressed.png`), the press ring is on the 2nd full row (~573.0).
+        // Even with stale/empty/shifted `listing_tops`, CPU and GPU must report the exact row Y.
+        let expected_rows = reader.list(&lit).expect("lit list");
+        let expected_top = expected_rows[1].top;
+        let stale_sets: &[&[f32]] = &[
+            &[],
+            &[223.3, 398.0, 573.0, 747.0],
+            &[573.0, 747.0],
+            &[398.0, 573.0, 747.0],
+        ];
+        let mut standing_cpu = Standing::default();
+        for &stale in stale_sets {
+            let cpu = inspect_cpu(&reader, &mut standing_cpu, &lit, stale);
+            match cpu {
+                ReadScreen::List { pressed, .. } => {
+                    let top = pressed.expect("CPU must detect press ring on lit list");
+                    assert!(
+                        (top - expected_top).abs() <= 1.0,
+                        "CPU pressed top {top} must match row 1 top {expected_top} (stale={stale:?})"
+                    );
+                }
+                other => panic!("expected List, got {other:?}"),
+            }
+        }
+        // On a dimmed list frame (`list-pressed-dim.png`, no full-sight rows), fallback to
+        // `listing_tops` still detects the ring on row 0 (398.0).
+        let dim_tops = [398.0, 572.0, 747.0];
+        let cpu_dim = inspect_cpu(&reader, &mut standing_cpu, &dim, &dim_tops);
+        match &cpu_dim {
+            ReadScreen::List { rows, pressed, .. } => {
+                assert!(rows.is_empty());
+                assert_eq!(*pressed, Some(398.0));
+            }
+            other => panic!("expected List, got {other:?}"),
+        }
+
+        #[cfg(windows)]
+        if let Ok(mut gpu) = reader.gpu() {
+            use super::inspect_gpu;
+
+            let mut standing_gpu = Standing::default();
+            gpu.ingest_rgb(&lit).unwrap();
+            for &stale in stale_sets {
+                let gpu_screen = inspect_gpu(&reader, &mut standing_gpu, &mut gpu, stale);
+                let cpu_screen = inspect_cpu(&reader, &mut standing_cpu, &lit, stale);
+                assert_eq!(
+                    gpu_screen, cpu_screen,
+                    "inspect_gpu == inspect_cpu on lit list (stale={stale:?})"
+                );
+            }
+            gpu.ingest_rgb(&dim).unwrap();
+            let gpu_dim = inspect_gpu(&reader, &mut standing_gpu, &mut gpu, &dim_tops);
+            assert_eq!(
+                gpu_dim, cpu_dim,
+                "inspect_gpu == inspect_cpu on dimmed list"
+            );
+        }
     }
 }
