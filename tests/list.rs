@@ -451,3 +451,117 @@ fn four_by_three_1280x960_scroll_reobservation_keeps_read_state_stable() {
     );
     assert_eq!(store.listed(0).unwrap().len(), 3);
 }
+
+#[test]
+fn real_list_screen_auto_links_detail_first_battles_and_joins_boundary_chain() {
+    use std::{
+        path::Path,
+        time::{Duration, Instant},
+    };
+
+    use bluearchive_rio::{
+        history::{Battle, Fighter, Party},
+        listing::{Fight, Sighting},
+        store::Store,
+        watch::Listing,
+    };
+
+    let reader = Reader::new();
+    let frame = screen("list-fresh");
+    let rows = reader.list(&frame).expect("list-fresh reads");
+    let pic = list::picture(&frame).expect("list-fresh picture");
+    assert_eq!(rows.len(), 3, "list-fresh shows 0m, 2m, 5m rows");
+
+    let now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let start = Instant::now();
+    let after = |ms: u64| start + Duration::from_millis(ms);
+
+    let team = |base: u32| {
+        [10005, 10037, 16010, 10124, 20016, 20053].map(|student| Fighter {
+            student,
+            damage: base,
+        })
+    };
+    let make_battle = |idx: usize, dmg: u32| {
+        let r = rows[idx].row.as_ref().expect("row reads");
+        Battle {
+            attacker: Party {
+                plate: None,
+                team: team(dmg),
+            },
+            defender: Party {
+                plate: r.opponent.clone(),
+                team: team(dmg + 10),
+            },
+            attacker_won: r.won,
+            user_attacked: r.attacked,
+        }
+    };
+
+    // Seed an existing 2-row chain whose top edge is row 2 (5m ago) -> older battle (30m ago).
+    let r2_data = rows[2].row.as_ref().expect("row 2 reads");
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let opp2 = store.opponent(r2_data.opponent.as_ref()).unwrap();
+    let old_edge = store
+        .list(&Sighting {
+            fight: Fight {
+                attacked: r2_data.attacked,
+                won: r2_data.won,
+                opponent: opp2,
+            },
+            range: r2_data.ago.range(now_epoch, now_epoch),
+        })
+        .unwrap();
+    let older = store
+        .list(&Sighting {
+            fight: Fight {
+                attacked: true,
+                won: true,
+                opponent: None,
+            },
+            range: (now_epoch - 31 * 60, now_epoch - 30 * 60),
+        })
+        .unwrap();
+    store.join(old_edge, older).unwrap();
+    let b2 = store.keep(&make_battle(2, 300)).unwrap().id;
+    store.link(old_edge, b2).unwrap();
+
+    // Detail-first battle for row 0 ("0分前", `seen_at = now_epoch`), unlinked in DB.
+    let b0 = store.keep(&make_battle(0, 100)).unwrap().id;
+
+    let mut listing = Listing::default();
+    let _ = listing
+        .see(&store, &rows, &pic, Some(now_epoch), now_epoch, start)
+        .unwrap();
+    let marks = listing
+        .see(&store, &rows, &pic, Some(now_epoch), now_epoch, after(50))
+        .unwrap()
+        .expect("settled list-fresh marks");
+    assert_eq!(
+        marks.iter().map(|&(_, read)| read).collect::<Vec<_>>(),
+        vec![true, false, true],
+        "row 0 auto-links detail-first battle as read, row 1 stays unread, row 2 keeps read"
+    );
+    let listed = store.listed(0).unwrap();
+    assert_eq!(listed.len(), 4, "2 new rows + 2 existing chain rows");
+    let linked_b0 = listed
+        .iter()
+        .find(|r| r.battle == Some(b0))
+        .expect("b0 auto-linked");
+    let row1 = listed
+        .iter()
+        .find(|r| r.above == Some(linked_b0.id))
+        .expect("row 1 under row 0");
+    let edge = listed
+        .iter()
+        .find(|r| r.id == old_edge)
+        .expect("old edge present");
+    assert_eq!(
+        edge.above,
+        Some(row1.id),
+        "2 new rows connect to existing boundary chain without scrolling"
+    );
+}

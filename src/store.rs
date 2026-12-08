@@ -21,7 +21,9 @@ use crate::{
     defense::DefenseBattle,
     history::{Battle, PLATE_SLACK, Party, Plate},
     list::Row,
-    listing::{self, Fight, Listed, Match, Sight, Sighting, Sights, Told},
+    listing::{
+        self, Fight, Listed, Match, Sight, Sighting, Sights, Told, UnlinkedBattle, VisibleRow,
+    },
     opponent::Front,
     ranking::{ExposedUnit, RankingRow, profile_icons_similar},
     sheet::{ParseResult, SheetBiasPolicy},
@@ -951,6 +953,123 @@ impl Store {
             [upper, lower],
         )?;
         Ok(())
+    }
+
+    /// Safely bridges two open chain endpoints (`upper` with no child below it and `lower`
+    /// with no parent above it) when scroll continuity proves they stand adjacent. Returns
+    /// `true` when a new link was written.
+    pub(crate) fn join_boundary(&self, upper: i64, lower: i64) -> rusqlite::Result<bool> {
+        if upper == lower {
+            return Ok(false);
+        }
+        let (Some(upper_row), Some(lower_row)) = (self.list_row(upper)?, self.list_row(lower)?)
+        else {
+            return Ok(false);
+        };
+        if lower_row.above.is_some() || self.list_row_below(upper)?.is_some() {
+            return Ok(false);
+        }
+        if lower_row.range.0 > 0 && upper_row.range.1 + listing::SLACK < lower_row.range.0 {
+            return Ok(false);
+        }
+        if self.list_run_summary(upper)?.0 == self.list_run_summary(lower)?.0 {
+            return Ok(false);
+        }
+        self.join(upper, lower)?;
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_battle_seen_at_for_test(&self, id: i64, epoch: i64) -> rusqlite::Result<()> {
+        self.0.execute(
+            "UPDATE battles SET seen_at = datetime(?2, 'unixepoch', 'localtime') WHERE id = ?1",
+            [id, epoch],
+        )?;
+        Ok(())
+    }
+
+    /// Battles already recorded in `battles` that are not yet linked to any `list_rows` row
+    /// and whose `seen_at` is at or after `from` (Unix epoch seconds).
+    pub(crate) fn unlinked_battles(&self, from: i64) -> rusqlite::Result<Vec<UnlinkedBattle>> {
+        struct RawUnlinked {
+            id: i64,
+            attacker: Option<i64>,
+            defender: Option<i64>,
+            attacker_won: bool,
+            user_attacked: Option<bool>,
+            seen_at: i64,
+        }
+        let mut stmt = self.0.prepare(
+            "SELECT b.id, b.attacker, b.defender, b.attacker_won, b.user_attacked,
+                    CAST(strftime('%s', b.seen_at, 'utc') AS INTEGER) AS seen_epoch
+             FROM battles b
+             WHERE NOT EXISTS (SELECT 1 FROM list_rows l WHERE l.battle = b.id)
+               AND CAST(strftime('%s', b.seen_at, 'utc') AS INTEGER) >= ?1
+             ORDER BY b.id",
+        )?;
+        let raw: Vec<RawUnlinked> = stmt
+            .query_map([from], |row| {
+                Ok(RawUnlinked {
+                    id: row.get(0)?,
+                    attacker: row.get(1)?,
+                    defender: row.get(2)?,
+                    attacker_won: row.get(3)?,
+                    user_attacked: row.get(4)?,
+                    seen_at: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut me_cache: Option<Option<i64>> = None;
+        let mut battles = Vec::with_capacity(raw.len());
+        for RawUnlinked {
+            id,
+            attacker,
+            defender,
+            attacker_won,
+            user_attacked,
+            seen_at,
+        } in raw
+        {
+            let fight = match user_attacked {
+                Some(true) => Some(Fight {
+                    attacked: true,
+                    won: attacker_won,
+                    opponent: defender,
+                }),
+                Some(false) => Some(Fight {
+                    attacked: false,
+                    won: !attacker_won,
+                    opponent: attacker,
+                }),
+                None => {
+                    let me = match me_cache {
+                        Some(me) => me,
+                        None => {
+                            let loaded = self.me()?;
+                            me_cache = Some(loaded);
+                            loaded
+                        }
+                    };
+                    match me {
+                        Some(me) if attacker == Some(me) && defender != Some(me) => Some(Fight {
+                            attacked: true,
+                            won: attacker_won,
+                            opponent: defender,
+                        }),
+                        Some(me) if defender == Some(me) && attacker != Some(me) => Some(Fight {
+                            attacked: false,
+                            won: !attacker_won,
+                            opponent: attacker,
+                        }),
+                        _ => None,
+                    }
+                }
+            };
+            if let Some(fight) = fight {
+                battles.push(UnlinkedBattle { id, fight, seen_at });
+            }
+        }
+        Ok(battles)
     }
 
     /// The row kept right above the row `of` (`above`), or right under it.
@@ -2183,6 +2302,17 @@ impl Store {
         since: Option<i64>,
         clock: i64,
     ) -> rusqlite::Result<Sights> {
+        Ok(self.see_with_links(rows, carried, twice, since, clock)?.0)
+    }
+
+    pub(crate) fn see_with_links(
+        &self,
+        rows: &[Option<Row>],
+        carried: &[Option<i64>],
+        twice: &[bool],
+        since: Option<i64>,
+        clock: i64,
+    ) -> rusqlite::Result<(Sights, bool)> {
         let new: Vec<bool> = twice
             .iter()
             .map(|twice| *twice && since.is_some())
@@ -2230,7 +2360,8 @@ impl Store {
     /// did not read): for each the row kept that it is, its time narrowed by what it tells
     /// now. A row not kept yet is kept if `new` says so for it; where any row may be kept
     /// (the list came up under Rio's eyes, so its rows' times count), the rows surely told
-    /// are kept side by side as they stand.
+    /// are kept side by side as they stand, and unlinked `battles` that uniquely match are
+    /// linked automatically.
     pub fn tell(
         &self,
         seen: &[Option<Sighting>],
@@ -2238,7 +2369,7 @@ impl Store {
         new: &[bool],
     ) -> rusqlite::Result<Sights> {
         let none = vec![None; seen.len()];
-        self.tell_rows(seen, carried, new, &none)
+        Ok(self.tell_rows(seen, carried, new, &none)?.0)
     }
 
     fn tell_rows(
@@ -2247,13 +2378,15 @@ impl Store {
         carried: &[Option<i64>],
         new: &[bool],
         pending: &[Option<&Plate>],
-    ) -> rusqlite::Result<Sights> {
+    ) -> rusqlite::Result<(Sights, bool)> {
         let timed = new.contains(&true);
         // A row kept that ends two days before the oldest time in sight is no row in sight,
         // nor beside one.
         let oldest = seen.iter().flatten().map(|row| row.range.0).min();
-        let kept = self.listed(oldest.unwrap_or(0) - 2 * 86400)?;
-        let matches = listing::align(&kept, seen, carried);
+        let from = oldest.unwrap_or(0).saturating_sub(2 * 86400);
+        let kept = self.listed(from)?;
+        let unlinked = self.unlinked_battles(from)?;
+        let matches = listing::align_with_battles(&kept, seen, carried, &unlinked);
         let told = |known: &Listed, sure| Sight {
             row: Some(Told {
                 id: known.id,
@@ -2263,40 +2396,56 @@ impl Store {
             }),
             read: Some(known.battle.is_some()),
         };
-        let mut rows = Vec::new();
+        let mut rows = Vec::with_capacity(seen.len());
         let mut inserted_new = Vec::with_capacity(seen.len());
+        let mut effective_ranges: Vec<Option<(i64, i64)>> = Vec::with_capacity(seen.len());
         for (((row, found), new), plate) in seen.iter().zip(matches).zip(new).zip(pending) {
             let mut is_new = false;
-            rows.push(match (row, found) {
+            let (sight, eff_range) = match (row, found) {
                 (Some(row), Match::Kept(known)) => {
                     let known = &kept[known];
                     let range = listing::narrowed(known.range, row.range);
                     if range != known.range {
                         self.narrow(known.id, range)?;
                     }
-                    told(known, true)
+                    (told(known, true), Some(range))
                 }
-                (_, Match::Likely(known)) => told(&kept[known], false),
+                (Some(row), Match::Likely(known)) => {
+                    let known = &kept[known];
+                    (
+                        told(known, false),
+                        Some(listing::narrowed(known.range, row.range)),
+                    )
+                }
+                (None, Match::Likely(known)) => {
+                    let known = &kept[known];
+                    (told(known, false), Some(known.range))
+                }
                 (Some(row), Match::New) if *new => {
                     is_new = true;
                     let mut row = *row;
                     if let Some(plate) = plate {
                         row.fight.opponent = self.opponent(Some(plate))?;
                     }
-                    Sight {
-                        row: Some(Told {
-                            id: self.list(&row)?,
-                            sure: true,
-                            fight: row.fight,
-                            battle: None,
-                        }),
-                        read: Some(false),
-                    }
+                    (
+                        Sight {
+                            row: Some(Told {
+                                id: self.list(&row)?,
+                                sure: true,
+                                fight: row.fight,
+                                battle: None,
+                            }),
+                            read: Some(false),
+                        },
+                        Some(row.range),
+                    )
                 }
-                (_, Match::Unsure(read)) => Sight { row: None, read },
-                _ => Sight::default(),
-            });
+                (row, Match::Unsure(read)) => (Sight { row: None, read }, row.map(|s| s.range)),
+                (row, _) => (Sight::default(), row.map(|s| s.range)),
+            };
+            rows.push(sight);
             inserted_new.push(is_new);
+            effective_ranges.push(eff_range);
         }
         let sure = |sight: &Sight| sight.row.filter(|row| row.sure && timed);
         for (idx, pair) in rows.windows(2).enumerate() {
@@ -2324,15 +2473,49 @@ impl Store {
                 }
             }
         }
+        let mut auto_linked = false;
+        let has_unlinked_sure = rows
+            .iter()
+            .any(|s| s.row.is_some_and(|r| r.sure && r.battle.is_none()));
+        if timed && !unlinked.is_empty() && has_unlinked_sure {
+            let visible: Vec<VisibleRow> = rows
+                .iter()
+                .enumerate()
+                .map(|(idx, sight)| VisibleRow {
+                    id: sight.row.map(|r| r.id),
+                    sure: sight.row.is_some_and(|r| r.sure),
+                    fight: sight
+                        .row
+                        .map(|r| r.fight)
+                        .or_else(|| seen[idx].map(|s| s.fight)),
+                    range: effective_ranges[idx],
+                    battle: sight.row.and_then(|r| r.battle),
+                })
+                .collect();
+            let updated_kept = self.listed(from)?;
+            for (idx, battle_id) in
+                listing::match_unlinked_battles(&visible, &updated_kept, &unlinked)
+            {
+                if let Some(row) = rows[idx].row.as_mut() {
+                    self.link(row.id, battle_id)?;
+                    row.battle = Some(battle_id);
+                    rows[idx].read = Some(true);
+                    auto_linked = true;
+                }
+            }
+        }
         let beside = |sight: Option<&Sight>, above| match sight.and_then(sure) {
             Some(row) => self.beside(row.id, above),
             None => Ok(None),
         };
-        Ok(Sights {
-            above: beside(rows.first(), true)?,
-            below: beside(rows.last(), false)?,
-            rows,
-        })
+        Ok((
+            Sights {
+                above: beside(rows.first(), true)?,
+                below: beside(rows.last(), false)?,
+                rows,
+            },
+            auto_linked,
+        ))
     }
 
     /// Names a player; `false` when there is no such player.
@@ -5708,5 +5891,224 @@ mod tests {
         // Core `players` and `battles` tables must remain 100% untouched.
         assert_eq!(snapshot_players(), players_before);
         assert_eq!(snapshot_battles(), battles_before);
+    }
+
+    #[test]
+    fn detail_first_and_list_first_paths_auto_link_battles_and_connect_boundary_chains() {
+        let store = store();
+        let set_seen = |id: i64, epoch: i64| {
+            store
+                .0
+                .execute(
+                    "UPDATE battles SET seen_at = datetime(?2, 'unixepoch', 'localtime') WHERE id = ?1",
+                    [id, epoch],
+                )
+                .unwrap();
+        };
+        let attack_battle = |opp_strokes: u32, won: bool, dmg: u32| Battle {
+            attacker: party(1, 10000, dmg),
+            defender: party(opp_strokes, 20000, dmg + 10),
+            attacker_won: won,
+            user_attacked: true,
+        };
+        let list_row = |opp_strokes: Option<u32>, attacked: bool, won: bool, minutes: u32| {
+            Some(Row {
+                attacked,
+                won,
+                opponent: opp_strokes.map(plate),
+                ago: Ago {
+                    count: minutes,
+                    unit: Unit::Minute,
+                },
+            })
+        };
+
+        // 1. Seed an existing 2-row chain via "list first -> detail opened":
+        //    R_old0 (opp 2, 15m ago) -> R_old1 (opp 3, 20m ago).
+        let clock = 1_796_700_000i64;
+        let seeded = store
+            .see(
+                &[
+                    list_row(Some(2), true, true, 15),
+                    list_row(Some(3), true, false, 20),
+                ],
+                &[None; 2],
+                &[true; 2],
+                Some(clock),
+                clock,
+            )
+            .unwrap();
+        let r_old0 = seeded.rows[0].row.expect("r_old0").id;
+        let r_old1 = seeded.rows[1].row.expect("r_old1").id;
+        assert_eq!(above(&store, &[r_old0, r_old1]), [None, Some(r_old0)]);
+        // Save R_old0's battle via explicit link (list -> detail), and save R_old1's battle
+        // WITHOUT explicit link (simulating missed press-ring) to verify re-observation links it.
+        let b_old0 = store.keep(&attack_battle(2, true, 100)).unwrap().id;
+        set_seen(b_old0, clock - 15 * 60 - 20);
+        store.link(r_old0, b_old0).unwrap();
+        let b_old1 = store.keep(&attack_battle(3, false, 200)).unwrap().id;
+        set_seen(b_old1, clock - 20 * 60 - 20);
+
+        // 2. Detail-first path with 2 new battles added above the existing chain:
+        //    B_new1 (opp 4, 2m ago) and B_new0 (opp 5, 0m ago) are saved BEFORE opening the list.
+        let b_new1 = store.keep(&attack_battle(4, true, 300)).unwrap().id;
+        set_seen(b_new1, clock - 2 * 60 - 10);
+        let b_new0 = store.keep(&attack_battle(5, true, 400)).unwrap().id;
+        set_seen(b_new0, clock - 15);
+
+        // 3. Open the list showing [B_new0 (0m), B_new1 (2m), R_old0 (15m)] (only 1 edge row
+        //    of the existing chain is visible!).
+        let top = store
+            .see(
+                &[
+                    list_row(Some(5), true, true, 0),
+                    list_row(Some(4), true, true, 2),
+                    list_row(Some(2), true, true, 15),
+                ],
+                &[None; 3],
+                &[true; 3],
+                Some(clock),
+                clock,
+            )
+            .unwrap();
+        let r_new0 = top.rows[0].row.expect("r_new0");
+        let r_new1 = top.rows[1].row.expect("r_new1");
+        let r_edge = top.rows[2].row.expect("r_edge");
+        assert!(r_new0.sure && r_new1.sure && r_edge.sure);
+        assert_eq!(r_edge.id, r_old0);
+        assert_eq!(
+            (r_new0.battle, r_new1.battle, r_edge.battle),
+            (Some(b_new0), Some(b_new1), Some(b_old0)),
+            "detail-first battles auto-link and mark read immediately"
+        );
+        assert_eq!(
+            top.rows.iter().map(|s| s.read).collect::<Vec<_>>(),
+            vec![Some(true), Some(true), Some(true)]
+        );
+        assert_eq!(
+            above(&store, &[r_new0.id, r_new1.id, r_old0, r_old1]),
+            [None, Some(r_new0.id), Some(r_new1.id), Some(r_old0)],
+            "2+ new rows connect seamlessly to the existing chain in one continuous run"
+        );
+        assert_eq!(
+            top.below.map(|b| b.id),
+            Some(r_old1),
+            "edge-cut row below confirmed boundary is exposed"
+        );
+
+        // 4. Scrolling down to [R_old0, R_old1] also auto-links the previously unlinked B_old1.
+        let down = store
+            .see(
+                &[
+                    list_row(Some(2), true, true, 15),
+                    list_row(Some(3), true, false, 20),
+                ],
+                &[Some(r_old0), None],
+                &[true; 2],
+                Some(clock),
+                clock,
+            )
+            .unwrap();
+        assert_eq!(down.rows[1].row.expect("r_old1").battle, Some(b_old1));
+        assert_eq!(down.rows[1].read, Some(true));
+        // Every battle now has a `fought` time from its linked list_row.
+        assert!(store.battles().unwrap().iter().all(|b| b.fought.is_some()));
+    }
+
+    #[test]
+    fn ambiguous_consecutive_anonymous_and_since_none_never_mislink_or_corrupt_chain() {
+        let store = store();
+        let set_seen = |id: i64, epoch: i64| {
+            store
+                .0
+                .execute(
+                    "UPDATE battles SET seen_at = datetime(?2, 'unixepoch', 'localtime') WHERE id = ?1",
+                    [id, epoch],
+                )
+                .unwrap();
+        };
+        let clock = 1_796_710_000i64;
+        let atk = |opp: Option<u32>, dmg: u32| Battle {
+            attacker: party(1, 10000, dmg),
+            defender: Party {
+                plate: opp.map(plate),
+                ..party(2, 20000, dmg + 10)
+            },
+            attacker_won: true,
+            user_attacked: true,
+        };
+        let list_row = |opp: Option<u32>, minutes: u32| {
+            Some(Row {
+                attacked: true,
+                won: true,
+                opponent: opp.map(plate),
+                ago: Ago {
+                    count: minutes,
+                    unit: Unit::Minute,
+                },
+            })
+        };
+
+        // Case A: Two close consecutive battles against the same opponent (opp 4) saved in
+        // `battles` within overlapping minute ranges -> neither list row may guess-link.
+        let b_a1 = store.keep(&atk(Some(4), 100)).unwrap().id;
+        let b_a2 = store.keep(&atk(Some(4), 200)).unwrap().id;
+        set_seen(b_a1, clock - 45);
+        set_seen(b_a2, clock - 15);
+        let close = store
+            .see(
+                &[list_row(Some(4), 0), list_row(Some(4), 1)],
+                &[None; 2],
+                &[true; 2],
+                Some(clock),
+                clock,
+            )
+            .unwrap();
+        assert_eq!(
+            close.rows.iter().map(|s| s.read).collect::<Vec<_>>(),
+            vec![Some(false), Some(false)],
+            "close consecutive fights against same opponent stay unlinked"
+        );
+        assert!(close.rows.iter().all(|s| s.row.unwrap().battle.is_none()));
+
+        // Case B: Two overlapping anonymous rows with only 1 unlinked anonymous battle ->
+        // bijective uniqueness holds both unlinked.
+        let b_anon = store.keep(&atk(None, 300)).unwrap().id;
+        set_seen(b_anon, clock - 600);
+        let anon = store
+            .see(
+                &[list_row(None, 10), list_row(None, 10)],
+                &[None; 2],
+                &[true; 2],
+                Some(clock),
+                clock,
+            )
+            .unwrap();
+        assert_eq!(
+            anon.rows.iter().map(|s| s.read).collect::<Vec<_>>(),
+            vec![Some(false), Some(false)],
+            "duplicate anonymous rows must not steal single anonymous battle"
+        );
+
+        // Case C: `since = None` (list open before Rio started) with an unlinked battle
+        // and existing rows -> zero new `list_rows`, zero auto-links, zero chain mutations.
+        let rows_before = store.listed(0).unwrap();
+        let b_unseen = store.keep(&atk(Some(6), 400)).unwrap().id;
+        set_seen(b_unseen, clock - 30);
+        let open_before = store
+            .see(
+                &[list_row(Some(6), 0), list_row(Some(4), 0)],
+                &[None; 2],
+                &[true; 2],
+                None,
+                clock,
+            )
+            .unwrap();
+        assert_eq!(open_before.rows[0].row, None);
+        assert_eq!(
+            store.listed(0).unwrap(),
+            rows_before,
+            "since = None must never insert rows, auto-link, or mutate chains"
+        );
     }
 }

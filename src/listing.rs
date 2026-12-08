@@ -40,6 +40,28 @@ pub struct Listed {
     pub battle: Option<i64>,
 }
 
+/// A battle already saved in `battles` that is not yet linked to any `list_rows` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnlinkedBattle {
+    pub id: i64,
+    pub fight: Fight,
+    /// Unix epoch seconds when Rio first saw the battle record (`battles.seen_at`).
+    pub seen_at: i64,
+}
+
+/// One visible list slot after alignment and persistence, used to cross-match unlinked
+/// `battles` without mislinking ambiguous candidates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisibleRow {
+    /// Persisted `list_rows.id`, when this slot resolved to a kept or newly saved row.
+    pub id: Option<i64>,
+    /// Whether this slot is confirmed (`sure`) and eligible to receive an automatic link.
+    pub sure: bool,
+    pub fight: Option<Fight>,
+    pub range: Option<(i64, i64)>,
+    pub battle: Option<i64>,
+}
+
 /// Which row kept a row seen is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Match {
@@ -75,7 +97,7 @@ pub struct Sights {
 
 /// Two ranges of one battle's time may miss each other by this much: a row read a moment
 /// before the minute turns.
-const SLACK: i64 = 60;
+pub(crate) const SLACK: i64 = 60;
 
 /// Whether a row seen may be a row kept: the same fight, at a time both allow.
 fn like(seen: &Sighting, kept: &Listed) -> bool {
@@ -103,6 +125,21 @@ pub(crate) fn ranges_overlap_half(one: (i64, i64), other: (i64, i64)) -> bool {
     shared * 2 >= (one.1 - one.0).min(other.1 - other.0)
 }
 
+/// Stricter time-overlap check for promoting an open single-row chain boundary from
+/// `Match::Likely` to `Match::Kept`: prevents sliver overlaps across day boundaries from
+/// connecting unrelated days while accepting minute and hour re-observations.
+fn boundary_time_fits(seen: (i64, i64), kept: (i64, i64)) -> bool {
+    let narrower = (seen.1 - seen.0).min(kept.1 - kept.0);
+    let shared = seen.1.min(kept.1) - seen.0.max(kept.0);
+    if narrower > 3600 {
+        ranges_overlap_half(seen, kept)
+    } else if narrower > SLACK {
+        shared >= 0
+    } else {
+        shared >= -SLACK
+    }
+}
+
 /// Which of the rows kept each row in sight is (`seen`, from the top; `None` for a row that
 /// did not read). `carried` tells the rows that were told a frame ago (see `shift`): the
 /// numbers of the rows kept they are.
@@ -111,9 +148,22 @@ pub(crate) fn ranges_overlap_half(one: (i64, i64), other: (i64, i64)) -> bool {
 /// list does not change, so its reading is off). From a row told, the row kept beside it is the row
 /// in sight beside it, where that tells the same. Of the rest, a row is a row kept if the
 /// rows kept beside that one are what the list shows beside it: two rows side by side that
-/// are two kept side by side are sure (if they could be no other two), a row with nothing
-/// kept beside it to go by is only likely, but for a row kept alone.
+/// are two kept side by side are sure (if they could be no other two), an open named chain
+/// boundary sitting cleanly beside newer or older rows with zero ambiguity is confirmed,
+/// and any ambiguous single row stays likely.
 pub fn align(kept: &[Listed], seen: &[Option<Sighting>], carried: &[Option<i64>]) -> Vec<Match> {
+    align_with_battles(kept, seen, carried, &[])
+}
+
+/// Like [`align`], also taking unlinked `battles` into account so a boundary row that already
+/// owns a battle is never promoted when an unlinked battle of the same fight competes for the
+/// same visible time window.
+pub fn align_with_battles(
+    kept: &[Listed],
+    seen: &[Option<Sighting>],
+    carried: &[Option<i64>],
+    unlinked: &[UnlinkedBattle],
+) -> Vec<Match> {
     let index: HashMap<i64, usize> = kept
         .iter()
         .enumerate()
@@ -391,6 +441,7 @@ pub fn align(kept: &[Listed], seen: &[Option<Sighting>], carried: &[Option<i64>]
         .collect();
     let mut taken: Vec<usize> = told.iter().flatten().copied().collect();
     let mut handled: Vec<bool> = told.iter().map(Option::is_some).collect();
+    let mut flicker_handled: Vec<bool> = vec![false; seen.len()];
 
     // Partial-run fallback for 1-row name-plate flicker: when >= 2 visible rows match a
     // kept run at exact relative offsets and exactly 1 visible row differs only in opponent
@@ -503,9 +554,11 @@ pub fn align(kept: &[Listed], seen: &[Option<Sighting>], carried: &[Option<i64>]
                     matches[r] = Match::Likely(k);
                     taken.push(k);
                     handled[r] = true;
+                    flicker_handled[r] = true;
                 }
                 matches[best.flickered] = Match::Unsure(None);
                 handled[best.flickered] = true;
+                flicker_handled[best.flickered] = true;
             } else {
                 // Multiple distinct non-duplicate runs fit with 1 flicker: never duplicate
                 // into `New`; report `Unsure` (carrying read status if all candidates agree).
@@ -599,7 +652,214 @@ pub fn align(kept: &[Listed], seen: &[Option<Sighting>], carried: &[Option<i64>]
             taken.push(only);
         }
     }
+
+    // Boundary 1-row confirmation pass: when >= 2 rows are visible with zero ambiguity or
+    // flicker, an open named edge of an existing chain sitting cleanly beside newer or older
+    // rows can be promoted from `Match::Likely` to `Match::Kept` so `Store::tell_rows` joins
+    // the chain instead of leaving it permanently severed.
+    if seen.len() >= 2 && !matches.iter().any(|m| matches!(m, Match::Unsure(_))) {
+        let snapshot = matches.clone();
+        for row in 0..seen.len() {
+            let (Match::Likely(only), false, Some(sighting)) =
+                (snapshot[row], flicker_handled[row], &seen[row])
+            else {
+                continue;
+            };
+            let cand = &kept[only];
+            if cand.fight.opponent.is_none()
+                || sighting.range.0 <= 0
+                || cand.range.0 <= 0
+                || !boundary_time_fits(sighting.range, cand.range)
+            {
+                continue;
+            }
+            let top_edge_at_bottom = row == seen.len() - 1
+                && above[only].is_none()
+                && below[only].is_some()
+                && (0..row).all(|u| {
+                    matches!(snapshot[u], Match::Kept(_) | Match::New)
+                        && seen[u].as_ref().is_some_and(|su| {
+                            su.range.0 > 0
+                                && su.range.1 + SLACK >= cand.range.0
+                                && su.range.1 + SLACK >= sighting.range.0
+                        })
+                });
+            let bottom_edge_at_top = row == 0
+                && below[only].is_none()
+                && above[only].is_some()
+                && (1..seen.len()).all(|d| {
+                    matches!(snapshot[d], Match::Kept(_) | Match::New)
+                        && seen[d].as_ref().is_some_and(|sd| {
+                            sd.range.0 > 0
+                                && cand.range.1 + SLACK >= sd.range.0
+                                && sighting.range.1 + SLACK >= sd.range.0
+                        })
+                });
+            if !top_edge_at_bottom && !bottom_edge_at_top {
+                continue;
+            }
+            let other_visible_competes = (0..seen.len())
+                .any(|r| r != row && seen[r].as_ref().is_some_and(|s| like(s, cand)));
+            let other_kept_competes =
+                (0..kept.len()).any(|k| k != only && !twice(only, k) && like(sighting, &kept[k]));
+            let unlinked_battle_competes = cand.battle.is_some()
+                && unlinked.iter().any(|b| {
+                    b.fight == sighting.fight
+                        && b.seen_at >= sighting.range.0 - SLACK
+                        && b.seen_at <= sighting.range.1 + SLACK
+                });
+            if !other_visible_competes && !other_kept_competes && !unlinked_battle_competes {
+                matches[row] = Match::Kept(only);
+            }
+        }
+    }
+
     matches
+}
+
+/// Matches confirmed (`sure`), unlinked visible list rows against unlinked `battles`
+/// records whose `seen_at` is consistent with each row's time range and surrounding row order.
+///
+/// Only strictly unique 1-to-1 pairs (one battle fitting the row, and no other unlinked
+/// visible or off-screen kept row fitting that battle) are returned as `(visible_index,
+/// battle_id)`. Ambiguous cases (close consecutive fights against the same opponent,
+/// overlapping anonymous rows, or unbounded `range.0 <= 0`) are left unlinked.
+pub fn match_unlinked_battles(
+    visible: &[VisibleRow],
+    kept: &[Listed],
+    unlinked: &[UnlinkedBattle],
+) -> Vec<(usize, i64)> {
+    if visible.is_empty() || unlinked.is_empty() {
+        return Vec::new();
+    }
+    let index: HashMap<i64, usize> = kept
+        .iter()
+        .enumerate()
+        .map(|(at, row)| (row.id, at))
+        .collect();
+    let above: Vec<Option<usize>> = kept
+        .iter()
+        .map(|row| row.above.and_then(|id| index.get(&id).copied()))
+        .collect();
+    let mut below = vec![None; kept.len()];
+    for (at, parent) in above.iter().enumerate() {
+        if let Some(parent) = parent {
+            below[*parent] = Some(at);
+        }
+    }
+    let stands: Vec<usize> = (0..kept.len())
+        .map(|at| {
+            std::iter::successors(Some(at), |cur| above[*cur])
+                .take(kept.len())
+                .last()
+                .unwrap_or(at)
+        })
+        .collect();
+    let twice = |a: usize, b: usize| {
+        stands[a] != stands[b]
+            && kept[a].fight == kept[b].fight
+            && ranges_overlap_half(kept[a].range, kept[b].range)
+    };
+    let chain_bounds = |at: usize| -> (i64, i64) {
+        let (mut min_t, mut max_t) = kept[at].range;
+        for anc in std::iter::successors(above[at], |cur| above[*cur]).take(kept.len()) {
+            max_t = max_t.min(kept[anc].range.1);
+        }
+        for desc in std::iter::successors(below[at], |cur| below[*cur]).take(kept.len()) {
+            if kept[desc].range.0 > 0 {
+                min_t = min_t.max(kept[desc].range.0);
+            }
+        }
+        (min_t, max_t)
+    };
+    let visible_bounds: Vec<Option<(i64, i64)>> = (0..visible.len())
+        .map(|i| {
+            let (mut min_t, mut max_t) = visible[i].range?;
+            for upper in &visible[..i] {
+                if let Some((_, lu)) = upper.range {
+                    max_t = max_t.min(lu);
+                }
+            }
+            for lower in &visible[i + 1..] {
+                if let Some((ed, _)) = lower.range
+                    && ed > 0
+                {
+                    min_t = min_t.max(ed);
+                }
+            }
+            if let Some(rid) = visible[i].id
+                && let Some(&ki) = index.get(&rid)
+            {
+                let (c_min, c_max) = chain_bounds(ki);
+                if c_min > 0 {
+                    min_t = min_t.max(c_min);
+                }
+                max_t = max_t.min(c_max);
+            }
+            Some((min_t, max_t))
+        })
+        .collect();
+    let battle_fits =
+        |battle: &UnlinkedBattle, fight: Fight, bounds: (i64, i64), require_lower: bool| {
+            if battle.fight != fight {
+                return false;
+            }
+            let (min_t, max_t) = bounds;
+            if require_lower && min_t <= 0 {
+                return false;
+            }
+            (min_t <= 0 || battle.seen_at >= min_t - SLACK) && battle.seen_at <= max_t + SLACK
+        };
+
+    let mut matched = Vec::new();
+    for (i, slot) in visible.iter().enumerate() {
+        let (true, Some(rid), None, Some(fight), Some(raw_range), Some(bounds)) = (
+            slot.sure,
+            slot.id,
+            slot.battle,
+            slot.fight,
+            slot.range,
+            visible_bounds[i],
+        ) else {
+            continue;
+        };
+        if raw_range.0 <= 0 {
+            continue;
+        }
+        let fitting_battles: Vec<&UnlinkedBattle> = unlinked
+            .iter()
+            .filter(|b| battle_fits(b, fight, bounds, true))
+            .collect();
+        let [only_battle] = fitting_battles[..] else {
+            continue;
+        };
+        let other_visible_fits = visible.iter().enumerate().any(|(j, other)| {
+            if j == i || other.battle.is_some() || other.id == Some(rid) {
+                return false;
+            }
+            let (Some(other_fight), Some(other_bounds)) = (other.fight, visible_bounds[j]) else {
+                return false;
+            };
+            battle_fits(only_battle, other_fight, other_bounds, false)
+        });
+        if other_visible_fits {
+            continue;
+        }
+        let kept_idx = index.get(&rid).copied();
+        let offscreen_kept_fits = kept.iter().enumerate().any(|(k, row)| {
+            if row.battle.is_some()
+                || visible.iter().any(|v| v.id == Some(row.id))
+                || kept_idx.is_some_and(|ki| ki == k || twice(ki, k))
+            {
+                return false;
+            }
+            battle_fits(only_battle, row.fight, chain_bounds(k), false)
+        });
+        if !offscreen_kept_fits {
+            matched.push((i, only_battle.id));
+        }
+    }
+    matched
 }
 
 fn shifts_min<T>(
@@ -926,8 +1186,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        Band, Fight, Listed, Match, Pointed, Shows, Sighting, Told, Up, align, moved, narrowed,
-        opened, pointed, shifts, still, unlike,
+        Band, Fight, Listed, Match, Pointed, Shows, Sighting, Told, UnlinkedBattle, Up, VisibleRow,
+        align, align_with_battles, match_unlinked_battles, moved, narrowed, opened, pointed,
+        shifts, still, unlike,
     };
 
     /// A fight against the player `opponent`: a defense won.
@@ -1003,28 +1264,60 @@ mod tests {
     }
 
     #[test]
-    fn a_row_alone_among_new_ones_is_only_likely() {
-        // Two battles since, and the row that was on top: it may be that row, or another
-        // battle against the same opponent.
+    fn named_open_boundary_row_confirms_beside_new_rows_while_ambiguous_stays_likely() {
+        // Two newer battles above the open top edge of a named chain: confirmed so the chain
+        // connects instead of staying permanently severed.
         let kept = kept(&[&[(1, 9000), (2, 8000)]]);
         let rows = [seen(4, 9900), seen(5, 9800), seen(1, 9000)];
-        assert_eq!(fresh(&kept, &rows), [New, New, Likely(0)]);
-        // Told a frame ago, the rows above it are sure; it is as likely as it was.
+        assert_eq!(fresh(&kept, &rows), [New, New, Kept(0)]);
         let two = self::kept(&[&[(1, 9000), (2, 8000)], &[(4, 9900), (5, 9800)]]);
         assert_eq!(
             align(&two, &rows, &[Some(102), Some(103), None]),
-            [Kept(2), Kept(3), Likely(0)]
+            [Kept(2), Kept(3), Kept(0)]
+        );
+        // An anonymous boundary row stays `Likely` when unbacked (cannot distinguish players).
+        let mut anon_kept = self::kept(&[&[(1, 9000), (2, 8000)]]);
+        anon_kept[0].fight.opponent = None;
+        let anon_row = Some(Sighting {
+            fight: Fight {
+                opponent: None,
+                ..fight(1)
+            },
+            range: (8940, 9000),
+        });
+        assert_eq!(
+            fresh(&anon_kept, &[seen(4, 9900), seen(5, 9800), anon_row]),
+            [New, New, Likely(0)]
         );
     }
 
     #[test]
     fn a_row_told_a_frame_ago_is_that_row() {
         let kept = kept(&[&[(1, 9000), (2, 8000), (3, 7000)]]);
-        // The list moved on to the last row kept and rows never seen.
+        // Open named bottom edge above older new rows confirms directly and when carried.
         let rows = [seen(3, 7000), seen(4, 6000), seen(5, 5000)];
-        assert_eq!(fresh(&kept, &rows), [Likely(2), New, New]);
+        assert_eq!(fresh(&kept, &rows), [Kept(2), New, New]);
         assert_eq!(
             align(&kept, &rows, &[Some(102), None, None]),
+            [Kept(2), New, New]
+        );
+        // An anonymous bottom edge stays `Likely` until carried from a prior frame.
+        let mut anon_kept = self::kept(&[&[(1, 9000), (2, 8000), (3, 7000)]]);
+        anon_kept[2].fight.opponent = None;
+        let anon_rows = [
+            Some(Sighting {
+                fight: Fight {
+                    opponent: None,
+                    ..fight(3)
+                },
+                range: (6940, 7000),
+            }),
+            seen(4, 6000),
+            seen(5, 5000),
+        ];
+        assert_eq!(fresh(&anon_kept, &anon_rows), [Likely(2), New, New]);
+        assert_eq!(
+            align(&anon_kept, &anon_rows, &[Some(102), None, None]),
             [Kept(2), New, New]
         );
         // A row told a frame ago that tells another fight now is not told anew: the list
@@ -1304,15 +1597,16 @@ mod tests {
         ]);
         let rows = [seen(14, 9000), seen(14, 9000), seen(15, 8000)];
         // The second and the third of the three, carried as the first and the second: the
-        // other row would stand under the second, where the third is kept.
+        // other row would stand under the second, where the third is kept; once shifted to
+        // `[2, 3]`, the named open top edge of the next run confirms as `Kept(4)`.
         assert_eq!(
             align(&kept, &rows, &[Some(101), Some(102), None]),
-            [Kept(2), Kept(3), Likely(4)]
+            [Kept(2), Kept(3), Kept(4)]
         );
         // Carried as they are, they stay.
         assert_eq!(
             align(&kept, &rows, &[Some(102), Some(103), None]),
-            [Kept(2), Kept(3), Likely(4)]
+            [Kept(2), Kept(3), Kept(4)]
         );
         // A row never seen under one of the three: rather under the last of them, where no
         // row is kept, than under the first.
@@ -1357,12 +1651,31 @@ mod tests {
     }
 
     #[test]
-    fn two_runs_meet_where_a_row_of_the_one_was_told_a_frame_ago() {
+    fn two_runs_meet_at_an_open_named_boundary_or_when_carried() {
         let kept = kept(&[&[(1, 9000), (2, 8000)], &[(3, 7000), (4, 6000)]]);
         let rows = [seen(2, 8000), seen(3, 7000), seen(4, 6000)];
-        assert_eq!(fresh(&kept, &rows), [Likely(1), Kept(2), Kept(3)]);
+        assert_eq!(fresh(&kept, &rows), [Kept(1), Kept(2), Kept(3)]);
         assert_eq!(
             align(&kept, &rows, &[Some(101), None, None]),
+            [Kept(1), Kept(2), Kept(3)]
+        );
+        // Anonymous boundary stays `Likely` when fresh, and confirms once carried.
+        let mut anon_kept = self::kept(&[&[(1, 9000), (2, 8000)], &[(3, 7000), (4, 6000)]]);
+        anon_kept[1].fight.opponent = None;
+        let anon_rows = [
+            Some(Sighting {
+                fight: Fight {
+                    opponent: None,
+                    ..fight(2)
+                },
+                range: (7940, 8000),
+            }),
+            seen(3, 7000),
+            seen(4, 6000),
+        ];
+        assert_eq!(fresh(&anon_kept, &anon_rows), [Likely(1), Kept(2), Kept(3)]);
+        assert_eq!(
+            align(&anon_kept, &anon_rows, &[Some(101), None, None]),
             [Kept(1), Kept(2), Kept(3)]
         );
     }
@@ -1834,5 +2147,211 @@ mod tests {
         assert_eq!(opened(&both_read, Pointed::Unknown, fight(1), 9), None);
         // The pointer says the record is the other row's after all.
         assert_eq!(opened(&one_read, Pointed::Row(1), fight(1), 7), Some(12));
+    }
+
+    #[test]
+    fn boundary_promotion_refuses_ambiguous_unbounded_sliver_and_competing_battle_cases() {
+        // 1. Consecutive same-opponent fight right above the boundary stays `Likely`.
+        let chain = kept(&[&[(1, 9000), (2, 8000)]]);
+        assert_eq!(
+            fresh(&chain, &[seen(4, 9900), seen(1, 9000), seen(1, 9000)]),
+            [New, New, Likely(0)],
+            "competing visible row against the same opponent blocks boundary promotion"
+        );
+        // 2. Existing chain with consecutive same-opponent top rows blocks promotion.
+        let twins_top = kept(&[&[(1, 9000), (1, 9000), (2, 8000)]]);
+        assert_eq!(
+            fresh(&twins_top, &[seen(4, 9900), seen(5, 9800), seen(1, 9000)]),
+            [New, New, Likely(0)],
+            "competing kept row of the same fight blocks boundary promotion"
+        );
+        // 3. Unbounded `since = None` sighting (`range.0 <= 0`) blocks promotion.
+        let unbounded = Some(Sighting {
+            fight: fight(1),
+            range: (-120, 9000),
+        });
+        assert_eq!(
+            fresh(&chain, &[seen(4, 9900), seen(5, 9800), unbounded]),
+            [New, New, Likely(0)],
+            "since = None unbounded sighting must not promote boundary"
+        );
+        // 4. Cross-day sliver overlap (16s out of 86400s) blocks promotion.
+        let older_day = vec![
+            Listed {
+                id: 100,
+                above: None,
+                fight: fight(22),
+                range: (500_000 - 86_400, 500_016),
+                battle: None,
+            },
+            Listed {
+                id: 101,
+                above: Some(100),
+                fight: fight(18),
+                range: (500_000 - 86_400, 500_016),
+                battle: None,
+            },
+        ];
+        let day_row = |opp| {
+            Some(Sighting {
+                fight: fight(opp),
+                range: (500_000, 588_200),
+            })
+        };
+        assert_eq!(
+            fresh(&older_day, &[day_row(18), day_row(30), day_row(31)]),
+            [Likely(1), New, New],
+            "16s cross-day sliver must not promote yesterday's bottom edge"
+        );
+        // 5. Competing unlinked battle when `kept[0]` already owns a battle blocks promotion.
+        let mut linked_chain = kept(&[&[(1, 9000), (2, 8000)]]);
+        linked_chain[0].battle = Some(77);
+        let competing = [UnlinkedBattle {
+            id: 88,
+            fight: fight(1),
+            seen_at: 8990,
+        }];
+        assert_eq!(
+            align_with_battles(
+                &linked_chain,
+                &[seen(4, 9900), seen(5, 9800), seen(1, 9000)],
+                &[None; 3],
+                &competing,
+            ),
+            [New, New, Likely(0)],
+            "unlinked battle competing with already-linked boundary row blocks promotion"
+        );
+        // 6. When `kept[0]` is NOT linked yet, an unlinked battle is its own candidate, not a
+        // competitor blocking boundary confirmation.
+        let unlinked_chain = kept(&[&[(1, 9000), (2, 8000)]]);
+        assert_eq!(
+            align_with_battles(
+                &unlinked_chain,
+                &[seen(4, 9900), seen(5, 9800), seen(1, 9000)],
+                &[None; 3],
+                &competing,
+            ),
+            [New, New, Kept(0)],
+            "unlinked battle for unlinked boundary row allows confirmation"
+        );
+    }
+
+    #[test]
+    fn match_unlinked_battles_links_unique_pairs_and_holds_ambiguous_or_out_of_order_ones() {
+        let vis = |id: Option<i64>, sure: bool, opp: Option<i64>, range: (i64, i64)| VisibleRow {
+            id,
+            sure,
+            fight: Some(Fight {
+                attacked: true,
+                won: true,
+                opponent: opp,
+            }),
+            range: Some(range),
+            battle: None,
+        };
+        let ub = |id: i64, opp: Option<i64>, seen_at: i64| UnlinkedBattle {
+            id,
+            fight: Fight {
+                attacked: true,
+                won: true,
+                opponent: opp,
+            },
+            seen_at,
+        };
+
+        // 1. Unique 1-to-1 match across distinct opponents (and unique anonymous).
+        let visible = [
+            vis(Some(10), true, Some(1), (9940, 10_000)),
+            vis(Some(11), true, None, (9740, 9800)),
+        ];
+        let unlinked = [ub(101, Some(1), 10_010), ub(102, None, 9780)];
+        assert_eq!(
+            match_unlinked_battles(&visible, &[], &unlinked),
+            vec![(0, 101), (1, 102)]
+        );
+
+        // 2. Surrounding row ordering disambiguates two unlinked battles of the same opponent
+        // when narrow neighbors bracket row 1 (`[4000, 5960]`) and exclude `6100` & `3500`.
+        let bracketed = [
+            vis(Some(20), true, Some(9), (5900, 5960)),
+            vis(Some(21), true, Some(1), (2800, 6400)),
+            vis(Some(22), true, Some(8), (4000, 4060)),
+        ];
+        let candidates = [
+            ub(201, Some(1), 6100), // newer than row 0 -> out of order
+            ub(202, Some(1), 5000), // fits strictly between row 0 and row 2
+            ub(203, Some(1), 3500), // older than row 2 -> out of order
+        ];
+        assert_eq!(
+            match_unlinked_battles(&bracketed, &[], &candidates),
+            vec![(1, 202)],
+            "surrounding row bounds eliminate out-of-order battles"
+        );
+
+        // 3. Close consecutive fights against the same opponent: 2 battles fit 1 row -> held.
+        let one_row = [vis(Some(30), true, Some(1), (9940, 10_000))];
+        let two_close = [ub(301, Some(1), 9960), ub(302, Some(1), 9990)];
+        assert!(match_unlinked_battles(&one_row, &[], &two_close).is_empty());
+
+        // 4. Two unlinked rows against the same opponent (or two anonymous rows) with 1 battle
+        // -> bijective check holds both unlinked.
+        let two_rows = [
+            vis(Some(40), true, Some(1), (9940, 10_000)),
+            vis(Some(41), true, Some(1), (9900, 9960)),
+        ];
+        assert!(match_unlinked_battles(&two_rows, &[], &[ub(401, Some(1), 9950)]).is_empty());
+        let two_anon = [
+            vis(Some(42), true, None, (9940, 10_000)),
+            vis(Some(43), true, None, (9900, 9960)),
+        ];
+        assert!(match_unlinked_battles(&two_anon, &[], &[ub(402, None, 9950)]).is_empty());
+
+        // 5. Unbounded `since = None` (`range.0 <= 0`) never auto-links and blocks competing rows.
+        let unbounded = [vis(Some(50), true, Some(1), (-120, 10_000))];
+        assert!(match_unlinked_battles(&unbounded, &[], &[ub(501, Some(1), 9980)]).is_empty());
+
+        // 6. Off-screen unlinked kept row competing for the same battle blocks auto-link,
+        // whereas a `twice` duplicate in another run does not.
+        let visible_single = [vis(Some(60), true, Some(1), (9940, 10_000))];
+        let offscreen_competing = vec![
+            Listed {
+                id: 60,
+                above: None,
+                fight: Fight {
+                    attacked: true,
+                    won: true,
+                    opponent: Some(1),
+                },
+                range: (9940, 10_000),
+                battle: None,
+            },
+            Listed {
+                id: 61,
+                above: Some(60), // same run -> distinct battle, NOT a `twice` duplicate
+                fight: Fight {
+                    attacked: true,
+                    won: true,
+                    opponent: Some(1),
+                },
+                range: (9920, 9980),
+                battle: None,
+            },
+        ];
+        assert!(
+            match_unlinked_battles(
+                &visible_single,
+                &offscreen_competing,
+                &[ub(601, Some(1), 9960)],
+            )
+            .is_empty(),
+            "off-screen unlinked row in same run blocks ambiguous auto-link"
+        );
+        let mut dup_run = offscreen_competing;
+        dup_run[1].above = None; // separate run, overlapping range -> `twice` duplicate
+        assert_eq!(
+            match_unlinked_battles(&visible_single, &dup_run, &[ub(601, Some(1), 9960)]),
+            vec![(0, 601)],
+            "broken duplicate row in another run does not block primary row"
+        );
     }
 }

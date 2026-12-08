@@ -160,6 +160,8 @@ pub struct Listing {
     /// Set while a battle record screen is active so leaving the record (to another screen
     /// or back to the list) clears any press position that opened that record.
     in_record: bool,
+    /// Set whenever `Store::see_with_links` auto-links a list row to an unlinked battle.
+    linked: bool,
 }
 
 impl Listing {
@@ -167,6 +169,11 @@ impl Listing {
     /// already told (so subsequent static frames can safely skip SQLite re-queries).
     pub fn settled(&self) -> bool {
         self.settled
+    }
+
+    /// Returns and clears whether a list frame auto-linked an existing unlinked battle.
+    pub fn take_linked(&mut self) -> bool {
+        std::mem::take(&mut self.linked)
     }
 
     /// A frame of the list read at `now`: its rows in full sight, the list up `since` (see
@@ -292,7 +299,8 @@ impl Listing {
             .map(|row| Some(was[earlier(row)?].filter(|told| told.sure)?.id))
             .collect();
         let stayed: Vec<bool> = (0..rows.len()).map(|row| !came(row)).collect();
-        let sights = store.see(&seen, &carried, &stayed, since, clock)?;
+        let (sights, auto_linked) = store.see_with_links(&seen, &carried, &stayed, since, clock)?;
+        self.linked |= auto_linked;
         let (mut known, mut marks) = (vec![None; rows.len()], Vec::new());
         for (row, sight) in sights.rows.iter().enumerate() {
             // A row not told now is the row it was a frame ago.
@@ -302,7 +310,35 @@ impl Listing {
                 marks.push((rows[row].top, read));
             }
         }
-        let (above, below) = (sights.above, sights.below);
+        let (mut above, mut below) = (sights.above, sights.below);
+        // Scroll-continuity boundary stitching: when a boundary row stayed `Likely` (`sure =
+        // false`, e.g. anonymous or consecutive same-opponent fight) on the previous frame and
+        // scrolling just confirmed it (`sure = true`), safely bridge the open endpoints.
+        if since.is_some()
+            && let Some(step) = moved
+            && step != 0
+        {
+            if let Some(lower) = known.first().copied().flatten().filter(|t| t.sure)
+                && twice(0).is_some()
+                && let Some(prev_idx) = earlier(0)
+                && prev_idx >= 1
+                && let Some(upper) = was[prev_idx - 1].filter(|t| t.sure)
+                && store.join_boundary(upper.id, lower.id)?
+                && above.is_none()
+            {
+                above = Some(upper);
+            }
+            let last = rows.len() - 1;
+            if let Some(upper) = known.last().copied().flatten().filter(|t| t.sure)
+                && twice(last).is_some()
+                && let Some(prev_idx) = earlier(last)
+                && let Some(lower) = was.get(prev_idx + 1).copied().flatten().filter(|t| t.sure)
+                && store.join_boundary(upper.id, lower.id)?
+                && below.is_none()
+            {
+                below = Some(lower);
+            }
+        }
         // With the rows the list's edges cut, where their buttons show: a record may be
         // opened from those too.
         let cut = list::cut(&tops);
@@ -1618,6 +1654,12 @@ fn run(
                     let list = listing.trail(false);
                     trail.note(clock(), format!("list: up since {since:?}; {list}"));
                     last_list_marks = Some(list_marks);
+                    if listing.take_linked() {
+                        report(
+                            status.clone(),
+                            Some(Update::Battles(store.battles().map_err(records)?)),
+                        );
+                    }
                 }
             }
             if let Some(cached) = &last_list_marks {
@@ -3483,5 +3525,181 @@ mod tests {
                 "inspect_gpu == inspect_cpu on dimmed list"
             );
         }
+    }
+
+    #[test]
+    fn two_new_battles_from_detail_first_connect_and_mark_read_without_scrolling() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut listing = Listing::default();
+        let start = Instant::now();
+        let after = |ms: u64| start + Duration::from_millis(ms);
+
+        // Seed existing chain via list: [LIST[0], LIST[1], LIST[2]] and link LIST[0].
+        let seed_rows = sight(&LIST, 0, 0.0);
+        let seed_pic = drawn(&LIST, 0.0);
+        listing
+            .see(
+                &store,
+                &seed_rows,
+                &seed_pic,
+                Some(FIRST),
+                FIRST,
+                after(100),
+            )
+            .unwrap();
+        listing
+            .see(
+                &store,
+                &seed_rows,
+                &seed_pic,
+                Some(FIRST),
+                FIRST,
+                after(200),
+            )
+            .unwrap();
+        let initial = store.listed(0).unwrap();
+        assert_eq!(initial.len(), 3);
+        // Link a battle to LIST[0] (player 1, attacked=true, won=true).
+        let mk_battle = |opp: u32, attacked: bool, won: bool, dmg: u32| {
+            let team = |first: i64, base: u32| {
+                [0, 1, 2, 3, 4, 5].map(|n| Fighter {
+                    student: first + n,
+                    damage: base + n as u32,
+                })
+            };
+            let me = Party {
+                plate: Some(named(60)),
+                team: team(10000, dmg),
+            };
+            let them = Party {
+                plate: (opp > 0).then(|| named(opp)),
+                team: team(20000, dmg + 10),
+            };
+            let (attacker, defender) = if attacked { (me, them) } else { (them, me) };
+            Battle {
+                attacker,
+                defender,
+                attacker_won: attacked == won,
+                user_attacked: attacked,
+            }
+        };
+        let b0 = store.keep(&mk_battle(1, true, true, 100)).unwrap().id;
+        store.link(initial[0].id, b0).unwrap();
+
+        // 1 hour later, 2 new battles happen and are saved from post-battle detail screens
+        // BEFORE the user opens the list.
+        let later = HOUR;
+        let now_clock = FIRST + later;
+        let more = [
+            (11, false, true, 300 - later),
+            (12, true, true, 900 - later),
+        ];
+        let list = [&more[..], &LIST[..]].concat();
+        let b_new0 = store.keep(&mk_battle(11, false, true, 200)).unwrap().id;
+        let b_new1 = store.keep(&mk_battle(12, true, true, 300)).unwrap().id;
+        // Align battle `seen_at` to right after each fight ended.
+        store
+            .set_battle_seen_at_for_test(b_new0, now_clock - 290)
+            .unwrap();
+        store
+            .set_battle_seen_at_for_test(b_new1, now_clock - 890)
+            .unwrap();
+
+        // Open the list at the top (`[more[0], more[1], LIST[0]]`) WITHOUT scrolling down.
+        listing.miss(false);
+        let top_rows = sight(&list, later, 0.0);
+        let top_pic = drawn(&list, 0.0);
+        let _ = listing
+            .see(
+                &store,
+                &top_rows,
+                &top_pic,
+                Some(now_clock),
+                now_clock,
+                after(1000),
+            )
+            .unwrap();
+        let frame2 = listing
+            .see(
+                &store,
+                &top_rows,
+                &top_pic,
+                Some(now_clock),
+                now_clock,
+                after(1100),
+            )
+            .unwrap()
+            .expect("frame 2 marks");
+        assert_eq!(
+            frame2.iter().map(|&(_, read)| read).collect::<Vec<_>>(),
+            vec![true, true, true],
+            "both detail-first battles and the existing boundary row show read immediately"
+        );
+        assert!(listing.take_linked(), "auto-link signals UI battle refresh");
+        assert_eq!(
+            runs(&store),
+            [fights(&store, &list[..5])],
+            "all 5 rows form one continuous chain without scrolling"
+        );
+    }
+
+    #[test]
+    fn anonymous_boundary_connects_into_one_chain_via_scroll_continuity() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut listing = Listing::default();
+        let start = Instant::now();
+        let after = |ms: u64| start + Duration::from_millis(ms);
+
+        // Existing chain starts with an anonymous top edge: [anon, P2, P3].
+        let base: [Fought; 3] = [
+            (0, false, true, 20 * 60),
+            (2, false, true, 25 * 60),
+            (3, true, true, 30 * 60),
+        ];
+        look(&mut listing, &store, &base, 0, [0.0; 3].into_iter());
+        assert_eq!(runs(&store), [fights(&store, &base)]);
+
+        // 2 new battles added above the anonymous edge: [P11, P12, anon, P2, P3].
+        let more: [Fought; 2] = [(11, true, true, 2 * 60), (12, true, false, 5 * 60)];
+        let full = [&more[..], &base[..]].concat();
+
+        // Settle at top `[P11, P12, anon]`: anonymous edge stays `Likely` (`sure = false`),
+        // so `full` is still 2 runs until scrolling confirms the anonymous row against `P2`.
+        listing.miss(false);
+        let top_rows = sight(&full, 0, 0.0);
+        let top_pic = drawn(&full, 0.0);
+        listing
+            .see(&store, &top_rows, &top_pic, Some(FIRST), FIRST, after(100))
+            .unwrap();
+        listing
+            .see(&store, &top_rows, &top_pic, Some(FIRST), FIRST, after(200))
+            .unwrap();
+        assert_eq!(
+            runs(&store).len(),
+            2,
+            "anonymous boundary does not speculatively join before scroll confirmation"
+        );
+
+        // Fast 2-row scroll straight from `[P11, P12, anon]` to `[anon, P2, P3]` (only 1 row
+        // overlaps, confirmed by picture): scroll continuity bridges `P12 -> anon`!
+        let scrolled_down = 2.0 * 174.7;
+        let next_rows = sight(&full, 0, scrolled_down);
+        let next_pic = drawn(&full, scrolled_down);
+        assert_eq!(next_rows.len(), 3);
+        listing
+            .see(
+                &store,
+                &next_rows,
+                &next_pic,
+                Some(FIRST),
+                FIRST,
+                after(300),
+            )
+            .unwrap();
+        assert_eq!(
+            runs(&store),
+            [fights(&store, &full)],
+            "fast 2-row scroll continuity joins anonymous boundary into one continuous chain"
+        );
     }
 }
