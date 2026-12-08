@@ -12,7 +12,11 @@
 //! tells roughly when its battle was, and a record opened from a row is that row's battle.
 //! A row is kept with the row seen right above it; nothing else orders the rows.
 
-use std::{cell::RefCell, collections::HashMap, path::Path};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value};
 
@@ -22,7 +26,8 @@ use crate::{
     history::{Battle, PLATE_SLACK, Party, Plate},
     list::Row,
     listing::{
-        self, Fight, Listed, Match, Sight, Sighting, Sights, Told, UnlinkedBattle, VisibleRow,
+        self, ChainRow, Fight, Listed, Match, Sight, Sighting, Sights, Told, UnlinkedBattle,
+        VisibleRow,
     },
     opponent::Front,
     ranking::{ExposedUnit, RankingRow, profile_icons_similar},
@@ -804,7 +809,9 @@ impl Store {
                  COMMIT;",
             )?;
         }
-        Ok(Self(connection, RefCell::new(PlayerCache::default())))
+        let store = Self(connection, RefCell::new(PlayerCache::default()));
+        store.tighten_all_chains()?;
+        Ok(store)
     }
 
     /// Keeps a battle; `false` for one kept before.
@@ -916,8 +923,7 @@ impl Store {
         Ok(self.0.last_insert_rowid())
     }
 
-    /// Narrows the time of a row kept.
-    pub fn narrow(&self, row: i64, range: (i64, i64)) -> rusqlite::Result<()> {
+    fn write_range(&self, row: i64, range: (i64, i64)) -> rusqlite::Result<()> {
         self.0.execute(
             "UPDATE list_rows SET earliest = ?2, latest = ?3 WHERE id = ?1",
             rusqlite::params![row, range.0, range.1],
@@ -925,17 +931,137 @@ impl Store {
         Ok(())
     }
 
-    /// Keeps that the row `lower` stands right under the row `upper`: the list showed them
-    /// so. What was kept against it gives way: another row under `upper`, and `upper`
-    /// under a row that hangs under `lower` (never a ring).
-    pub fn join(&self, upper: i64, lower: i64) -> rusqlite::Result<()> {
+    /// Walks `above` pointers upward from `id` to the top-most row of its connected chain.
+    fn list_chain_root(&self, id: i64) -> rusqlite::Result<Option<i64>> {
+        let mut cur = id;
+        let mut visited = HashSet::new();
+        for _ in 0..10_000 {
+            let parent: Option<Option<i64>> = self
+                .0
+                .query_row("SELECT above FROM list_rows WHERE id = ?1", [cur], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let Some(parent) = parent else {
+                return Ok((cur != id).then_some(cur));
+            };
+            visited.insert(cur);
+            match parent {
+                Some(p) if !visited.contains(&p) => cur = p,
+                _ => return Ok(Some(cur)),
+            }
+        }
+        Ok(Some(cur))
+    }
+
+    /// Propagates order monotonicity and linked `battles.seen_at` upper bounds along the
+    /// connected `list_rows` chain rooted at `root`. Returns `true` if any battle-linked
+    /// row's time range narrowed.
+    fn tighten_chain_from_root(&self, root: i64) -> rusqlite::Result<bool> {
+        let mut stmt = self.0.prepare(
+            "WITH RECURSIVE chain (depth, id, earliest, latest, battle) AS (
+                 SELECT 0, id, earliest, latest, battle
+                 FROM list_rows
+                 WHERE id = ?1
+                 UNION ALL
+                 SELECT chain.depth + 1, r.id, r.earliest, r.latest, r.battle
+                 FROM list_rows r
+                 JOIN chain ON r.above = chain.id
+                 WHERE chain.depth < 10000
+             )
+             SELECT c.id, c.earliest, c.latest, c.battle IS NOT NULL,
+                    CAST(strftime('%s', b.seen_at, 'utc') AS INTEGER)
+             FROM chain c
+             LEFT JOIN battles b ON b.id = c.battle
+             ORDER BY c.depth ASC",
+        )?;
+        let mut rows: Vec<(i64, bool, ChainRow)> = Vec::new();
+        let mut seen_ids = HashSet::new();
+        let mapped = stmt.query_map([root], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, bool>(3)?,
+                ChainRow {
+                    range: (row.get(1)?, row.get(2)?),
+                    seen_at: row.get(4)?,
+                },
+            ))
+        })?;
+        for item in mapped {
+            let (id, has_battle, entry) = item?;
+            if !seen_ids.insert(id) {
+                break;
+            }
+            rows.push((id, has_battle, entry));
+        }
+        drop(stmt);
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        let input: Vec<ChainRow> = rows.iter().map(|(_, _, entry)| *entry).collect();
+        let tightened = listing::tighten_chain(&input);
+        let mut linked_changed = false;
+        for ((id, has_battle, old), new_range) in rows.into_iter().zip(tightened) {
+            if new_range != old.range {
+                self.write_range(id, new_range)?;
+                linked_changed |= has_battle;
+            }
+        }
+        Ok(linked_changed)
+    }
+
+    fn tighten_chain(&self, row: i64) -> rusqlite::Result<bool> {
+        let Some(root) = self.list_chain_root(row)? else {
+            return Ok(false);
+        };
+        self.tighten_chain_from_root(root)
+    }
+
+    fn tighten_chains(&self, rows: &[i64]) -> rusqlite::Result<bool> {
+        let mut seen_roots = HashSet::new();
+        let mut linked_changed = false;
+        for &row in rows {
+            if let Some(root) = self.list_chain_root(row)?
+                && seen_roots.insert(root)
+            {
+                linked_changed |= self.tighten_chain_from_root(root)?;
+            }
+        }
+        Ok(linked_changed)
+    }
+
+    fn tighten_all_chains(&self) -> rusqlite::Result<()> {
+        let mut stmt = self
+            .0
+            .prepare("SELECT id FROM list_rows WHERE above IS NULL ORDER BY id")?;
+        let roots: Vec<i64> = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        for root in roots {
+            self.tighten_chain_from_root(root)?;
+        }
+        Ok(())
+    }
+
+    /// Narrows the time of a row kept, then propagates chain monotonicity and `seen_at` bounds.
+    pub fn narrow(&self, row: i64, range: (i64, i64)) -> rusqlite::Result<()> {
+        if range.0 > range.1 {
+            return Ok(());
+        }
+        self.write_range(row, range)?;
+        self.tighten_chain(row)?;
+        Ok(())
+    }
+
+    fn join_raw(&self, upper: i64, lower: i64) -> rusqlite::Result<bool> {
         let above: Option<i64> = self.0.query_row(
             "SELECT above FROM list_rows WHERE id = ?1",
             [lower],
             |row| row.get(0),
         )?;
         if above == Some(upper) {
-            return Ok(());
+            return Ok(false);
         }
         self.0.execute(
             "UPDATE list_rows SET above = NULL WHERE above = ?1",
@@ -952,6 +1078,16 @@ impl Store {
             "UPDATE list_rows SET above = ?1 WHERE id = ?2",
             [upper, lower],
         )?;
+        Ok(true)
+    }
+
+    /// Keeps that the row `lower` stands right under the row `upper`: the list showed them
+    /// so. What was kept against it gives way: another row under `upper`, and `upper`
+    /// under a row that hangs under `lower` (never a ring).
+    pub fn join(&self, upper: i64, lower: i64) -> rusqlite::Result<()> {
+        if self.join_raw(upper, lower)? {
+            self.tighten_chain(lower)?;
+        }
         Ok(())
     }
 
@@ -1146,20 +1282,7 @@ impl Store {
 
     /// Summarizes the connected `above` run containing `id`: `(root_id, battles, rows)`.
     fn list_run_summary(&self, id: i64) -> rusqlite::Result<(i64, usize, usize)> {
-        let mut root = id;
-        for _ in 0..10_000 {
-            let parent: Option<i64> = self
-                .0
-                .query_row("SELECT above FROM list_rows WHERE id = ?1", [root], |r| {
-                    r.get(0)
-                })
-                .optional()?
-                .flatten();
-            match parent {
-                Some(p) if p != root => root = p,
-                _ => break,
-            }
-        }
+        let root = self.list_chain_root(id)?.unwrap_or(id);
         let (battles, rows): (i64, i64) = self.0.query_row(
             "WITH RECURSIVE run (id, battle) AS (
                  SELECT id, battle FROM list_rows WHERE id = ?1
@@ -1293,6 +1416,7 @@ impl Store {
                         )?;
                     }
                     tx.commit()?;
+                    self.tighten_chain(survivor.id)?;
                     return Ok(());
                 }
             }
@@ -1307,12 +1431,15 @@ impl Store {
             "UPDATE list_rows SET battle = ?2 WHERE id = ?1",
             [row, battle],
         )?;
+        let mut touched = vec![row];
         if let (Some(other), Some(had)) = (other, had.filter(|had| *had != battle)) {
             self.0.execute(
                 "UPDATE list_rows SET battle = ?2 WHERE id = ?1",
                 [other, had],
             )?;
+            touched.push(other);
         }
+        self.tighten_chains(&touched)?;
         Ok(())
     }
 
@@ -2399,6 +2526,8 @@ impl Store {
         let mut rows = Vec::with_capacity(seen.len());
         let mut inserted_new = Vec::with_capacity(seen.len());
         let mut effective_ranges: Vec<Option<(i64, i64)>> = Vec::with_capacity(seen.len());
+        let mut touched = Vec::new();
+        let mut battles_changed = false;
         for (((row, found), new), plate) in seen.iter().zip(matches).zip(new).zip(pending) {
             let mut is_new = false;
             let (sight, eff_range) = match (row, found) {
@@ -2406,7 +2535,9 @@ impl Store {
                     let known = &kept[known];
                     let range = listing::narrowed(known.range, row.range);
                     if range != known.range {
-                        self.narrow(known.id, range)?;
+                        self.write_range(known.id, range)?;
+                        touched.push(known.id);
+                        battles_changed |= known.battle.is_some();
                     }
                     (told(known, true), Some(range))
                 }
@@ -2468,16 +2599,21 @@ impl Store {
                         .transpose()?
                         .flatten()
                         .is_some_and(|parent| parent.battle.is_some());
-                if !severs_read_child && !severs_read_parent {
-                    self.join(upper.id, lower.id)?;
+                if !severs_read_child && !severs_read_parent && self.join_raw(upper.id, lower.id)? {
+                    touched.push(lower.id);
                 }
             }
         }
-        let mut auto_linked = false;
+        if !touched.is_empty() {
+            battles_changed |= self.tighten_chains(&touched)?;
+        }
         let has_unlinked_sure = rows
             .iter()
             .any(|s| s.row.is_some_and(|r| r.sure && r.battle.is_none()));
         if timed && !unlinked.is_empty() && has_unlinked_sure {
+            let updated_kept = self.listed(from)?;
+            let updated_ranges: HashMap<i64, (i64, i64)> =
+                updated_kept.iter().map(|row| (row.id, row.range)).collect();
             let visible: Vec<VisibleRow> = rows
                 .iter()
                 .enumerate()
@@ -2488,11 +2624,13 @@ impl Store {
                         .row
                         .map(|r| r.fight)
                         .or_else(|| seen[idx].map(|s| s.fight)),
-                    range: effective_ranges[idx],
+                    range: sight
+                        .row
+                        .and_then(|r| updated_ranges.get(&r.id).copied())
+                        .or(effective_ranges[idx]),
                     battle: sight.row.and_then(|r| r.battle),
                 })
                 .collect();
-            let updated_kept = self.listed(from)?;
             for (idx, battle_id) in
                 listing::match_unlinked_battles(&visible, &updated_kept, &unlinked)
             {
@@ -2500,7 +2638,7 @@ impl Store {
                     self.link(row.id, battle_id)?;
                     row.battle = Some(battle_id);
                     rows[idx].read = Some(true);
-                    auto_linked = true;
+                    battles_changed = true;
                 }
             }
         }
@@ -2514,7 +2652,7 @@ impl Store {
                 below: beside(rows.last(), false)?,
                 rows,
             },
-            auto_linked,
+            battles_changed,
         ))
     }
 
@@ -6110,5 +6248,395 @@ mod tests {
             rows_before,
             "since = None must never insert rows, auto-link, or mutate chains"
         );
+    }
+
+    #[test]
+    fn chain_monotonicity_and_seen_at_tighten_across_all_update_paths() {
+        let store = store();
+        let range_of = |store: &Store, id: i64| -> (i64, i64) {
+            store
+                .listed(0)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == id)
+                .expect("row exists")
+                .range
+        };
+        let p1 = store.opponent(Some(&plate(1))).unwrap();
+        let p2 = store.opponent(Some(&plate(2))).unwrap();
+        let p3 = store.opponent(Some(&plate(3))).unwrap();
+        let sighting = |opp: Option<i64>, range: (i64, i64)| Sighting {
+            fight: Fight {
+                attacked: true,
+                won: true,
+                opponent: opp,
+            },
+            range,
+        };
+
+        // 1. `join`: connecting a wide upper row ("1 day ago") above a narrow lower row
+        //    immediately propagates `lower.earliest` upward; joining a narrow top row above
+        //    propagates `upper.latest` downward.
+        let r_top = store.list(&sighting(p1, (100_000, 100_300))).unwrap();
+        let r_mid = store.list(&sighting(p2, (50_000, 136_400))).unwrap();
+        let r_bot = store.list(&sighting(p3, (100_000, 100_060))).unwrap();
+        store.join(r_mid, r_bot).unwrap();
+        assert_eq!(range_of(&store, r_mid), (100_000, 136_400));
+        store.join(r_top, r_mid).unwrap();
+        assert_eq!(range_of(&store, r_mid), (100_000, 100_300));
+        assert_eq!(range_of(&store, r_top), (100_000, 100_300));
+        assert_eq!(range_of(&store, r_bot), (100_000, 100_060));
+
+        // 2. `narrow` & `tell` re-observation: narrowing `r_top`'s latest propagates down to
+        //    `r_mid`; narrowing `r_bot`'s earliest via `tell` propagates up to `r_mid` & `r_top`.
+        store.narrow(r_top, (100_000, 100_200)).unwrap();
+        assert_eq!(range_of(&store, r_mid), (100_000, 100_200));
+        store
+            .tell(
+                &[
+                    Some(sighting(p2, (100_000, 100_200))),
+                    Some(sighting(p3, (100_020, 100_060))),
+                ],
+                &[Some(r_mid), Some(r_bot)],
+                &[true; 2],
+            )
+            .unwrap();
+        assert_eq!(range_of(&store, r_bot), (100_020, 100_060));
+        assert_eq!(range_of(&store, r_mid), (100_020, 100_200));
+        assert_eq!(range_of(&store, r_top), (100_020, 100_200));
+
+        // 3. Explicit `link`: battle `seen_at` caps `latest` on `r_top` and propagates down.
+        let b_top = store.keep(&battle(101)).unwrap().id;
+        store.set_battle_seen_at_for_test(b_top, 100_120).unwrap();
+        store.link(r_top, b_top).unwrap();
+        assert_eq!(range_of(&store, r_top), (100_020, 100_120));
+        assert_eq!(range_of(&store, r_mid), (100_020, 100_120));
+        assert_eq!(range_of(&store, r_bot), (100_020, 100_060));
+
+        // 3b. `link` duplicate consolidation also tightens the surviving stitched chain,
+        //     and `link` battle swap tightens both swapped rows' chains.
+        let dup_top = store.list(&sighting(p1, (150_000, 153_600))).unwrap();
+        let dup_mid = store.list(&sighting(p2, (150_000, 153_600))).unwrap();
+        store.join(dup_top, dup_mid).unwrap();
+        let b_dup = store.keep(&battle(151)).unwrap().id;
+        store.set_battle_seen_at_for_test(b_dup, 150_400).unwrap();
+        store.link(dup_mid, b_dup).unwrap();
+        let dup_copy = store.list(&sighting(p2, (150_000, 153_600))).unwrap();
+        let dup_older = store.list(&sighting(p3, (140_000, 153_600))).unwrap();
+        store.join(dup_copy, dup_older).unwrap();
+        store.link(dup_copy, b_dup).unwrap();
+        // `dup_older` stitched under the surviving `dup_mid` inherits `latest <= 150_400`.
+        assert_eq!(range_of(&store, dup_older), (140_000, 150_400));
+
+        // Battle swap between two rows of the same fight tightens both rows' chains.
+        let swap_a = store.list(&sighting(p1, (160_000, 163_600))).unwrap();
+        let swap_b = store.list(&sighting(p1, (160_000, 163_600))).unwrap();
+        let swap_b_child = store.list(&sighting(p3, (155_000, 163_600))).unwrap();
+        store.join(swap_b, swap_b_child).unwrap();
+        let b_swap1 = store.keep(&battle(161)).unwrap().id;
+        let b_swap2 = store.keep(&battle(162)).unwrap().id;
+        store.set_battle_seen_at_for_test(b_swap1, 162_000).unwrap();
+        store.set_battle_seen_at_for_test(b_swap2, 161_000).unwrap();
+        store.link(swap_a, b_swap1).unwrap();
+        store.link(swap_b, b_swap2).unwrap();
+        // Swapping `b_swap2` onto `swap_a` moves `b_swap1` onto `swap_b` and tightens `swap_a`.
+        store.link(swap_a, b_swap2).unwrap();
+        assert_eq!(range_of(&store, swap_a), (160_000, 161_000));
+        assert_eq!(range_of(&store, swap_b_child), (155_000, 161_000));
+
+        // 4. `join_boundary`: bridging two open chains propagates `seen_at` and monotonicity.
+        let c1 = store.list(&sighting(p1, (200_000, 203_600))).unwrap();
+        let b_c1 = store.keep(&battle(102)).unwrap().id;
+        store.set_battle_seen_at_for_test(b_c1, 200_500).unwrap();
+        store.link(c1, b_c1).unwrap();
+        assert_eq!(range_of(&store, c1), (200_000, 200_500));
+        let c2 = store.list(&sighting(p2, (190_000, 276_400))).unwrap();
+        let c3 = store.list(&sighting(p3, (200_100, 200_160))).unwrap();
+        store.join(c2, c3).unwrap();
+        assert!(store.join_boundary(c1, c2).unwrap());
+        assert_eq!(range_of(&store, c1), (200_100, 200_500));
+        assert_eq!(range_of(&store, c2), (200_100, 200_500));
+        assert_eq!(range_of(&store, c3), (200_100, 200_160));
+
+        // 5. Auto-link via `see`: a detail-first battle caps `latest <= seen_at` and propagates
+        //    to the row directly below it in the same frame.
+        let clock = 1_796_700_000i64;
+        let detail_first = Battle {
+            attacker: party(1, 10000, 203),
+            defender: party(4, 20000, 213),
+            attacker_won: true,
+            user_attacked: true,
+        };
+        let b_auto = store.keep(&detail_first).unwrap().id;
+        store
+            .set_battle_seen_at_for_test(b_auto, clock - 5_000)
+            .unwrap();
+        let auto_sights = store
+            .see(
+                &[
+                    Some(Row {
+                        attacked: true,
+                        won: true,
+                        opponent: Some(plate(4)),
+                        ago: Ago {
+                            count: 1,
+                            unit: Unit::Hour,
+                        },
+                    }),
+                    Some(Row {
+                        attacked: true,
+                        won: true,
+                        opponent: Some(plate(5)),
+                        ago: Ago {
+                            count: 1,
+                            unit: Unit::Hour,
+                        },
+                    }),
+                ],
+                &[None; 2],
+                &[true; 2],
+                Some(clock),
+                clock,
+            )
+            .unwrap();
+        let r_auto_top = auto_sights.rows[0].row.expect("auto top");
+        let r_auto_bot = auto_sights.rows[1].row.expect("auto bot");
+        assert_eq!(r_auto_top.battle, Some(b_auto));
+        assert_eq!(
+            range_of(&store, r_auto_top.id),
+            (clock - 7200, clock - 5000)
+        );
+        assert_eq!(
+            range_of(&store, r_auto_bot.id),
+            (clock - 7200, clock - 5000)
+        );
+
+        // 6. Legacy DB opened with `Store::prepared` tightens existing untightened chains.
+        let legacy = Store::open(Path::new(":memory:")).unwrap();
+        let lp1 = legacy.opponent(Some(&plate(1))).unwrap();
+        let lp2 = legacy.opponent(Some(&plate(2))).unwrap();
+        let lb = legacy.keep(&battle(301)).unwrap().id;
+        legacy.set_battle_seen_at_for_test(lb, 300_200).unwrap();
+        legacy
+            .0
+            .execute(
+                "INSERT INTO list_rows (id, above, attacked, won, opponent, earliest, latest, battle)
+                 VALUES (10, NULL, 1, 1, ?1, 290000, 310000, ?3),
+                        (11, 10,   1, 1, ?2, 300050, 310000, NULL)",
+                rusqlite::params![lp1, lp2, lb],
+            )
+            .unwrap();
+        let reopened = Store::prepared(legacy.0).unwrap();
+        assert_eq!(range_of(&reopened, 10), (300_050, 300_200));
+        assert_eq!(range_of(&reopened, 11), (300_050, 300_200));
+    }
+
+    #[test]
+    fn chain_tightening_preserves_valid_bounds_on_skew_unlinked_standalone_and_empty_tables() {
+        // Empty table opens cleanly.
+        let empty = Store::prepared(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        assert!(empty.listed(0).unwrap().is_empty());
+
+        let store = store();
+        let range_of = |id: i64| -> (i64, i64) {
+            store
+                .listed(0)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == id)
+                .expect("row exists")
+                .range
+        };
+        let sighting = |range: (i64, i64)| Sighting {
+            fight: Fight {
+                attacked: false,
+                won: true,
+                opponent: None,
+            },
+            range,
+        };
+
+        // Standalone unlinked row stays unchanged.
+        let standalone = store.list(&sighting((50_000, 53_600))).unwrap();
+        assert_eq!(range_of(standalone), (50_000, 53_600));
+
+        // Standalone linked row whose `seen_at` is earlier than `earliest` (clock skew)
+        // keeps its existing valid range instead of inverting.
+        let skewed_row = store.list(&sighting((60_000, 60_060))).unwrap();
+        let b_skew = store.keep(&battle(401)).unwrap().id;
+        store.set_battle_seen_at_for_test(b_skew, 59_950).unwrap();
+        store.link(skewed_row, b_skew).unwrap();
+        assert_eq!(range_of(skewed_row), (60_000, 60_060));
+
+        // Adjacent SLACK-inverted chain (`lower.earliest > upper.latest`) keeps both ranges intact.
+        let upper = store.list(&sighting((70_000, 70_050))).unwrap();
+        let lower = store.list(&sighting((70_060, 70_120))).unwrap();
+        store.join(upper, lower).unwrap();
+        assert_eq!(range_of(upper), (70_000, 70_050));
+        assert_eq!(range_of(lower), (70_060, 70_120));
+    }
+
+    #[test]
+    fn chain_and_seen_at_tightening_feeds_battles_defense_battles_and_timed_battles() {
+        use crate::{
+            deduce::{Confidence, DeductionAnnotations, SwapDirection, detect_rank_swaps},
+            defense::{self, Period},
+            ranking::{ExposedUnit, RankingRow},
+        };
+
+        let store = store();
+        let me_plate = plate(1);
+        let opp_plate = plate(2);
+        let base_t = 1_765_000_000i64;
+
+        // Defense loss against an anonymous attacker, initially observed as a wide "1 day ago"
+        // row (86,400s wide -> excluded from 2h defense hourly stats and too wide for High
+        // confidence rank-swap deduction).
+        let def_loss = Battle {
+            attacker: Party {
+                plate: None,
+                team: party(3, 10000, 501).team,
+            },
+            defender: Party {
+                plate: Some(me_plate.clone()),
+                team: party(1, 20000, 511).team,
+            },
+            attacker_won: true,
+            user_attacked: false,
+        };
+        let b_loss = store.keep(&def_loss).unwrap().id;
+        // Detail was opened 300s after `base_t` (e.g., result / early detail view).
+        store
+            .set_battle_seen_at_for_test(b_loss, base_t + 300)
+            .unwrap();
+
+        // Row for `b_loss`: 1-day-wide range spanning `[base_t - 40_000, base_t + 46_400]`.
+        let r_loss = store
+            .list(&Sighting {
+                fight: Fight {
+                    attacked: false,
+                    won: false,
+                    opponent: None,
+                },
+                range: (base_t - 40_000, base_t + 46_400),
+            })
+            .unwrap();
+        // Adjacent older row directly below `r_loss`, narrowly observed around `base_t - 300`.
+        let opp_id = store.opponent(Some(&opp_plate)).unwrap();
+        let r_older = store
+            .list(&Sighting {
+                fight: Fight {
+                    attacked: true,
+                    won: true,
+                    opponent: opp_id,
+                },
+                range: (base_t - 300, base_t - 240),
+            })
+            .unwrap();
+
+        // Before linking & joining, `r_loss` is 86,400s wide.
+        store.link(r_loss, b_loss).unwrap();
+        // After linking, `seen_at` caps `latest` to `base_t + 300`, still 40,300s wide (> 2h).
+        let before_join = store.defense_battles().unwrap();
+        let report_before = defense::analyze(&before_join, Period::All, base_t + 1000);
+        assert_eq!(report_before.overall_hourly.timed, 0);
+        assert_eq!(report_before.overall_hourly.too_wide, 1);
+
+        // Joining `r_loss -> r_older` propagates `earliest = base_t - 300` upward, tightening
+        // `r_loss` to `[base_t - 300, base_t + 300]` (600s wide <= 2h).
+        store.join(r_loss, r_older).unwrap();
+
+        // 1. `Store::battles` reflects the tightened 600s window.
+        let battles = store.battles().unwrap();
+        let fought = battles[0].fought.as_ref().expect("fought time present");
+        assert_eq!(fought.within, 600);
+
+        // 2. `Store::defense_battles` + `defense::analyze` now includes the battle in hourly stats.
+        let def_battles = store.defense_battles().unwrap();
+        let report_after = defense::analyze(&def_battles, Period::All, base_t + 1000);
+        assert_eq!(report_after.overall_hourly.timed, 1);
+        assert_eq!(report_after.overall_hourly.too_wide, 0);
+
+        // 3. `Store::timed_battles` + `deduce::detect_rank_swaps` receives tight bounds and
+        //    produces a High-confidence DefenseLoss rank swap.
+        let timed = store.timed_battles().unwrap();
+        assert_eq!(timed.len(), 1);
+        assert_eq!(
+            (timed[0].earliest, timed[0].latest),
+            (base_t - 300, base_t + 300)
+        );
+        assert!(timed[0].from_list);
+
+        let s1 = store.start_ranking_session(base_t - 600).unwrap();
+        store
+            .record_ranking_row(
+                s1,
+                &RankingRow {
+                    rank: 5,
+                    plate: Some(me_plate.clone()),
+                    profile_icon: None,
+                    d1: ExposedUnit {
+                        student: 20000,
+                        star: Some(5),
+                        weapon: None,
+                    },
+                    sp1: None,
+                    sp2: None,
+                },
+                base_t - 600,
+            )
+            .unwrap();
+        let s2 = store.start_ranking_session(base_t + 600).unwrap();
+        store
+            .record_ranking_row(
+                s2,
+                &RankingRow {
+                    rank: 5,
+                    plate: None,
+                    profile_icon: None,
+                    d1: ExposedUnit {
+                        student: 10000,
+                        star: Some(5),
+                        weapon: None,
+                    },
+                    sp1: None,
+                    sp2: None,
+                },
+                base_t + 600,
+            )
+            .unwrap();
+        store
+            .record_ranking_row(
+                s2,
+                &RankingRow {
+                    rank: 9,
+                    plate: Some(me_plate),
+                    profile_icon: None,
+                    d1: ExposedUnit {
+                        student: 20000,
+                        star: Some(5),
+                        weapon: None,
+                    },
+                    sp1: None,
+                    sp2: None,
+                },
+                base_t + 600,
+            )
+            .unwrap();
+
+        let latest = store.latest_ranking().unwrap();
+        let previous = store.previous_ranking().unwrap();
+        let me = store.me().unwrap();
+        let swaps = detect_rank_swaps(
+            &latest,
+            previous.as_ref(),
+            me,
+            &timed,
+            &DeductionAnnotations::default(),
+        );
+        assert_eq!(swaps.len(), 1);
+        assert_eq!(swaps[0].direction, SwapDirection::DefenseLoss);
+        assert_eq!(swaps[0].battle_id, b_loss);
+        assert_eq!(swaps[0].confidence, Confidence::High);
     }
 }

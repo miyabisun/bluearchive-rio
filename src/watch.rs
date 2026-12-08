@@ -160,7 +160,7 @@ pub struct Listing {
     /// Set while a battle record screen is active so leaving the record (to another screen
     /// or back to the list) clears any press position that opened that record.
     in_record: bool,
-    /// Set whenever `Store::see_with_links` auto-links a list row to an unlinked battle.
+    /// Set whenever a list frame auto-links a battle or narrows a linked battle's time range.
     linked: bool,
 }
 
@@ -171,7 +171,7 @@ impl Listing {
         self.settled
     }
 
-    /// Returns and clears whether a list frame auto-linked an existing unlinked battle.
+    /// Returns and clears whether a list frame auto-linked or tightened a linked battle.
     pub fn take_linked(&mut self) -> bool {
         std::mem::take(&mut self.linked)
     }
@@ -324,9 +324,11 @@ impl Listing {
                 && prev_idx >= 1
                 && let Some(upper) = was[prev_idx - 1].filter(|t| t.sure)
                 && store.join_boundary(upper.id, lower.id)?
-                && above.is_none()
             {
-                above = Some(upper);
+                self.linked = true;
+                if above.is_none() {
+                    above = Some(upper);
+                }
             }
             let last = rows.len() - 1;
             if let Some(upper) = known.last().copied().flatten().filter(|t| t.sure)
@@ -334,9 +336,11 @@ impl Listing {
                 && let Some(prev_idx) = earlier(last)
                 && let Some(lower) = was.get(prev_idx + 1).copied().flatten().filter(|t| t.sure)
                 && store.join_boundary(upper.id, lower.id)?
-                && below.is_none()
             {
-                below = Some(lower);
+                self.linked = true;
+                if below.is_none() {
+                    below = Some(lower);
+                }
             }
         }
         // With the rows the list's edges cut, where their buttons show: a record may be

@@ -1028,6 +1028,67 @@ pub fn narrowed(kept: (i64, i64), seen: (i64, i64)) -> (i64, i64) {
     }
 }
 
+/// One row along a connected `list_rows` chain (ordered newest-first, from top to bottom)
+/// used to mutually tighten battle time ranges via order monotonicity and `battles.seen_at`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChainRow {
+    pub range: (i64, i64),
+    /// Unix epoch seconds of `battles.seen_at` when this row is linked to a battle record.
+    pub seen_at: Option<i64>,
+}
+
+/// Tightens the `(earliest, latest)` time ranges along a connected `list_rows` chain
+/// (ordered newest-first, from top to bottom) using two invariants:
+///
+/// 1. A linked battle occurred at or before its detail record was first observed
+///    (`latest <= seen_at`).
+/// 2. The list order never changes, so an upper row is never older than a lower row
+///    (`upper.earliest >= lower.earliest`, `lower.latest <= upper.latest`).
+///
+/// Any individual constraint that would invert a row's bounds (`earliest > latest`), such as
+/// clock skew or `SLACK` jitter, is skipped non-destructively so valid ranges are preserved.
+/// Already-inverted input rows are left untouched and never propagate to neighbors.
+pub fn tighten_chain(chain: &[ChainRow]) -> Vec<(i64, i64)> {
+    let mut ranges: Vec<(i64, i64)> = chain.iter().map(|row| row.range).collect();
+    if ranges.is_empty() {
+        return ranges;
+    }
+    let valid = |range: (i64, i64)| range.0 <= range.1;
+
+    // 1. A linked battle occurred at or before its detail record was first observed.
+    for (range, row) in ranges.iter_mut().zip(chain) {
+        if !valid(*range) {
+            continue;
+        }
+        if let Some(seen_at) = row.seen_at.filter(|&at| at > 0)
+            && seen_at < range.1
+            && range.0 <= seen_at
+        {
+            range.1 = seen_at;
+        }
+    }
+
+    // 2. Top-to-bottom upper-bound propagation: a lower row is never newer than the row above it.
+    for i in 1..ranges.len() {
+        let upper = ranges[i - 1];
+        let lower = &mut ranges[i];
+        if valid(upper) && valid(*lower) && upper.1 < lower.1 && lower.0 <= upper.1 {
+            lower.1 = upper.1;
+        }
+    }
+
+    // 3. Bottom-to-top lower-bound propagation: an upper row is never older than the row below it.
+    for i in (0..ranges.len() - 1).rev() {
+        let lower = ranges[i + 1];
+        let upper = &mut ranges[i];
+        if valid(lower) && valid(*upper) && lower.0 > 0 && lower.0 > upper.0 && lower.0 <= upper.1 {
+            upper.0 = lower.0;
+        }
+    }
+
+    ranges
+}
+
 /// What a frame of the game shows, for telling how long the list has been up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shows {
@@ -1186,9 +1247,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        Band, Fight, Listed, Match, Pointed, Shows, Sighting, Told, UnlinkedBattle, Up, VisibleRow,
-        align, align_with_battles, match_unlinked_battles, moved, narrowed, opened, pointed,
-        shifts, still, unlike,
+        Band, ChainRow, Fight, Listed, Match, Pointed, Shows, Sighting, Told, UnlinkedBattle, Up,
+        VisibleRow, align, align_with_battles, match_unlinked_battles, moved, narrowed, opened,
+        pointed, shifts, still, tighten_chain, unlike,
     };
 
     /// A fight against the player `opponent`: a defense won.
@@ -2352,6 +2413,136 @@ mod tests {
             match_unlinked_battles(&visible_single, &dup_run, &[ub(601, Some(1), 9960)]),
             vec![(0, 601)],
             "broken duplicate row in another run does not block primary row"
+        );
+    }
+
+    #[test]
+    fn tighten_chain_propagates_monotonicity_and_seen_at_bounds() {
+        let row = |earliest: i64, latest: i64, seen_at: Option<i64>| ChainRow {
+            range: (earliest, latest),
+            seen_at,
+        };
+
+        // Empty chain and single unlinked row are no-ops.
+        assert!(tighten_chain(&[]).is_empty());
+        assert_eq!(
+            tighten_chain(&[row(10_000, 13_600, None)]),
+            vec![(10_000, 13_600)]
+        );
+
+        // Single linked row caps `latest <= seen_at` when `earliest <= seen_at < latest`,
+        // and leaves ranges untouched when `seen_at >= latest`.
+        assert_eq!(
+            tighten_chain(&[row(10_000, 13_600, Some(10_200))]),
+            vec![(10_000, 10_200)]
+        );
+        assert_eq!(
+            tighten_chain(&[row(10_000, 13_600, Some(20_000))]),
+            vec![(10_000, 13_600)]
+        );
+
+        // Multi-hop mutual tightening:
+        // R0 (top, linked with early seen_at) + R1, R2 (wide "1 day ago") + R3 (narrow older row).
+        // `seen_at` propagates downward and R3.earliest propagates upward across every hop.
+        let chain = [
+            row(9_000, 12_600, Some(10_300)),
+            row(1_000, 87_400, None),
+            row(1_000, 87_400, None),
+            row(10_000, 10_060, None),
+        ];
+        assert_eq!(
+            tighten_chain(&chain),
+            vec![
+                (10_000, 10_300),
+                (10_000, 10_300),
+                (10_000, 10_300),
+                (10_000, 10_060),
+            ]
+        );
+
+        // Middle linked row's `seen_at` tightens itself and lower rows, but never upper rows.
+        let mid_linked = [
+            row(10_000, 15_000, None),
+            row(10_000, 15_000, Some(11_000)),
+            row(9_000, 15_000, None),
+        ];
+        assert_eq!(
+            tighten_chain(&mid_linked),
+            vec![(10_000, 15_000), (10_000, 11_000), (9_000, 11_000)]
+        );
+    }
+
+    #[test]
+    fn tighten_chain_falls_back_non_destructively_on_skew_inversions_and_unbounded_rows() {
+        let row = |earliest: i64, latest: i64, seen_at: Option<i64>| ChainRow {
+            range: (earliest, latest),
+            seen_at,
+        };
+
+        // Clock skew: `seen_at < earliest` or `seen_at <= 0` must never invert the row.
+        assert_eq!(
+            tighten_chain(&[row(10_000, 10_060, Some(9_980))]),
+            vec![(10_000, 10_060)]
+        );
+        assert_eq!(
+            tighten_chain(&[row(10_000, 10_060, Some(0))]),
+            vec![(10_000, 10_060)]
+        );
+
+        // Adjacent SLACK / clock-skew inversion: neither row inverts and both keep valid ranges.
+        let skewed_pair = [row(10_000, 10_050, None), row(10_060, 10_120, None)];
+        assert_eq!(
+            tighten_chain(&skewed_pair),
+            vec![(10_000, 10_050), (10_060, 10_120)]
+        );
+
+        // Local contradiction does not prevent valid neighbors below it from tightening.
+        let with_local_skew = [
+            row(2_000, 2_060, None),
+            row(2_070, 2_130, None),
+            row(100, 10_000, None),
+            row(1_500, 1_560, None),
+        ];
+        assert_eq!(
+            tighten_chain(&with_local_skew),
+            vec![
+                (2_000, 2_060),
+                (2_070, 2_130),
+                (1_500, 2_130),
+                (1_500, 1_560),
+            ]
+        );
+
+        // Unbounded `earliest <= 0`: negative lower bounds do not propagate upward,
+        // while positive lower bounds below do propagate upward and `seen_at` caps `latest`.
+        let unbounded_only = [
+            row(-3_600, 5_000, Some(4_000)),
+            row(-7_200, 6_000, None),
+            row(-1_000, 3_000, None),
+        ];
+        assert_eq!(
+            tighten_chain(&unbounded_only),
+            vec![(-3_600, 4_000), (-7_200, 4_000), (-1_000, 3_000)]
+        );
+        let unbounded_above_bounded = [
+            row(-3_600, 5_000, None),
+            row(-7_200, 6_000, None),
+            row(2_000, 2_060, None),
+        ];
+        assert_eq!(
+            tighten_chain(&unbounded_above_bounded),
+            vec![(2_000, 5_000), (2_000, 5_000), (2_000, 2_060)]
+        );
+
+        // Already-inverted input row is untouched and never poisons valid neighbors.
+        let corrupted = [
+            row(5_000, 6_000, None),
+            row(4_500, 4_000, Some(4_200)),
+            row(1_000, 3_000, None),
+        ];
+        assert_eq!(
+            tighten_chain(&corrupted),
+            vec![(5_000, 6_000), (4_500, 4_000), (1_000, 3_000)]
         );
     }
 }
