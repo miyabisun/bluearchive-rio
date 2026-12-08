@@ -19,7 +19,7 @@ use crate::{
     Squad,
     history::{
         Area, FaceQuery, ICON_SIZE, INKED, LIKE, Plate, Reader, Sheet, UNLIKE, blue, clear,
-        distance, ink, likeness, plate, shape,
+        clear_zncc, distance, ink, likeness, plate, shape,
     },
     list,
     opponent::{CARD_ROWS, CARD_SIDE},
@@ -100,8 +100,15 @@ pub const RANK_DIGIT_WIDE: f32 = 38.0;
 pub const RANK_KANJI_WIDE: f32 = 62.0;
 pub const RANK_DIGIT_SIZE: (u32, u32) = (12, 18);
 pub const RANK_KANJI_SIZE: (u32, u32) = (18, 18);
-const RANK_LETTER_NEAR: f32 = 24.0;
+/// Minimum ZNCC correlation and margin for ranking digits and "位" across 1280..2370 wide
+/// (measured across all 14 ranking fixtures: kanji >= 0.995, digits >= 0.997, margin >= 0.150).
+const RANK_ZNCC_MIN: f32 = 0.85;
+const RANK_ZNCC_MARGIN: f32 = 0.08;
 const STAR_DIGIT_NEAR: f32 = 34.0;
+/// Minimum ZNCC verification gate and runner-up margin on L1-matched star badge digits,
+/// blocking small-width false positives (e.g. Weapon3 misread as Weapon1 at 1280px with ZNCC 0.861).
+const STAR_ZNCC_MIN: f32 = 0.90;
+const STAR_ZNCC_MARGIN: f32 = 0.05;
 
 /// Minimum colour share of a star badge to accept it as solid yellow or solid blue, and
 /// maximum ratio of the opposite colour (allows slight bleed from gold D1 or blue SP borders
@@ -889,15 +896,21 @@ impl Reader {
     }
 
     fn read_rank(&self, line: &RankLine) -> Option<u32> {
+        let has_ink = |cell: &GrayImage| cell.iter().copied().max().unwrap_or(0) >= INKED;
         let (digits, kanji) = line.cut_parts()?;
-        if distance(&kanji, &self.ranking_kanji) > RANK_LETTER_NEAR {
+        let kz = likeness(&kanji, &self.ranking_kanji);
+        if !has_ink(&kanji) || !kz.is_finite() || kz < RANK_ZNCC_MIN {
             return None;
         }
         let mut value = 0u32;
         for (idx, cell) in digits.iter().enumerate() {
-            let d = clear(
-                self.ranking_digits.iter().map(|r| distance(cell, r)),
-                RANK_LETTER_NEAR,
+            if !has_ink(cell) {
+                return None;
+            }
+            let d = clear_zncc(
+                self.ranking_digits.iter().map(|r| likeness(cell, r)),
+                RANK_ZNCC_MIN,
+                RANK_ZNCC_MARGIN,
             )? as u32;
             if idx == 0 && d == 0 {
                 return None;
@@ -928,6 +941,18 @@ impl Reader {
             }),
             STAR_DIGIT_NEAR,
         )?;
+        let zncc_matched = clear_zncc(
+            candidates.iter().map(|tmpl| {
+                cuts.iter()
+                    .map(|cut| likeness(cut, tmpl))
+                    .fold(f32::NEG_INFINITY, f32::max)
+            }),
+            STAR_ZNCC_MIN,
+            STAR_ZNCC_MARGIN,
+        )?;
+        if zncc_matched != matched {
+            return None;
+        }
         let value = (matched + 1) as u8;
         Some(StarBadge { kind, value })
     }

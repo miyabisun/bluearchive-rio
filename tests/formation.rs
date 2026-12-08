@@ -71,7 +71,7 @@ fn the_formation_dialog_is_read() {
 #[test]
 fn other_window_sizes_read_the_same_or_nothing() {
     let (reader, dialog) = (Reader::new(), screen("formation"));
-    for width in [1500, 1520, 1600, 1760, 1830, 1920, 2222] {
+    for width in [1280, 1500, 1520, 1600, 1760, 1830, 1920, 2222] {
         let shown = reader.formation(&drawn(&dialog, width));
         if let Some(shown) = &shown {
             assert_eq!(
@@ -89,7 +89,7 @@ fn other_window_sizes_read_the_same_or_nothing() {
             }
         }
         assert!(
-            shown.is_some() || ![1600, 1920].contains(&width),
+            shown.is_some() || ![1280, 1600, 1920].contains(&width),
             "the dialog reads at {width}"
         );
     }

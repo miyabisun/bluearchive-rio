@@ -54,10 +54,10 @@ fn drawn(screen: &RgbImage, width: u32) -> RgbImage {
     imageops::resize(screen, width, height, imageops::FilterType::Triangle)
 }
 
-/// A Full HD screen, a window on one, the least width read and some between.
-const WIDTHS: [u32; 7] = [1500, 1520, 1600, 1760, 1830, 1920, 2222];
+/// A Full HD screen, a window on one, the least width read (1280) and some between.
+const WIDTHS: [u32; 8] = [1280, 1500, 1520, 1600, 1760, 1830, 1920, 2222];
 /// The widths every record must read at.
-const READ: [u32; 2] = [1600, 1920];
+const READ: [u32; 3] = [1280, 1600, 1920];
 
 fn team(fighters: [(i64, u32); 6]) -> [Fighter; 6] {
     fighters.map(|(student, damage)| Fighter { student, damage })
@@ -382,7 +382,7 @@ fn a_screen_without_the_record_is_not_read() {
         "a black screen"
     );
     assert_eq!(
-        reader.read(&drawn(&fixture(), 1280)),
+        reader.read(&drawn(&fixture(), 1024)),
         None,
         "too small a window"
     );

@@ -7,8 +7,8 @@
 use image::{GrayImage, Rgb, RgbImage};
 
 use crate::history::{
-    Area, ICON_SIZE, INKED, LIKE, Plate, ROLE_SIZE, Reader, Sheet, TITLE_SIZE, UNLIKE, blue, clear,
-    distance, ink, likeness, plate, shape, won,
+    Area, ICON_SIZE, INKED, LIKE, Plate, ROLE_SIZE, Reader, Sheet, TITLE_SIZE, UNLIKE, blue,
+    clear_zncc, ink, likeness, plate, shape, won,
 };
 use crate::listing::Band;
 
@@ -244,10 +244,13 @@ const DIGIT: f32 = 20.0;
 const AGO_TALL: (f32, f32) = (27.0, 37.0);
 /// The kanji of a time, in the order of their references (`data/ago-kanji.png`).
 pub const KANJI: [char; 5] = ['分', '時', '間', '前', '日'];
-/// A letter is its reference from this near (the references' own letters lay 14.3 from
-/// each other at most, another kanji 66.3 at least; a digit drawn from the game's bolder
-/// digits lay 15.9 from the row's own, another digit 33.1 at least).
-const LETTER_NEAR: f32 = 20.0;
+/// Minimum ZNCC correlation and runner-up margin for battle-history relative time kanji and
+/// digits across 1280..2370 wide (measured across all fixtures + live 1280x960: kanji ZNCC
+/// >= 0.87 with runner-up <= 0.50 and margin >= 0.43; digits ZNCC >= 0.97 with margin >= 0.14).
+const KANJI_ZNCC_MIN: f32 = 0.80;
+const KANJI_ZNCC_MARGIN: f32 = 0.15;
+const DIGIT_ZNCC_MIN: f32 = 0.85;
+const DIGIT_ZNCC_MARGIN: f32 = 0.08;
 /// How far off its place two letters may part.
 const SNAP: f32 = 3.0;
 /// The place a letter is cut from, on the measured screen, and the size it is compared at.
@@ -855,9 +858,13 @@ impl Reader {
     }
 
     fn ago_from_line(&self, line: &Line) -> Option<Ago> {
+        let has_ink = |letter: &GrayImage| letter.iter().copied().max().unwrap_or(0) >= INKED;
         let kanji = |letter: &GrayImage| {
-            let known = self.ago_kanji.iter().map(|known| distance(letter, known));
-            clear(known, LETTER_NEAR).map(|at| KANJI[at])
+            if !has_ink(letter) {
+                return None;
+            }
+            let known = self.ago_kanji.iter().map(|known| likeness(letter, known));
+            clear_zncc(known, KANJI_ZNCC_MIN, KANJI_ZNCC_MARGIN).map(|at| KANJI[at])
         };
         let last = line.words(2)?;
         if kanji(&last[1])? != '前' {
@@ -872,8 +879,11 @@ impl Reader {
         let digits = line.digits(letters)?;
         let mut count = 0;
         for (at, digit) in digits.iter().enumerate() {
-            let known = self.ago_digits.iter().map(|known| distance(digit, known));
-            let digit = clear(known, LETTER_NEAR)? as u32;
+            if !has_ink(digit) {
+                return None;
+            }
+            let known = self.ago_digits.iter().map(|known| likeness(digit, known));
+            let digit = clear_zncc(known, DIGIT_ZNCC_MIN, DIGIT_ZNCC_MARGIN)? as u32;
             // A number of two digits does not start with 0.
             if at == 0 && digit == 0 && digits.len() > 1 {
                 return None;

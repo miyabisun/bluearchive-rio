@@ -82,8 +82,8 @@ impl Battle {
 
 /// The screen the parts were measured on.
 const MEASURED: (f32, f32) = (2370.0, 1333.0);
-/// The least width a screen is read at, as Aoi's.
-const SMALLEST: f32 = 1500.0;
+/// The least width a screen is read at, as Aoi's (accepts PC 4:3 1280x960 and 16:9 1280x720).
+const SMALLEST: f32 = 1280.0;
 /// The right side's parts lie this far right of the left side's.
 const SIDE: f32 = 1179.0;
 
@@ -142,21 +142,60 @@ pub(crate) fn scale(width: u32, height: u32) -> Option<f32> {
     (width > height && drawn >= SMALLEST).then_some(drawn / MEASURED.0)
 }
 
-/// Where a point of the measured screen lies on a screen of `size` drawn at `scale`.
-pub(crate) fn spot((width, height): (u32, u32), scale: f32, (x, y): (f32, f32)) -> (f32, f32) {
-    (
-        width as f32 / 2.0 + (x - MEASURED.0 / 2.0) * scale,
-        height as f32 / 2.0 + (y - MEASURED.1 / 2.0) * scale,
-    )
+/// Which vertical edge a UI element attaches to on non-16:9 screens (such as PC 4:3 1280x960),
+/// matching Aoi's `screen::Anchor`: top bars attach to `Top`, centered modals to `Middle`, and
+/// bottom bars to `Bottom`. On 16:9 windows all three produce the same pixel position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Anchor {
+    Top,
+    Middle,
+    Bottom,
+}
+
+/// Where a point of the measured screen lies on a screen of `size` drawn at `scale`,
+/// vertically anchored to `anchor`.
+pub(crate) fn spot_at(
+    (width, height): (u32, u32),
+    scale: f32,
+    (x, y): (f32, f32),
+    anchor: Anchor,
+) -> (f32, f32) {
+    let px = width as f32 / 2.0 + (x - MEASURED.0 / 2.0) * scale;
+    let py = match anchor {
+        Anchor::Top => y * scale,
+        Anchor::Middle => height as f32 / 2.0 + (y - MEASURED.1 / 2.0) * scale,
+        Anchor::Bottom => height as f32 - (MEASURED.1 - y) * scale,
+    };
+    (px, py)
+}
+
+/// Where a point of the measured screen lies on a screen of `size` drawn at `scale`
+/// (vertically centered, for modal dialogs).
+pub(crate) fn spot(size: (u32, u32), scale: f32, point: (f32, f32)) -> (f32, f32) {
+    spot_at(size, scale, point, Anchor::Middle)
+}
+
+/// The point of the measured screen that lies at a point of a screen of `size` drawn at
+/// `scale` with vertical `anchor`: `spot_at` the other way.
+pub(crate) fn measured_at(
+    (width, height): (u32, u32),
+    scale: f32,
+    (x, y): (f32, f32),
+    anchor: Anchor,
+) -> (f32, f32) {
+    let mx = (x - width as f32 / 2.0) / scale + MEASURED.0 / 2.0;
+    let my = match anchor {
+        Anchor::Top => y / scale,
+        Anchor::Middle => (y - height as f32 / 2.0) / scale + MEASURED.1 / 2.0,
+        Anchor::Bottom => MEASURED.1 - (height as f32 - y) / scale,
+    };
+    (mx, my)
 }
 
 /// The point of the measured screen that lies at a point of a screen of `size` drawn at
 /// `scale`: `spot` the other way.
-pub(crate) fn measured((width, height): (u32, u32), scale: f32, (x, y): (f32, f32)) -> (f32, f32) {
-    (
-        (x - width as f32 / 2.0) / scale + MEASURED.0 / 2.0,
-        (y - height as f32 / 2.0) / scale + MEASURED.1 / 2.0,
-    )
+pub(crate) fn measured(size: (u32, u32), scale: f32, point: (f32, f32)) -> (f32, f32) {
+    measured_at(size, scale, point, Anchor::Middle)
 }
 
 impl<'a> Sheet<'a> {
@@ -170,30 +209,43 @@ impl<'a> Sheet<'a> {
         spot(self.frame.dimensions(), self.scale, point)
     }
 
-    /// The frame's pixel bounds `(x0, y0, width, height)` of `area`, moved `shift` to the right.
-    pub(crate) fn rect(
+    /// The frame's pixel bounds `(x0, y0, width, height)` of `area`, moved `shift` to the right
+    /// and anchored vertically to `anchor`.
+    pub(crate) fn rect_at(
         &self,
         (left, top, right, bottom): Area,
         shift: f32,
+        anchor: Anchor,
     ) -> Option<(u32, u32, u32, u32)> {
+        let dims = self.frame.dimensions();
         let ((x0, y0), (x1, y1)) = (
-            self.spot((left + shift, top)),
-            self.spot((right + shift, bottom)),
+            spot_at(dims, self.scale, (left + shift, top), anchor),
+            spot_at(dims, self.scale, (right + shift, bottom), anchor),
         );
         let (x0, y0, x1, y1) = (x0.round(), y0.round(), x1.round(), y1.round());
         let inside = x0 >= 0.0
             && y0 >= 0.0
-            && x1 <= self.frame.width() as f32
-            && y1 <= self.frame.height() as f32
+            && x1 <= dims.0 as f32
+            && y1 <= dims.1 as f32
             && x1 > x0
             && y1 > y0;
         inside.then_some((x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32))
     }
 
+    /// The frame's pixel bounds `(x0, y0, width, height)` of `area`, moved `shift` to the right.
+    pub(crate) fn rect(&self, area: Area, shift: f32) -> Option<(u32, u32, u32, u32)> {
+        self.rect_at(area, shift, Anchor::Middle)
+    }
+
+    /// The frame's pixels of `area`, moved `shift` to the right and anchored vertically to `anchor`.
+    pub(crate) fn crop_at(&self, area: Area, shift: f32, anchor: Anchor) -> Option<RgbImage> {
+        let (x0, y0, w, h) = self.rect_at(area, shift, anchor)?;
+        Some(imageops::crop_imm(self.frame, x0, y0, w, h).to_image())
+    }
+
     /// The frame's pixels of `area`, moved `shift` to the right.
     pub(crate) fn crop(&self, area: Area, shift: f32) -> Option<RgbImage> {
-        let (x0, y0, w, h) = self.rect(area, shift)?;
-        Some(imageops::crop_imm(self.frame, x0, y0, w, h).to_image())
+        self.crop_at(area, shift, Anchor::Middle)
     }
 }
 
@@ -289,6 +341,38 @@ pub(crate) fn clear(distances: impl Iterator<Item = f32>, near: f32) -> Option<u
 /// The nearest reference is taken when no other is within this share of its distance
 /// (Aoi's ratio for its letters).
 const LEAD: f32 = 0.6;
+
+/// Highest-scoring continuous-grayscale ZNCC candidate when it clears `min_score` and leads
+/// the runner-up by at least `min_margin` (matching Aoi's `strip` ZNCC matching discipline).
+/// Rejects if any candidate score is non-finite.
+pub(crate) fn clear_zncc(
+    scores: impl Iterator<Item = f32>,
+    min_score: f32,
+    min_margin: f32,
+) -> Option<usize> {
+    let mut best = (f32::NEG_INFINITY, 0usize);
+    let mut next = f32::NEG_INFINITY;
+    let mut count = 0usize;
+    for (at, score) in scores.enumerate() {
+        if !score.is_finite() {
+            return None;
+        }
+        count += 1;
+        if score > best.0 {
+            next = best.0;
+            best = (score, at);
+        } else if score > next {
+            next = score;
+        }
+    }
+    if count == 0 || best.0 < min_score {
+        return None;
+    }
+    if count > 1 && best.0 - next < min_margin {
+        return None;
+    }
+    Some(best.1)
+}
 
 /// The shape of the title's place, for `make_refs` and the reader.
 pub fn title_shape(frame: &RgbImage) -> Option<GrayImage> {
@@ -941,8 +1025,12 @@ impl FaceScratch {
 /// widths, none read wrong, 2 not read for a digit short of its lead):
 /// a face lay 7.9 at most from its student's icon and 15.9 at least from any other;
 pub(crate) const FACE_NEAR: f32 = 10.0;
-/// a digit 18.8 at most from its reference;
-const DIGIT_NEAR: f32 = 25.0;
+/// Minimum ZNCC correlation, runner-up margin, and per-cell contrast (`max - min`) for damage
+/// label digits across 1280..2370 wide (measured over all 6 battle-record fixtures at
+/// 1280..native: min ZNCC 0.977, min margin 0.081).
+const DIGIT_ZNCC_MIN: f32 = 0.90;
+const DIGIT_ZNCC_MARGIN: f32 = 0.05;
+const DIGIT_MIN_CONTRAST: u8 = 64;
 /// the title was 0.989 like its reference at least, a role's picture 0.99 like its own
 /// and 0.63 like the other at most.
 pub(crate) const LIKE: f32 = 0.9;
@@ -1496,15 +1584,29 @@ impl Reader {
     }
 
     fn damage_from_cuts(&self, cells: &[Vec<GrayImage>]) -> Option<u32> {
+        if cells.is_empty() {
+            return None;
+        }
         let mut damage = 0u32;
         for (at, cuts) in cells.iter().enumerate() {
-            // Each reference at the nearest of the digit's cuts.
-            let nearest = |known: &GrayImage| {
+            let primary = cuts.first()?;
+            let (lo, hi) = primary
+                .iter()
+                .fold((u8::MAX, 0u8), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+            if hi.saturating_sub(lo) < DIGIT_MIN_CONTRAST {
+                return None;
+            }
+            // Each reference at the best-correlated of the digit's sub-pixel cuts.
+            let best_zncc = |known: &GrayImage| {
                 cuts.iter()
-                    .map(|cell| distance(cell, known))
-                    .fold(f32::MAX, f32::min)
+                    .map(|cell| likeness(cell, known))
+                    .fold(f32::NEG_INFINITY, f32::max)
             };
-            let digit = clear(self.digits.iter().map(nearest), DIGIT_NEAR)? as u32;
+            let digit = clear_zncc(
+                self.digits.iter().map(best_zncc),
+                DIGIT_ZNCC_MIN,
+                DIGIT_ZNCC_MARGIN,
+            )? as u32;
             // A number does not start with 0.
             if at == 0 && digit == 0 && cells.len() > 1 {
                 return None;
@@ -1564,7 +1666,10 @@ mod tests {
 
     use image::{GrayImage, Luma};
 
-    use super::{Battle, Fighter, Party, Plate, STILL, Steady, in_order, measured, spot};
+    use super::{
+        Anchor, Battle, Fighter, Party, Plate, STILL, Steady, clear_zncc, in_order, measured,
+        measured_at, scale, spot, spot_at,
+    };
 
     /// A name of one stroke, `shade` bright, `down` from the top.
     fn name(shade: u8, down: u32) -> Option<Plate> {
@@ -1699,5 +1804,79 @@ mod tests {
             "the specials by id, each with its damage"
         );
         assert_eq!(in_order(kept), kept, "the strikers stay as they stand");
+    }
+
+    #[test]
+    fn scale_accepts_1280_4x3_and_16x9_and_rejects_narrower_or_upright() {
+        assert!(scale(1280, 960).is_some(), "PC 4:3 1280x960 is accepted");
+        assert!(scale(1280, 720).is_some(), "16:9 1280x720 is accepted");
+        assert!(scale(1440, 1080).is_some(), "4:3 1440x1080 is accepted");
+        assert!(scale(1920, 1080).is_some(), "Full HD is accepted");
+        assert_eq!(scale(1279, 960), None, "below 1280 wide is rejected");
+        assert_eq!(scale(1024, 768), None, "1024x768 is rejected");
+        assert_eq!(scale(960, 1280), None, "upright window is rejected");
+    }
+
+    #[test]
+    fn anchor_projection_separates_top_middle_bottom_on_4x3_and_round_trips() {
+        let size = (1280u32, 960u32);
+        let sc = scale(size.0, size.1).expect("1280x960 valid");
+        let pt = (400.0, 100.0);
+        let top = spot_at(size, sc, pt, Anchor::Top);
+        let mid = spot_at(size, sc, pt, Anchor::Middle);
+        let bot = spot_at(size, sc, pt, Anchor::Bottom);
+        assert!((top.0 - mid.0).abs() < 1e-4 && (mid.0 - bot.0).abs() < 1e-4);
+        assert!(
+            (mid.1 - top.1 - 120.0).abs() < 0.2,
+            "4:3 middle sits ~120px below top"
+        );
+        assert!(
+            (bot.1 - mid.1 - 120.0).abs() < 0.2,
+            "4:3 bottom sits ~120px below middle"
+        );
+        for (anchor, px) in [
+            (Anchor::Top, top),
+            (Anchor::Middle, mid),
+            (Anchor::Bottom, bot),
+        ] {
+            let back = measured_at(size, sc, px, anchor);
+            assert!((back.0 - pt.0).abs() < 1e-3 && (back.1 - pt.1).abs() < 1e-3);
+        }
+        // On 16:9, Top/Middle/Bottom agree within 0.2 px.
+        let hd = (1920u32, 1080u32);
+        let hsc = scale(hd.0, hd.1).expect("1920x1080 valid");
+        let t16 = spot_at(hd, hsc, pt, Anchor::Top);
+        let m16 = spot_at(hd, hsc, pt, Anchor::Middle);
+        let b16 = spot_at(hd, hsc, pt, Anchor::Bottom);
+        assert!((t16.1 - m16.1).abs() < 0.2 && (b16.1 - m16.1).abs() < 0.2);
+    }
+
+    #[test]
+    fn clear_zncc_requires_threshold_and_runner_up_margin() {
+        assert_eq!(
+            clear_zncc([0.42, 0.94, 0.61].into_iter(), 0.85, 0.08),
+            Some(1)
+        );
+        assert_eq!(
+            clear_zncc([0.42, 0.84, 0.61].into_iter(), 0.85, 0.08),
+            None,
+            "below min_score"
+        );
+        assert_eq!(
+            clear_zncc([0.89, 0.94, 0.61].into_iter(), 0.85, 0.08),
+            None,
+            "runner-up margin too small"
+        );
+        assert_eq!(
+            clear_zncc([0.95, f32::NAN].into_iter(), 0.85, 0.08),
+            None,
+            "any non-finite candidate rejects instead of bypassing margin check"
+        );
+        assert_eq!(
+            clear_zncc([-1.0, f32::NAN].into_iter(), 0.85, 0.08),
+            None,
+            "flat or NaN scores rejected"
+        );
+        assert_eq!(clear_zncc(std::iter::empty(), 0.85, 0.08), None);
     }
 }

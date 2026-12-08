@@ -245,7 +245,7 @@ fn other_window_sizes_read_the_same_or_nothing() {
         "ranking_low_0",
         "ranking_end_0",
     ];
-    let widths = [1500, 1600, 1760, 1920, 2222];
+    let widths = [1280, 1500, 1600, 1760, 1920, 2222];
     let must_read = [1600, 1920];
 
     for name in fixtures {
@@ -312,7 +312,7 @@ fn other_screens_and_inactive_reward_tab_are_rejected() {
         return;
     };
     // Too small a window is rejected.
-    assert_eq!(reader.ranking(&drawn(&ranking, 1280)), None, "too small");
+    assert_eq!(reader.ranking(&drawn(&ranking, 1024)), None, "too small");
 
     // Simulate switching to the "報酬詳細" tab: left tab becomes inactive cyan and right tab
     // becomes active white.

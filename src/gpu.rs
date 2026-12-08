@@ -50,8 +50,8 @@ use windows::{
 use crate::{
     Squad,
     history::{
-        Area, FACE_FAR, FACE_NEAR, FACE_ROI_PIXELS, FACE_ROI_W, FACE_Y0, FACE_Y1, FARTHER,
-        FaceQuery, NEAR_BY, Places, SquadBank, clear, scale as screen_scale, spot,
+        Anchor, Area, FACE_FAR, FACE_NEAR, FACE_ROI_PIXELS, FACE_ROI_W, FACE_Y0, FACE_Y1, FARTHER,
+        FaceQuery, NEAR_BY, Places, SquadBank, clear, scale as screen_scale, spot, spot_at,
     },
 };
 
@@ -1239,7 +1239,7 @@ impl GpuEngine {
     pub(crate) fn accept_incoming_in_areas(
         &mut self,
         incoming: Arc<GpuTex>,
-        areas: &[Area],
+        areas: &[(Area, Anchor)],
     ) -> Result<(bool, Option<Arc<GpuTex>>), String> {
         let Some(prev) = self.current.take() else {
             self.current = Some(incoming);
@@ -1251,7 +1251,7 @@ impl GpuEngine {
             self.trim();
             return Ok((true, None));
         }
-        let rects = resolve_diff_rects((incoming.width, incoming.height), areas);
+        let rects = resolve_diff_rects_at((incoming.width, incoming.height), areas);
         let changed = self.dispatch_diff_srvs(
             &incoming.srv,
             &prev.srv,
@@ -1274,7 +1274,7 @@ impl GpuEngine {
     pub fn ingest_rgb_in_areas(
         &mut self,
         frame: &RgbImage,
-        areas: &[(f32, f32, f32, f32)],
+        areas: &[(Area, Anchor)],
     ) -> Result<bool, String> {
         let (width, height) = frame.dimensions();
         if width == 0 || height == 0 {
@@ -1334,15 +1334,12 @@ impl GpuEngine {
 
     /// Runs only the GPU diff shader on the current resident frame scoped to measured-screen
     /// `areas` without re-uploading.
-    pub fn diff_resident_frames_in_areas(
-        &self,
-        areas: &[(f32, f32, f32, f32)],
-    ) -> Result<bool, String> {
+    pub fn diff_resident_frames_in_areas(&self, areas: &[(Area, Anchor)]) -> Result<bool, String> {
         let f = self
             .current
             .as_ref()
             .ok_or_else(|| "no resident frame".to_owned())?;
-        let rects = resolve_diff_rects((f.width, f.height), areas);
+        let rects = resolve_diff_rects_at((f.width, f.height), areas);
         self.dispatch_diff_srvs(&f.srv, &f.srv, f.width, f.height, &rects)
     }
 
@@ -1703,12 +1700,18 @@ impl GpuEngine {
         Ok(out)
     }
 
-    /// Resolves a measured-screen `area` (shifted horizontally by `shift`) into pixel bounds.
-    pub(crate) fn area_rect(&self, area: Area, shift: f32) -> Option<(u32, u32, u32, u32)> {
+    /// Resolves a measured-screen `area` (shifted horizontally by `shift` and anchored vertically
+    /// to `anchor`) into pixel bounds.
+    pub(crate) fn area_rect_at(
+        &self,
+        area: Area,
+        shift: f32,
+        anchor: Anchor,
+    ) -> Option<(u32, u32, u32, u32)> {
         let size = self.frame_dimensions()?;
         let sc = screen_scale(size.0, size.1)?;
-        let (x0, y0) = spot(size, sc, (area.0 + shift, area.1));
-        let (x1, y1) = spot(size, sc, (area.2 + shift, area.3));
+        let (x0, y0) = spot_at(size, sc, (area.0 + shift, area.1), anchor);
+        let (x1, y1) = spot_at(size, sc, (area.2 + shift, area.3), anchor);
         let (x0, y0, x1, y1) = (x0.round(), y0.round(), x1.round(), y1.round());
         let inside = x0 >= 0.0
             && y0 >= 0.0
@@ -1717,6 +1720,11 @@ impl GpuEngine {
             && x1 > x0
             && y1 > y0;
         inside.then_some((x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32))
+    }
+
+    /// Resolves a measured-screen `area` (shifted horizontally by `shift`) into pixel bounds.
+    pub(crate) fn area_rect(&self, area: Area, shift: f32) -> Option<(u32, u32, u32, u32)> {
+        self.area_rect_at(area, shift, Anchor::Middle)
     }
 
     /// Reads back multiple measured-screen areas in one GPU sync.
@@ -1728,14 +1736,17 @@ impl GpuEngine {
         self.read_rois_rgb(&rects).ok()
     }
 
-    /// Reads back multiple measured-screen areas in one GPU sync, returning `None` for any
-    /// area that falls outside the resident frame bounds without failing the remaining areas.
-    pub(crate) fn crop_areas_opt(&mut self, areas: &[(Area, f32)]) -> Vec<Option<RgbImage>> {
+    /// Reads back multiple anchored measured-screen areas in one GPU sync, returning `None` for
+    /// any area that falls outside the resident frame bounds without failing the remaining areas.
+    pub(crate) fn crop_areas_opt_at(
+        &mut self,
+        areas: &[(Area, f32, Anchor)],
+    ) -> Vec<Option<RgbImage>> {
         let mut out = vec![None; areas.len()];
         let mut indices = Vec::with_capacity(areas.len());
         let mut rects = Vec::with_capacity(areas.len());
-        for (idx, &(area, shift)) in areas.iter().enumerate() {
-            if let Some(rect) = self.area_rect(area, shift) {
+        for (idx, &(area, shift, anchor)) in areas.iter().enumerate() {
+            if let Some(rect) = self.area_rect_at(area, shift, anchor) {
                 indices.push(idx);
                 rects.push(rect);
             }
@@ -1751,11 +1762,32 @@ impl GpuEngine {
         out
     }
 
+    /// Reads back multiple measured-screen areas in one GPU sync, returning `None` for any
+    /// area that falls outside the resident frame bounds without failing the remaining areas.
+    pub(crate) fn crop_areas_opt(&mut self, areas: &[(Area, f32)]) -> Vec<Option<RgbImage>> {
+        let anchored: Vec<(Area, f32, Anchor)> = areas
+            .iter()
+            .map(|&(area, shift)| (area, shift, Anchor::Middle))
+            .collect();
+        self.crop_areas_opt_at(&anchored)
+    }
+
+    /// Reads back an anchored measured-screen `area` (shifted by `shift` horizontally) from the
+    /// latest GPU-resident frame as an `RgbImage`.
+    pub(crate) fn crop_area_at(
+        &mut self,
+        area: Area,
+        shift: f32,
+        anchor: Anchor,
+    ) -> Option<RgbImage> {
+        let rect = self.area_rect_at(area, shift, anchor)?;
+        self.read_roi_rgb(rect).ok()
+    }
+
     /// Reads back a measured-screen `area` (shifted by `shift` horizontally) from the latest
     /// GPU-resident frame as an `RgbImage`.
     pub(crate) fn crop_area(&mut self, area: Area, shift: f32) -> Option<RgbImage> {
-        let rect = self.area_rect(area, shift)?;
-        self.read_roi_rgb(rect).ok()
+        self.crop_area_at(area, shift, Anchor::Middle)
     }
 
     /// Reads back the entire latest GPU-resident frame as an `RgbImage` on demand
@@ -2079,12 +2111,12 @@ impl GpuEngine {
     }
 }
 
-/// Resolves measured-screen `areas` into inclusive pixel rectangles `(x0, y0, w, h)` on a
-/// frame of `frame_size`. Returns the full frame rectangle when `areas` is empty, exceeds
+/// Resolves anchored measured-screen `areas` into inclusive pixel rectangles `(x0, y0, w, h)`
+/// on a frame of `frame_size`. Returns the full frame rectangle when `areas` is empty, exceeds
 /// `MAX_DIFF_RECTS`, or cannot be mapped cleanly inside `frame_size`.
-pub(crate) fn resolve_diff_rects(
+pub(crate) fn resolve_diff_rects_at(
     frame_size: (u32, u32),
-    areas: &[Area],
+    areas: &[(Area, Anchor)],
 ) -> Vec<(u32, u32, u32, u32)> {
     let full = || vec![(0, 0, frame_size.0, frame_size.1)];
     if areas.is_empty() || areas.len() > MAX_DIFF_RECTS || frame_size.0 == 0 || frame_size.1 == 0 {
@@ -2094,9 +2126,9 @@ pub(crate) fn resolve_diff_rects(
         return full();
     };
     let mut rects = Vec::with_capacity(areas.len());
-    for &(left, top, right, bottom) in areas {
-        let (x0, y0) = spot(frame_size, sc, (left, top));
-        let (x1, y1) = spot(frame_size, sc, (right, bottom));
+    for &((left, top, right, bottom), anchor) in areas {
+        let (x0, y0) = spot_at(frame_size, sc, (left, top), anchor);
+        let (x1, y1) = spot_at(frame_size, sc, (right, bottom), anchor);
         let (x0, y0, x1, y1) = (x0.floor(), y0.floor(), x1.ceil(), y1.ceil());
         let inside = x0 >= 0.0
             && y0 >= 0.0
@@ -2110,6 +2142,15 @@ pub(crate) fn resolve_diff_rects(
         rects.push((x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32));
     }
     rects
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_diff_rects(
+    frame_size: (u32, u32),
+    areas: &[Area],
+) -> Vec<(u32, u32, u32, u32)> {
+    let anchored: Vec<(Area, Anchor)> = areas.iter().map(|&a| (a, Anchor::Middle)).collect();
+    resolve_diff_rects_at(frame_size, &anchored)
 }
 
 fn push_patch_jobs(
@@ -2594,7 +2635,10 @@ mod tests {
         let Ok(mut gpu) = reader.gpu() else {
             return;
         };
-        let list_areas = [crate::list::TITLE, crate::list::BAND];
+        let list_areas = [
+            (crate::list::TITLE, crate::history::Anchor::Middle),
+            (crate::list::BAND, crate::history::Anchor::Middle),
+        ];
         let base = RgbImage::from_pixel(2370, 1333, Rgb([30, 40, 50]));
         assert!(
             gpu.ingest_rgb_in_areas(&base, &list_areas).unwrap(),

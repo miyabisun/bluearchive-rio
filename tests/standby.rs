@@ -78,7 +78,7 @@ fn names_that_gave_no_letters_are_read_at_every_size() {
     for (name, team) in [("standby-apart", apart), ("standby-empty", empty)] {
         let standing = screen(name);
         assert_eq!(reader.standby(&standing), Some(team), "{name}");
-        for width in [1500, 1760, 1920] {
+        for width in [1280, 1500, 1760, 1920] {
             let read = reader.standby(&drawn(&standing, width));
             assert_eq!(read, Some(team), "{name} at {width}");
         }
@@ -101,8 +101,8 @@ fn other_window_sizes_read_the_same_or_nothing() {
     ];
     for (name, team) in teams {
         let standing = screen(name);
-        // 1600, 1920 and 2222 are none of the widths the game's letters were cut at.
-        for width in [1500, 1600, 1920, 2222] {
+        // 1280, 1600, 1920 and 2222 are none of the widths the game's letters were cut at.
+        for width in [1280, 1500, 1600, 1920, 2222] {
             let read = reader.standby(&drawn(&standing, width));
             for (place, shown) in read.iter().flatten().enumerate() {
                 assert!(
@@ -111,7 +111,7 @@ fn other_window_sizes_read_the_same_or_nothing() {
                 );
             }
             assert!(
-                read == Some(team) || ![1600, 1920, 2222].contains(&width),
+                read == Some(team) || ![1280, 1600, 1920, 2222].contains(&width),
                 "{name} reads at {width}: {read:?}"
             );
         }
@@ -151,7 +151,7 @@ fn a_screen_turned_to_the_specials_tells_so_and_no_team() {
     // The button says "SPECIAL": the specials stand as figures on wider plates, and the
     // strikers are four pictures without a name. Nobody is read where the names stood.
     let turned = screen("standby-special");
-    for width in [turned.width(), 2222, 1920, 1760, 1600, 1500] {
+    for width in [turned.width(), 2222, 1920, 1760, 1600, 1500, 1280] {
         let drawn = drawn(&turned, width);
         assert!(reader.turned(&drawn), "turned, {width} wide");
         assert_eq!(
@@ -163,7 +163,7 @@ fn a_screen_turned_to_the_specials_tells_so_and_no_team() {
     // The button says "STRIKER": the screen is not turned, at any size.
     for name in STRIKERS {
         let standing = screen(name);
-        for width in [standing.width(), 2222, 1920, 1760, 1600, 1500] {
+        for width in [standing.width(), 2222, 1920, 1760, 1600, 1500, 1280] {
             assert!(
                 !reader.turned(&drawn(&standing, width)),
                 "{name}, {width} wide"

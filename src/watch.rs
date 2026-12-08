@@ -815,28 +815,44 @@ pub enum ReadScreen {
     Other,
 }
 
-/// Measured-screen areas compared by GPU `diff_cs` while `last_read` is displayed.
+/// Anchored measured-screen areas compared by GPU `diff_cs` while `last_read` is displayed.
 /// Modal dialogs restrict diffing to their interior so outer lobby animations and the
 /// battle-history countdown timer do not trigger false diffs. Returns an empty slice for
 /// `ReadScreen::Other` so full-frame diffing catches any screen transition or fade-in.
-pub fn diff_areas_for_screen(last_read: &ReadScreen) -> &'static [(f32, f32, f32, f32)] {
-    use crate::{history, list, opponent, ranking, standby};
+pub fn diff_areas_for_screen(
+    last_read: &ReadScreen,
+) -> &'static [(crate::history::Area, crate::history::Anchor)] {
+    use crate::{
+        history::{self, Anchor, Area},
+        list, opponent, ranking, standby,
+    };
 
-    const LIST_AREAS: [history::Area; 2] = [list::TITLE, list::BAND];
-    const RECORD_AREAS: [history::Area; 2] = [history::TITLE, (90.0, 300.0, 2280.0, 1090.0)];
-    const OPPONENT_AREAS: [history::Area; 2] = [opponent::TITLE, (470.0, 320.0, 1720.0, 550.0)];
-    const FORMATION_AREAS: [history::Area; 3] = [
-        opponent::TITLE,
-        (1035.0, 255.0, 2280.0, 965.0),
-        (65.0, 805.0, 1225.0, 1205.0),
+    const LIST_AREAS: [(Area, Anchor); 2] =
+        [(list::TITLE, Anchor::Middle), (list::BAND, Anchor::Middle)];
+    const RECORD_AREAS: [(Area, Anchor); 2] = [
+        (history::TITLE, Anchor::Middle),
+        ((90.0, 300.0, 2280.0, 1090.0), Anchor::Middle),
     ];
-    const STANDBY_AREAS: [history::Area; 4] = [
-        standby::TITLE,
-        standby::TURN,
-        (425.0, 960.0, 1960.0, 1052.0),
-        (852.0, 1203.0, 1736.0, 1295.0),
+    const OPPONENT_AREAS: [(Area, Anchor); 2] = [
+        (opponent::TITLE, Anchor::Middle),
+        ((470.0, 320.0, 1720.0, 550.0), Anchor::Middle),
     ];
-    const RANKING_AREAS: [history::Area; 3] = [ranking::TITLE, ranking::TABS_AREA, ranking::BAND];
+    const FORMATION_AREAS: [(Area, Anchor); 3] = [
+        (opponent::TITLE, Anchor::Middle),
+        ((1035.0, 255.0, 2280.0, 965.0), Anchor::Middle),
+        ((65.0, 805.0, 1225.0, 1205.0), Anchor::Middle),
+    ];
+    const STANDBY_AREAS: [(Area, Anchor); 4] = [
+        (standby::TITLE, Anchor::Top),
+        (standby::TURN, Anchor::Middle),
+        ((425.0, 960.0, 1960.0, 1052.0), Anchor::Middle),
+        ((852.0, 1203.0, 1736.0, 1295.0), Anchor::Middle),
+    ];
+    const RANKING_AREAS: [(Area, Anchor); 3] = [
+        (ranking::TITLE, Anchor::Middle),
+        (ranking::TABS_AREA, Anchor::Middle),
+        (ranking::BAND, Anchor::Middle),
+    ];
 
     match last_read {
         ReadScreen::List { .. } => &LIST_AREAS,
@@ -860,17 +876,17 @@ pub fn inspect_gpu(
     listing_tops: &[f32],
 ) -> ReadScreen {
     use crate::{
-        history::{self, LIKE, TITLE_SIZE, ink, likeness, shape},
+        history::{self, Anchor, LIKE, TITLE_SIZE, ink, likeness, shape},
         opponent, standby,
     };
 
     // Phase 1: read record, list, opponent/formation, standby, and ranking title ROIs in ONE GPU sync.
-    let titles = gpu.crop_areas_opt(&[
-        (history::TITLE, 0.0),
-        (list::TITLE, 0.0),
-        (opponent::TITLE, 0.0),
-        (standby::TITLE, 0.0),
-        (ranking::TITLE, 0.0),
+    let titles = gpu.crop_areas_opt_at(&[
+        (history::TITLE, 0.0, Anchor::Middle),
+        (list::TITLE, 0.0, Anchor::Middle),
+        (opponent::TITLE, 0.0, Anchor::Middle),
+        (standby::TITLE, 0.0, Anchor::Top),
+        (ranking::TITLE, 0.0, Anchor::Middle),
     ]);
 
     if let Some(title) = &titles[0]
@@ -2690,7 +2706,10 @@ mod tests {
         });
         assert_eq!(
             list_areas,
-            &[crate::list::TITLE, crate::list::BAND],
+            &[
+                (crate::list::TITLE, crate::history::Anchor::Middle),
+                (crate::list::BAND, crate::history::Anchor::Middle),
+            ],
             "list modal restricts diff to title and list band"
         );
         assert!(
@@ -2700,9 +2719,9 @@ mod tests {
         assert_eq!(
             diff_areas_for_screen(&ReadScreen::Ranking { rows: Vec::new() }),
             &[
-                crate::ranking::TITLE,
-                crate::ranking::TABS_AREA,
-                crate::ranking::BAND
+                (crate::ranking::TITLE, crate::history::Anchor::Middle),
+                (crate::ranking::TABS_AREA, crate::history::Anchor::Middle),
+                (crate::ranking::BAND, crate::history::Anchor::Middle),
             ],
             "ranking modal scopes diff to title, tabs, and ranking band"
         );

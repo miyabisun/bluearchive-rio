@@ -33,15 +33,15 @@ fn the_front_of_the_defense_is_read() {
 #[test]
 fn other_window_sizes_read_the_same_or_nothing() {
     let (reader, dialog) = (Reader::new(), screen("opponent"));
-    // A Full HD screen, a window on one, the least width read and some between.
-    for width in [1500, 1520, 1600, 1760, 1830, 1920, 2222] {
+    // A Full HD screen, a window on one, the least width read (1280) and some between.
+    for width in [1280, 1500, 1520, 1600, 1760, 1830, 1920, 2222] {
         let front = reader.front(&drawn(&dialog, width));
         assert!(
             front == Some(FRONT) || front.is_none(),
             "{front:?} at {width}"
         );
         assert!(
-            front.is_some() || ![1600, 1920].contains(&width),
+            front.is_some() || ![1280, 1600, 1920].contains(&width),
             "the dialog reads at {width}"
         );
     }

@@ -20,7 +20,7 @@ use image::{GrayImage, Rgb, RgbImage};
 
 use crate::{
     Squad,
-    history::{Area, INKED, LIKE, Reader, Sheet, TITLE_SIZE, blue, ink, likeness, shape},
+    history::{Anchor, Area, INKED, LIKE, Reader, Sheet, TITLE_SIZE, blue, ink, likeness, shape},
     name::{self, Ink},
 };
 
@@ -101,7 +101,11 @@ const TURN_SIZE: (u32, u32) = (44, 12);
 /// The shape of the title's place, for `make_refs` and the reader.
 pub fn title_shape(frame: &RgbImage) -> Option<GrayImage> {
     let sheet = Sheet::of(frame)?;
-    Some(shape(&sheet.crop(TITLE, 0.0)?, ink, TITLE_SIZE))
+    Some(shape(
+        &sheet.crop_at(TITLE, 0.0, Anchor::Top)?,
+        ink,
+        TITLE_SIZE,
+    ))
 }
 
 /// The shape of what the button at the lower left says, by how blue it is, for `make_refs`
@@ -267,7 +271,8 @@ impl Reader {
     /// Whether a frame shows the attack screen, with nothing over it: by its title, on
     /// its white bar.
     pub fn standing(&self, frame: &RgbImage) -> bool {
-        let Some(title) = Sheet::of(frame).and_then(|sheet| sheet.crop(TITLE, 0.0)) else {
+        let Some(title) = Sheet::of(frame).and_then(|sheet| sheet.crop_at(TITLE, 0.0, Anchor::Top))
+        else {
             return false;
         };
         let light = title
@@ -345,7 +350,7 @@ impl Sight {
         reader: &Reader,
         gpu: &mut crate::gpu::GpuEngine,
     ) -> Option<(Team, bool)> {
-        let title = gpu.crop_area(TITLE, 0.0)?;
+        let title = gpu.crop_area_at(TITLE, 0.0, Anchor::Top)?;
         if !title_matches(reader, &title) {
             return None;
         }

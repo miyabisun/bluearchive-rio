@@ -23,10 +23,10 @@ fn drawn(screen: &RgbImage, width: u32) -> RgbImage {
     imageops::resize(screen, width, height, imageops::FilterType::Triangle)
 }
 
-/// A Full HD screen, a window on one, the least width read and some between.
-const WIDTHS: [u32; 7] = [1500, 1520, 1600, 1760, 1830, 1920, 2222];
+/// A Full HD screen, a window on one, the least width read (1280) and some between.
+const WIDTHS: [u32; 8] = [1280, 1500, 1520, 1600, 1760, 1830, 1920, 2222];
 /// The widths every row must read at.
-const READ: [u32; 2] = [1600, 1920];
+const READ: [u32; 3] = [1280, 1600, 1920];
 
 /// What a row tells but for the opponent's name: defended or attacked, won or lost, whether
 /// the opponent has a name, and the time.
@@ -218,5 +218,33 @@ fn a_record_is_not_a_list_and_a_list_no_record() {
         let list = screen(list);
         assert!(!reader.titled(&list), "a list is no record");
         assert!(reader.read(&list).is_none());
+    }
+}
+
+#[test]
+fn four_by_three_1280x960_centered_modal_list_reads_all_rows() {
+    let reader = Reader::new();
+    let scaled = drawn(&screen("list"), 1280);
+    // Embed the 1280x720 16:9 dialog vertically centered in a 1280x960 4:3 frame.
+    let mut canvas = RgbImage::new(1280, 960);
+    imageops::replace(
+        &mut canvas,
+        &scaled,
+        0,
+        ((960 - scaled.height()) / 2) as i64,
+    );
+    let shown = reader.list(&canvas).expect("4:3 1280x960 list reads");
+    assert_eq!(shown.len(), TOP.len(), "4:3 1280x960 row count");
+    for (shown, (top, row)) in shown.iter().zip(&TOP) {
+        assert!(
+            (shown.top - top).abs() <= 2.0,
+            "4:3 1280x960 row at {top} lies at {}",
+            shown.top
+        );
+        assert_eq!(
+            shown.row.as_ref().map(told),
+            Some(*row),
+            "4:3 1280x960 row at {top}"
+        );
     }
 }
