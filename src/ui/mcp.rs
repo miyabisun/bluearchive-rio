@@ -1079,6 +1079,7 @@ impl Rio {
             "settings": {
                 "theme": theme_to_str(self.settings.theme),
                 "effective_theme": effective_theme,
+                "overlay": self.settings.overlay,
                 "database_path": self.core.places.database.display().to_string(),
                 "settings_path": self.core.places.settings.display().to_string(),
             },

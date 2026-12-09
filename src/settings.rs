@@ -27,6 +27,9 @@ impl ThemeChoice {
     ];
 }
 
+/// Whether the transparent overlay shows over the Windows game window.
+pub const OVERLAY: [(bool, &str); 2] = [(true, "表示する"), (false, "表示しない")];
+
 /// Where the window was left: the monitor, by the id GPUI gives it, and the window's place
 /// and size in that monitor's logical pixels.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +45,8 @@ pub struct Placement {
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeChoice,
+    /// Whether the transparent overlay shows over the Windows game window.
+    pub overlay: bool,
     pub window: Option<Placement>,
     /// Public spreadsheet URL to import reference battles from; `None` disables sheet sync.
     pub sheet_url: Option<String>,
@@ -55,6 +60,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemeChoice::default(),
+            overlay: false,
             window: None,
             sheet_url: Some(sheet::DEFAULT_URL.to_owned()),
             sheet_alias_csv: None,
@@ -72,6 +78,9 @@ impl Settings {
         let mut settings = Self::default();
         if let Some(theme) = fields.get("theme") {
             settings.theme = ThemeChoice::deserialize(theme.clone()).unwrap_or_default();
+        }
+        if let Some(serde_json::Value::Bool(overlay)) = fields.get("overlay") {
+            settings.overlay = *overlay;
         }
         if let Some(window) = fields.get("window") {
             settings.window = Placement::deserialize(window.clone())
@@ -140,6 +149,7 @@ mod tests {
         assert_eq!(Settings::load(&path), Settings::default(), "no file yet");
         let chosen = Settings {
             theme: ThemeChoice::Light,
+            overlay: true,
             window: Some(Placement {
                 display: "monitor".to_owned(),
                 x: -1200,
@@ -155,6 +165,7 @@ mod tests {
         assert_eq!(Settings::load(&path), chosen);
         // Clearing sheet_url to None persists as null and reloads as None (not DEFAULT_URL).
         let cleared = Settings {
+            overlay: false,
             sheet_url: None,
             sheet_alias_csv: None,
             sheet_bias: SheetBiasPolicy::Exclude,
@@ -167,8 +178,11 @@ mod tests {
 
     #[test]
     fn a_choice_that_does_not_read_is_the_default() {
-        let read = Settings::parse(r#"{"theme": "sepia", "window": {"display": "m", "x": 0}}"#);
+        let read = Settings::parse(
+            r#"{"theme": "sepia", "overlay": 123, "window": {"display": "m", "x": 0}}"#,
+        );
         assert_eq!(read, Settings::default());
+        assert!(!Settings::default().overlay, "overlay defaults to off");
         assert_eq!(Settings::parse("not json"), Settings::default());
         assert_eq!(
             Settings::parse(r#"{"theme": "dark", "later": 1}"#).theme,

@@ -477,6 +477,32 @@ fn the_theme_chosen_is_kept(cx: &mut TestAppContext) {
     assert!(!shows(vcx, "テーマ"));
 }
 
+#[gpui::test]
+fn the_overlay_starts_off_and_its_choice_is_kept(cx: &mut TestAppContext) {
+    let (_, core, vcx) = open(cx);
+    assert!(
+        !core.overlay_enabled(),
+        "overlay starts disabled by default"
+    );
+    click(vcx, "settings-button");
+    assert!(shows(vcx, "ゲーム画面のオーバーレイ"));
+    click(vcx, "choice-overlay-表示する");
+    assert!(core.overlay_enabled(), "enabling updates Core immediately");
+    assert!(
+        Settings::load(&core.places.settings).overlay,
+        "enabled choice kept for the next start"
+    );
+    click(vcx, "choice-overlay-表示しない");
+    assert!(
+        !core.overlay_enabled(),
+        "disabling updates Core immediately"
+    );
+    assert!(
+        !Settings::load(&core.places.settings).overlay,
+        "disabled choice kept for the next start"
+    );
+}
+
 fn answering(rio: &Entity<Rio>, vcx: &mut VisualTestContext, updates: Updates) {
     rio.update(vcx, |rio, _| rio.updates = updates);
 }

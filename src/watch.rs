@@ -827,6 +827,7 @@ pub fn start(
     start_observing(
         database,
         paused,
+        Arc::new(AtomicBool::new(false)),
         chosen,
         Arc::new(AtomicU8::new(SheetBiasPolicy::default().to_u8())),
         LiveState::new(),
@@ -839,13 +840,22 @@ pub fn start(
 pub fn start_observing(
     database: PathBuf,
     paused: Arc<AtomicBool>,
+    overlay_enabled: Arc<AtomicBool>,
     chosen: Arc<Mutex<Option<Choice>>>,
     sheet_bias: Arc<AtomicU8>,
     live: LiveState,
     report: impl Fn(Status, Option<Update>) + Send + 'static,
 ) {
     std::thread::spawn(move || {
-        if let Err(error) = run(&database, &paused, &chosen, &sheet_bias, &live, &report) {
+        if let Err(error) = run(
+            &database,
+            &paused,
+            &overlay_enabled,
+            &chosen,
+            &sheet_bias,
+            &live,
+            &report,
+        ) {
             live.note_idle_or_paused(Status::Failed(error.clone()), false);
             report(Status::Failed(error), None);
         }
@@ -856,6 +866,7 @@ pub fn start_observing(
 fn run(
     _database: &std::path::Path,
     _paused: &Arc<AtomicBool>,
+    _overlay_enabled: &Arc<AtomicBool>,
     _chosen: &Mutex<Option<Choice>>,
     _sheet_bias: &Arc<AtomicU8>,
     _live: &LiveState,
@@ -1080,6 +1091,7 @@ pub fn inspect_cpu(
 fn run(
     database: &std::path::Path,
     paused: &Arc<AtomicBool>,
+    overlay_enabled: &Arc<AtomicBool>,
     chosen: &Mutex<Option<Choice>>,
     sheet_bias: &Arc<AtomicU8>,
     live: &LiveState,
@@ -1243,8 +1255,11 @@ fn run(
         }
     };
     loop {
-        if let Some(overlay) = &overlay {
+        if let Some(overlay) = &mut overlay {
             overlay.pump();
+            if !overlay_enabled.load(Ordering::Relaxed) {
+                overlay.hide();
+            }
         }
         for what in window.try_iter() {
             trouble = match what {
@@ -1809,14 +1824,16 @@ fn run(
                 ranking_session = None;
             }
         }
+        let overlay_on = overlay_enabled.load(Ordering::Relaxed);
         if let Some(overlay) = &mut overlay {
             match origin {
-                Some(origin) if in_front => overlay.show(&marks, origin, size),
+                Some(origin) if overlay_on && in_front => overlay.show(&marks, origin, size),
                 _ => overlay.hide(),
             }
         }
         let overlay_visible =
-            overlay.is_some() && origin.is_some() && in_front && !marks.is_empty();
+            overlay_on && overlay.is_some() && origin.is_some() && in_front && !marks.is_empty();
+        let shown_marks: &[Mark] = if overlay_on { &marks } else { &[] };
         if let Some(rates) = live.record_frame(FrameObservation {
             origin,
             size,
@@ -1826,7 +1843,7 @@ fn run(
             inspected,
             now,
             screen,
-            marks: &marks,
+            marks: shown_marks,
             overlay_visible,
             diagnostics: frame_changed.then(|| diagnostics_for(&last_read)),
         }) && last_stats_trail

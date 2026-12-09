@@ -47,7 +47,7 @@ use crate::{
     deduce::{self as deduction, BattleDeduction, OpponentDeduction, TargetKey},
     defense::{DefenseBattle, DefenseReport, Period},
     draft::Draft,
-    settings::{Placement, Settings, ThemeChoice},
+    settings::{OVERLAY, Placement, Settings, ThemeChoice},
     sheet::{self, AliasTableFilter},
     similar::InferredAttack,
     source,
@@ -713,6 +713,7 @@ impl Rio {
         )
         .detach();
         let deduction = core.deduction_data().unwrap_or_default();
+        core.set_overlay(settings.overlay);
         let mut this = Self {
             core,
             updates: Updates::default(),
@@ -1892,6 +1893,20 @@ impl Rio {
                 this.apply_theme(window, cx);
             }))
         });
+        let overlays = OVERLAY.into_iter().map(|(on, name)| {
+            widgets::choice(
+                theme,
+                &format!("overlay-{name}"),
+                name,
+                self.settings.overlay == on,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.settings.overlay = on;
+                this.keep_settings();
+                this.core.set_overlay(on);
+                cx.notify();
+            }))
+        });
 
         let data_dir = self.core.places.data_dir();
         let records = self.core.places.database.display().to_string();
@@ -1901,6 +1916,15 @@ impl Rio {
             .child(update)
             .child(group(theme, "テーマ", None))
             .child(div().flex().flex_wrap().gap(SP_1).mb(SP_4).children(themes))
+            .child(group(theme, "ゲーム画面のオーバーレイ", None))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(SP_1)
+                    .mb(SP_4)
+                    .children(overlays),
+            )
             .child(group(theme, "記録の保存先", None))
             .child(
                 div()

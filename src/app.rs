@@ -169,6 +169,7 @@ pub struct Core {
     latest: Mutex<Arc<Snapshot>>,
     pub places: Places,
     paused: Arc<AtomicBool>,
+    overlay: Arc<AtomicBool>,
     chosen: Arc<Mutex<Option<Choice>>>,
     sheet_bias: Arc<AtomicU8>,
     last_sheet_csv: Mutex<Option<(String, String)>>,
@@ -178,17 +179,28 @@ pub struct Core {
 
 impl Core {
     pub fn new(places: Places, changed: UnboundedSender<()>) -> Self {
-        let initial_bias = Settings::load(&places.settings).sheet_bias;
+        let loaded = Settings::load(&places.settings);
         Self {
             latest: Mutex::new(Arc::new(Snapshot::starting())),
             places,
             paused: Arc::new(AtomicBool::new(false)),
+            overlay: Arc::new(AtomicBool::new(loaded.overlay)),
             chosen: Arc::default(),
-            sheet_bias: Arc::new(AtomicU8::new(initial_bias.to_u8())),
+            sheet_bias: Arc::new(AtomicU8::new(loaded.sheet_bias.to_u8())),
             last_sheet_csv: Mutex::default(),
             live: LiveState::new(),
             changed,
         }
+    }
+
+    /// Whether the transparent game overlay is currently enabled.
+    pub fn overlay_enabled(&self) -> bool {
+        self.overlay.load(Ordering::Relaxed)
+    }
+
+    /// Enables or disables the transparent game overlay immediately.
+    pub fn set_overlay(&self, enabled: bool) {
+        self.overlay.store(enabled, Ordering::Relaxed);
     }
 
     /// Current policy for handling `統計 = FALSE` spreadsheet rows in counsel.
@@ -510,6 +522,7 @@ impl Core {
         watch::start_observing(
             self.places.database.clone(),
             self.paused.clone(),
+            self.overlay.clone(),
             self.chosen.clone(),
             self.sheet_bias.clone(),
             self.live.clone(),
@@ -595,5 +608,40 @@ mod tests {
         assert_eq!(snapshot.opponent, Some(opponent));
         snapshot.apply(Status::Watching(None), Some(Update::Battles(Vec::new())));
         assert!(snapshot.battles.is_empty());
+    }
+
+    #[test]
+    fn core_overlay_defaults_to_off_and_loads_saved_choice() {
+        use super::{Core, Places};
+        use crate::settings::Settings;
+        use futures::channel::mpsc;
+
+        let dir = std::env::temp_dir().join(format!("rio-core-overlay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let places = Places {
+            database: dir.join("rio.db"),
+            settings: dir.join("settings.json"),
+        };
+
+        let (tx, _rx) = mpsc::unbounded();
+        let core = Core::new(places.clone(), tx);
+        assert!(!core.overlay_enabled(), "overlay defaults to off");
+        core.set_overlay(true);
+        assert!(core.overlay_enabled(), "set_overlay enables immediately");
+        core.set_overlay(false);
+        assert!(!core.overlay_enabled(), "set_overlay disables immediately");
+
+        let saved = Settings {
+            overlay: true,
+            ..Settings::default()
+        };
+        saved.save(&places.settings).unwrap();
+        let (tx, _rx) = mpsc::unbounded();
+        let reloaded = Core::new(places, tx);
+        assert!(
+            reloaded.overlay_enabled(),
+            "persisted overlay choice is loaded on startup"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
