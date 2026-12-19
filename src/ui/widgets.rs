@@ -287,6 +287,40 @@ pub fn outlined_button(theme: &Theme, id: &str, label: &str, primary: bool) -> S
         .child(text(label.to_owned()))
 }
 
+/// Compact outlined action button for dense table rows (never filled).
+pub fn compact_button(
+    theme: &Theme,
+    id: &str,
+    selector: String,
+    label: &str,
+    primary: bool,
+) -> Stateful<Div> {
+    let (border, color) = if primary {
+        (theme.accent, theme.accent)
+    } else {
+        (theme.border, theme.on_surface)
+    };
+    let focused = if primary { theme.accent } else { theme.muted };
+    div()
+        .id(SharedString::from(id.to_owned()))
+        .debug_selector(move || selector.clone())
+        .role(Role::Button)
+        .aria_label(label.to_owned())
+        .tab_index(0)
+        .flex_none()
+        .px(SP_2)
+        .py(px(1.))
+        .border_1()
+        .border_color(border)
+        .rounded(RADIUS_SM)
+        .text_size(px(11.))
+        .text_color(color)
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .focus_visible(move |s| s.border_color(focused))
+        .child(text(label.to_owned()))
+}
+
 /// A tab's sub-tabs over a rule, as Aoi's (its `subtabs`): narrower than they are, they
 /// scroll sideways. `label` names the row for a screen reader. The tests find one as
 /// `sub:<name>`.

@@ -3172,14 +3172,15 @@ fn history_ranking_subtab_renders_empty_then_top_roster_with_avatars_and_stars(
 }
 
 #[gpui::test]
-fn match_tab_shows_speculative_deduction_hints_only_for_hidden_opponents(cx: &mut TestAppContext) {
-    use image::{GrayImage, Luma, Rgb, RgbImage};
+fn legacy_deduction_db_opens_without_deduction_ui_and_keeps_core_tabs(cx: &mut TestAppContext) {
+    use image::{GrayImage, Luma};
 
     use crate::{
-        deduce::TargetKey,
         history::{Battle, Fighter, Party, Plate},
         listing::{Fight, Sighting},
         ranking::{ExposedUnit, RankingRow},
+        sheet::SheetBiasPolicy,
+        store::Who,
     };
 
     let make_plate = |strokes: u32| -> Plate {
@@ -3202,75 +3203,43 @@ fn match_tab_shows_speculative_deduction_hints_only_for_hidden_opponents(cx: &mu
     };
 
     let (_, core, vcx) = open(cx);
-
-    let mut rival_icon = Vec::new();
-    RgbImage::from_pixel(16, 16, Rgb([60, 150, 230]))
-        .write_to(
-            &mut std::io::Cursor::new(&mut rival_icon),
-            image::ImageFormat::Png,
-        )
-        .unwrap();
-
-    let t_prev = 1_765_000_000;
-    let t_battle = t_prev + 18 * 60;
-    let t_latest = t_battle + 12 * 60;
-
-    let store = Store::open(&core.places.database).unwrap();
+    let now = 1_765_000_000i64;
     let me_plate = make_plate(1);
     let rival_plate = make_plate(2);
+    let anon_def = [
+        FRONT.first,
+        10037,
+        10062,
+        10006,
+        FRONT.specials[0],
+        FRONT.specials[1],
+    ];
 
-    // Defense loss against anonymous attacker 12 minutes before latest ranking scan.
-    let saved_battle = store
+    let store = Store::open(&core.places.database).unwrap();
+    let saved = store
         .keep(&Battle {
-            attacker: make_party(None, ATTACKS[0], 100),
-            defender: make_party(
-                Some(me_plate.clone()),
-                [10005, 10037, 10062, 10006, 20008, 20016],
-                100,
-            ),
+            attacker: make_party(Some(me_plate.clone()), ATTACKS[0], 100),
+            defender: make_party(None, anon_def, 200),
             attacker_won: true,
-            user_attacked: false,
+            user_attacked: true,
         })
         .unwrap();
     let list_row = store
         .list(&Sighting {
             fight: Fight {
-                attacked: false,
-                won: false,
+                attacked: true,
+                won: true,
                 opponent: None,
             },
-            range: (t_battle - 30, t_battle + 30),
+            range: (now - 10 * 60, now - 9 * 60),
         })
         .unwrap();
-    store.link(list_row, saved_battle.id).unwrap();
+    store.link(list_row, saved.id).unwrap();
 
-    // Session 1: `me` at rank 1.
-    let s1 = store.start_ranking_session(t_prev).unwrap();
+    let s1 = store.start_ranking_session(now).unwrap();
     store
         .record_ranking_row(
             s1,
-            &RankingRow {
-                rank: 1,
-                plate: Some(me_plate.clone()),
-                profile_icon: None,
-                d1: ExposedUnit {
-                    student: 10005,
-                    star: Some(5),
-                    weapon: Some(3),
-                },
-                sp1: None,
-                sp2: None,
-            },
-            t_prev,
-        )
-        .unwrap();
-
-    // Session 2: anonymous takes rank 1 with matching FRONT; `me` drops to rank 2;
-    // named RivalAlpha at rank 3 also matches FRONT and has a profile icon.
-    let s2 = store.start_ranking_session(t_latest).unwrap();
-    store
-        .record_ranking_row(
-            s2,
             &RankingRow {
                 rank: 1,
                 plate: None,
@@ -3291,419 +3260,102 @@ fn match_tab_shows_speculative_deduction_hints_only_for_hidden_opponents(cx: &mu
                     weapon: None,
                 }),
             },
-            t_latest,
+            now,
         )
         .unwrap();
-    store
-        .record_ranking_row(
-            s2,
-            &RankingRow {
-                rank: 2,
-                plate: Some(me_plate),
-                profile_icon: None,
-                d1: ExposedUnit {
-                    student: 10005,
-                    star: Some(5),
-                    weapon: Some(3),
-                },
-                sp1: None,
-                sp2: None,
-            },
-            t_latest,
-        )
-        .unwrap();
-    store
-        .record_ranking_row(
-            s2,
-            &RankingRow {
-                rank: 3,
-                plate: Some(rival_plate.clone()),
-                profile_icon: Some(rival_icon),
-                d1: ExposedUnit {
-                    student: FRONT.first,
-                    star: Some(5),
-                    weapon: Some(3),
-                },
-                sp1: Some(ExposedUnit {
-                    student: FRONT.specials[0],
-                    star: Some(5),
-                    weapon: Some(2),
-                }),
-                sp2: Some(ExposedUnit {
-                    student: FRONT.specials[1],
-                    star: Some(5),
-                    weapon: None,
-                }),
-            },
-            t_latest,
-        )
-        .unwrap();
-
-    let rival_id = store.known(&rival_plate).unwrap().unwrap();
-    store.name(rival_id, "RivalAlpha").unwrap();
-
-    // Attach user memo + tentative link on rank 1 anonymous row, and memo on named rival.
-    let rank1_key = TargetKey::RankingRow {
-        session_id: s2,
-        rank: 1,
-    };
-    store
-        .set_deduction_note(&rank1_key, "固有4ユウカ常駐")
-        .unwrap();
-    assert!(store.set_tentative_link(&rank1_key, rival_id).unwrap());
-    store
-        .set_deduction_note(&TargetKey::Player(rival_id), "D2マリナ固定")
-        .unwrap();
-
-    let latest_ranking = store.latest_ranking().unwrap();
-    let all_battles = store.battles().unwrap();
-    drop(store);
-
-    // 1. Non-hidden opponent -> anonymous deduction panel must NOT appear.
-    set(&core, vcx, |snapshot| {
-        snapshot.ranking = latest_ranking.clone();
-        snapshot.battles = all_battles.clone();
-        snapshot.opponent = Some(opponent());
-    });
-    assert!(!has(vcx, "anon-deduction-panel"));
-
-    // 2. Hidden opponent (`Plate::word()`) -> speculative deduction panel appears with rank swap,
-    // exposed-front matching candidates (both anonymous + named), profile avatars, and memos.
-    set(&core, vcx, |snapshot| {
-        let mut hidden_opp = opponent();
-        hidden_opp.name = Some(Plate::word().clone());
-        snapshot.opponent = Some(hidden_opp);
-    });
-    assert!(has(vcx, "anon-deduction-panel"));
-    assert!(shows(vcx, "匿名相手の推理ヒント"));
-    assert!(shows(vcx, "推定・確定ではありません"));
-
-    assert!(has(vcx, "match-swap:0"));
-    assert!(shows(vcx, "推定（高）"));
-    assert!(shows(vcx, "順位交換 1位→2位・現在 1位の匿名・約12分前"));
-    assert!(shows(vcx, "露出編成一致"));
-    assert!(shows(vcx, "D1 固有★4 / SP 固有★3・★4"));
-
-    assert!(has(vcx, "match-candidate:0"));
-    assert!(has(vcx, "match-candidate-avatar:0"));
-    assert!(shows(vcx, "メモ: 固有4ユウカ常駐"));
-
-    assert!(has(vcx, "match-candidate:1"));
-    assert!(has(vcx, "match-candidate-avatar:1"));
-    assert!(shows(vcx, "名前付き候補:"));
-    assert!(shows(vcx, "RivalAlpha"));
-    assert!(shows(vcx, "D1 固有★3 / SP 固有★2・★5"));
-    assert!(shows(vcx, "メモ: D2マリナ固定"));
-
-    // Fits cleanly at minimum window width (528x670) and renders in Kinari light theme.
-    let (wide, tall) = super::WINDOW_LEAST;
-    vcx.simulate_resize(size(px(wide), px(tall)));
-    vcx.run_until_parked();
-    let panel = bounds(vcx, "anon-deduction-panel").expect("deduction panel bounds");
-    assert!(
-        panel.left() >= px(0.) && panel.right() <= px(wide),
-        "deduction panel fits within minimum width: {panel:?}"
-    );
-    vcx.update(|_, cx| cx.set_global(Theme::kinari()));
-    vcx.run_until_parked();
-    assert!(has(vcx, "anon-deduction-panel"));
-}
-
-#[gpui::test]
-fn history_records_and_ranking_support_deduction_hints_tentative_links_and_memos(
-    cx: &mut TestAppContext,
-) {
-    use image::{GrayImage, Luma, Rgb, RgbImage};
-
-    use crate::{
-        history::{Battle, Fighter, Party, Plate},
-        listing::{Fight, Sighting},
-        ranking::{ExposedUnit, RankingRow},
-    };
-
-    let make_plate = |strokes: u32| -> Plate {
-        let mut drawn = GrayImage::new(64, 24);
-        for stroke in 0..strokes {
-            for y in 4..20 {
-                for x in 0..3 {
-                    drawn.put_pixel(4 + stroke * 10 + x, y, Luma([255]));
-                }
-            }
-        }
-        Plate(drawn)
-    };
-    let make_party = |plate: Option<Plate>, team: [i64; 6], base_dmg: u32| Party {
-        plate,
-        team: std::array::from_fn(|i| Fighter {
-            student: team[i],
-            damage: base_dmg + i as u32,
-        }),
-    };
-
-    let (rio, core, vcx) = open(cx);
-
-    let mut rival_icon = Vec::new();
-    RgbImage::from_pixel(16, 16, Rgb([70, 170, 210]))
-        .write_to(
-            &mut std::io::Cursor::new(&mut rival_icon),
-            image::ImageFormat::Png,
-        )
-        .unwrap();
-
-    let t_prev = 1_765_000_000;
-    let t_battle = t_prev + 18 * 60;
-    let t_latest = t_battle + 12 * 60;
-
-    let store = Store::open(&core.places.database).unwrap();
-    let me_plate = make_plate(1);
-    let rival_plate = make_plate(2);
-
-    // Battle 1: anonymous attacker defeats `me` (correlates with 1->2 rank swap).
-    let b_anon = store
-        .keep(&Battle {
-            attacker: make_party(None, ATTACKS[0], 100),
-            defender: make_party(
-                Some(me_plate.clone()),
-                [10005, 10037, 10062, 10006, 20008, 20016],
-                100,
-            ),
-            attacker_won: true,
-            user_attacked: false,
-        })
-        .unwrap();
-    let r1 = store
-        .list(&Sighting {
-            fight: Fight {
-                attacked: false,
-                won: false,
-                opponent: None,
-            },
-            range: (t_battle - 30, t_battle + 30),
-        })
-        .unwrap();
-    store.link(r1, b_anon.id).unwrap();
-
-    // Battle 2: named-only battle (`me` vs RivalBeta).
-    let b_named = store
-        .keep(&Battle {
-            attacker: make_party(Some(me_plate.clone()), ATTACKS[1], 200),
-            defender: make_party(
-                Some(rival_plate.clone()),
-                [
-                    FRONT.first,
-                    10037,
-                    10062,
-                    10006,
-                    FRONT.specials[0],
-                    FRONT.specials[1],
-                ],
-                200,
-            ),
-            attacker_won: true,
-            user_attacked: true,
-        })
-        .unwrap();
-
-    let s1 = store.start_ranking_session(t_prev).unwrap();
     store
         .record_ranking_row(
             s1,
             &RankingRow {
-                rank: 1,
-                plate: Some(me_plate.clone()),
-                profile_icon: None,
-                d1: ExposedUnit {
-                    student: 10005,
-                    star: Some(5),
-                    weapon: Some(3),
-                },
-                sp1: None,
-                sp2: None,
-            },
-            t_prev,
-        )
-        .unwrap();
-
-    let s2 = store.start_ranking_session(t_latest).unwrap();
-    store
-        .record_ranking_row(
-            s2,
-            &RankingRow {
-                rank: 1,
-                plate: None,
-                profile_icon: None,
-                d1: ExposedUnit {
-                    student: FRONT.first,
-                    star: Some(5),
-                    weapon: Some(4),
-                },
-                sp1: Some(ExposedUnit {
-                    student: FRONT.specials[0],
-                    star: Some(5),
-                    weapon: Some(3),
-                }),
-                sp2: None,
-            },
-            t_latest,
-        )
-        .unwrap();
-    store
-        .record_ranking_row(
-            s2,
-            &RankingRow {
                 rank: 2,
-                plate: Some(me_plate),
-                profile_icon: None,
-                d1: ExposedUnit {
-                    student: 10005,
-                    star: Some(5),
-                    weapon: Some(3),
-                },
-                sp1: None,
-                sp2: None,
-            },
-            t_latest,
-        )
-        .unwrap();
-    store
-        .record_ranking_row(
-            s2,
-            &RankingRow {
-                rank: 3,
                 plate: Some(rival_plate.clone()),
-                profile_icon: Some(rival_icon),
+                profile_icon: None,
                 d1: ExposedUnit {
                     student: FRONT.first,
                     star: Some(5),
-                    weapon: Some(3),
+                    weapon: Some(2),
                 },
                 sp1: None,
                 sp2: None,
             },
-            t_latest,
+            now,
         )
         .unwrap();
-
     let rival_id = store.known(&rival_plate).unwrap().unwrap();
-    store.name(rival_id, "RivalBeta").unwrap();
+    store.name(rival_id, "SynthRival").unwrap();
 
-    let all_battles = store.battles().unwrap();
-    let latest_ranking = store.latest_ranking().unwrap();
+    // Populate legacy deduction tables in the same DB to ensure UI stays clean and healthy.
+    let conn = rusqlite::Connection::open(&core.places.database).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS deduction_notes (
+             target_key TEXT PRIMARY KEY,
+             note TEXT NOT NULL,
+             updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+         );
+         CREATE TABLE IF NOT EXISTS tentative_links (
+             target_key TEXT PRIMARY KEY,
+             player_id INTEGER NOT NULL REFERENCES players (id) ON DELETE CASCADE,
+             updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+         );",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO deduction_notes (target_key, note) VALUES (?1, 'legacy note')",
+        [format!("ranking:{s1}:1")],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO tentative_links (target_key, player_id) VALUES (?1, ?2)",
+        rusqlite::params![format!("battle:{}:defender", saved.id), rival_id],
+    )
+    .unwrap();
+    drop(conn);
+
+    let counsel = store
+        .counsel_with(&FRONT, Who::Hidden, now, SheetBiasPolicy::Exclude)
+        .unwrap();
+    let battles = store.battles().unwrap();
+    let ranking = store.latest_ranking().unwrap();
     drop(store);
 
-    let snapshot_core_tables = || {
-        let conn = rusqlite::Connection::open(&core.places.database).unwrap();
-        type PlayerRow = (i64, Option<String>, Vec<u8>, Option<Vec<u8>>);
-        let players: Vec<PlayerRow> = conn
-            .prepare("SELECT id, name, plate, icon FROM players ORDER BY id")
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        let battles: Vec<(i64, Option<i64>, Option<i64>, bool)> = conn
-            .prepare("SELECT id, attacker, defender, attacker_won FROM battles ORDER BY id")
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        (players, battles)
-    };
-    let core_before = snapshot_core_tables();
-
     set(&core, vcx, |snapshot| {
-        snapshot.battles = all_battles;
-        snapshot.ranking = latest_ranking;
+        snapshot.battles = battles;
+        snapshot.ranking = ranking;
+        snapshot.opponent = Some(Opponent {
+            front: FRONT,
+            name: Some(Plate::word().clone()),
+            counsel,
+            held: None,
+        });
     });
 
-    // 1. History -> Battle Records sub-tab.
+    // Match tab: no anonymous deduction panel, while 30-min AGAIN defense candidate still shows.
+    assert!(!has(vcx, "anon-deduction-panel"));
+    assert!(shows(vcx, "相手の防衛") && shows(vcx, "防衛の候補"));
+    assert!(shows(vcx, "本人が使ったと考えられる編成"));
+
+    // History -> Records: battle renders cleanly without deduction footer or action buttons.
     click(vcx, "tab:履歴");
-    assert!(has(vcx, &format!("battle-hint:{}", b_anon.id)));
-    assert!(shows(vcx, "推定"));
-    assert!(shows(vcx, "順位交換 1位→2位・現在 1位の匿名・約12分前"));
-    assert!(
-        !has(vcx, &format!("battle-link:{}", b_named.id))
-            && !has(vcx, &format!("battle-note:{}", b_named.id)),
-        "named-only battle has no anonymous deduction buttons"
-    );
+    assert!(has(vcx, &format!("battle:{}", saved.id)));
+    assert!(!has(vcx, &format!("battle-hint:{}", saved.id)));
+    assert!(!has(vcx, &format!("battle-link:{}", saved.id)));
+    assert!(!has(vcx, &format!("battle-note:{}", saved.id)));
 
-    // Tentatively link anonymous battle to RivalBeta (with profile avatar).
-    click(vcx, &format!("battle-link:{}", b_anon.id));
-    assert!(has(vcx, "deduction-editor"));
-    assert!(has(vcx, &format!("link-player:{rival_id}")));
-    assert!(has(vcx, &format!("link-player-avatar:{rival_id}")));
-    click(vcx, &format!("link-player:{rival_id}"));
-    assert!(!has(vcx, "deduction-editor"));
-    assert!(has(vcx, &format!("battle-link-avatar:{}", b_anon.id)));
-    assert!(shows(vcx, "仮紐付けを保存しました（推定）"));
-
-    // Add memo via right-click paste menu, save, then delete reversibly.
-    click(vcx, &format!("battle-note:{}", b_anon.id));
-    assert!(has(vcx, "deduction-note-input"));
-    copy(vcx, "昼に速攻");
-    right_click(vcx, "deduction-note-input");
-    assert!(shows(vcx, "推理メモ") && has(vcx, "menu:貼り付け"));
-    click(vcx, "menu:貼り付け");
-    click(vcx, "deduction-note-save");
-    assert!(shows(vcx, "メモ: 昼に速攻"));
-
-    // Unlink tentative link in 1 click.
-    click(vcx, &format!("battle-unlink:{}", b_anon.id));
-    assert!(!has(vcx, &format!("battle-link-avatar:{}", b_anon.id)));
-    assert!(shows(vcx, "仮紐付けを解除しました"));
-
-    // Delete memo reversibly via editor delete button.
-    click(vcx, &format!("battle-note:{}", b_anon.id));
-    click(vcx, "deduction-note-delete");
-    assert!(!shows(vcx, "メモ: 昼に速攻"));
-
-    // 2. History -> Ranking sub-tab.
+    // History -> Ranking: ranking rows render cleanly without deduction controls and fit min width.
     click(vcx, "sub:ランキング");
-    assert!(has(vcx, "ranking-link:1") && has(vcx, "ranking-note:1"));
-    assert!(!has(vcx, "ranking-avatar:1"));
-    assert!(has(vcx, "ranking-avatar:3") && has(vcx, "ranking-note:3"));
-    assert!(
-        !has(vcx, "ranking-link:3"),
-        "named ranking row has no tentative-link button"
-    );
+    assert!(has(vcx, "ranking-row:1") && has(vcx, "ranking-row:2"));
+    assert!(shows(vcx, "SynthRival"));
+    assert!(!has(vcx, "ranking-link:1") && !has(vcx, "ranking-note:1"));
+    assert!(!has(vcx, "ranking-note:2"));
 
-    // Link anonymous rank 1 row to RivalBeta -> shows link avatar while keeping row avatar absent.
-    click(vcx, "ranking-link:1");
-    click(vcx, &format!("link-player:{rival_id}"));
-    assert!(has(vcx, "ranking-link-avatar:1"));
-    assert!(!has(vcx, "ranking-avatar:1"));
-
-    // Add memo on named rank 3 row.
-    click(vcx, "ranking-note:3");
-    let note_field = rio.read_with(vcx, |this, _| this.deduction_note_input.clone());
-    type_into(vcx, &note_field, "夕方防衛変更");
-    click(vcx, "deduction-note-save");
-    assert!(shows(vcx, "メモ: 夕方防衛変更"));
-
-    // Escape closes an open editor without mutating data.
-    click(vcx, "ranking-note:1");
-    assert!(has(vcx, "deduction-editor"));
-    rio.update_in(vcx, |this, window, cx| this.root_focus.focus(window, cx));
-    vcx.simulate_keystrokes("escape");
-    assert!(!has(vcx, "deduction-editor"));
-
-    // Unlink rank 1 tentative link reversibly.
-    click(vcx, "ranking-unlink:1");
-    assert!(!has(vcx, "ranking-link-avatar:1"));
-
-    // Minimum window width layout stays within bounds.
     let (wide, tall) = super::WINDOW_LEAST;
     vcx.simulate_resize(size(px(wide), px(tall)));
     vcx.run_until_parked();
-    let r1_bounds = bounds(vcx, "ranking-row:1").expect("rank 1 row");
+    let r1 = bounds(vcx, "ranking-row:1").expect("rank 1 bounds");
     assert!(
-        r1_bounds.left() >= px(0.) && r1_bounds.right() <= px(wide),
-        "ranking row fits within minimum width: {r1_bounds:?}"
+        r1.left() >= px(0.) && r1.right() <= px(wide),
+        "ranking row fits within minimum width: {r1:?}"
     );
-
-    // Core `players` and `battles` tables must be 100% untouched by all deduction actions.
-    assert_eq!(snapshot_core_tables(), core_before);
 }
 
 #[gpui::test]

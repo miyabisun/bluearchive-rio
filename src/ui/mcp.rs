@@ -1151,11 +1151,8 @@ impl Rio {
             } else if !self.settings_open && self.tab == Tab::History {
                 match self.history_sub {
                     HistorySub::Defense => self.reload_defense(cx),
-                    HistorySub::Ranking => {
-                        self.reload_ranking(cx);
-                        self.reload_deduction(cx);
-                    }
-                    HistorySub::Records => self.reload_deduction(cx),
+                    HistorySub::Ranking => self.reload_ranking(cx),
+                    HistorySub::Records => {}
                 }
             }
         }

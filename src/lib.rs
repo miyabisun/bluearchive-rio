@@ -15,7 +15,6 @@ pub mod aoi;
 pub mod app;
 #[cfg(windows)]
 pub mod capture;
-pub mod deduce;
 pub mod defense;
 pub mod draft;
 pub mod formation;

@@ -13,12 +13,10 @@ use gpui::{
 };
 
 use super::{
-    Field, Rio, TOAST_STAYS, UndoItem,
-    deduce::compact_button,
-    group, icons, scroll,
+    Field, Rio, TOAST_STAYS, UndoItem, group, icons, scroll,
     text_input::TextInput,
     theme::{self, FS_CAPTION, FS_SM, RADIUS_SM, SP_1, SP_2, SP_3, SP_4, Theme},
-    widgets::{self, text},
+    widgets::{self, compact_button, text},
 };
 use crate::{
     sheet::{
