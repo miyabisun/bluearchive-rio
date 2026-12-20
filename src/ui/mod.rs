@@ -42,7 +42,7 @@ use gpui::{
 };
 
 use crate::{
-    app::{Core, Places, Snapshot, VERSION},
+    app::{Core, Places, Snapshot, UpdateCheck, VERSION},
     defense::{DefenseBattle, DefenseReport, Period},
     draft::Draft,
     settings::{OVERLAY, Placement, Settings, ThemeChoice},
@@ -50,7 +50,7 @@ use crate::{
     similar::InferredAttack,
     source,
     store::{Kept, Player, Registered, SHOWN, SheetSyncReport},
-    view::{self, Out},
+    view::{self, Out, UpdateState},
     watch::{Choice, Status},
 };
 
@@ -388,6 +388,26 @@ impl PlateCache {
     }
 }
 
+/// How the window asks for the latest release and takes it: Forgejo Releases in the app,
+/// a test's own in the tests.
+#[derive(Clone, Copy)]
+pub struct Updates {
+    pub check: fn() -> Result<UpdateCheck, String>,
+    pub apply: fn() -> Result<(), String>,
+    /// Starts the app again, as the version taken.
+    pub restart: fn(),
+}
+
+impl Default for Updates {
+    fn default() -> Self {
+        Self {
+            check: crate::app::check_update,
+            apply: crate::app::apply_update,
+            restart: || crate::app::restart(),
+        }
+    }
+}
+
 /// How the window downloads the public spreadsheet CSV: HTTP in the app, a mock in tests.
 #[derive(Clone, Copy)]
 pub struct SheetFetcher {
@@ -404,6 +424,7 @@ impl Default for SheetFetcher {
 
 pub struct Rio {
     core: Arc<Core>,
+    updates: Updates,
     sheet_fetcher: SheetFetcher,
     /// The snapshot shown, taken from `core` on every change without deep cloning.
     shown: Arc<Snapshot>,
@@ -487,6 +508,9 @@ pub struct Rio {
     sheet_error: Option<String>,
     /// Keeps the window's place once it stops moving (see `PLACE_SETTLES`).
     keeping_place: Option<Task<()>>,
+    /// Where an update stands while it stays in the page: a newer version, taking it, a
+    /// failure (checking and up to date are toasts).
+    update: Option<UpdateState>,
     toast: Option<SharedString>,
     toast_timer: Option<Task<()>>,
     _changes: Task<()>,
@@ -655,6 +679,7 @@ impl Rio {
         core.set_overlay(settings.overlay);
         Self {
             core,
+            updates: Updates::default(),
             sheet_fetcher: SheetFetcher::default(),
             shown,
             settings,
@@ -703,6 +728,7 @@ impl Rio {
             pending_alias_resync: None,
             sheet_error: None,
             keeping_place: None,
+            update: None,
             toast: None,
             toast_timer: None,
             _changes: changes,
@@ -778,6 +804,80 @@ impl Rio {
             }));
         }
         cx.notify();
+    }
+
+    /// Checks for an update: while checking and when up to date, a toast says so; a newer
+    /// version (with the button to take it) and a failure stay in the page.
+    fn check_update(&mut self, cx: &mut Context<Self>) {
+        self.update = None;
+        self.notify_toast(Some(&view::update_text(&UpdateState::Checking)), None, cx);
+        let check = self.updates.check;
+        let found = cx.background_executor().spawn(async move { check() });
+        cx.spawn(async move |this, cx| {
+            let found = found.await;
+            let _ = this.update(cx, |this, cx| match found {
+                Ok(UpdateCheck {
+                    current,
+                    latest: Some(latest),
+                }) => {
+                    this.notify_toast(None, None, cx);
+                    this.update = Some(UpdateState::Available { current, latest });
+                }
+                Ok(UpdateCheck { current, .. }) => {
+                    let text = view::update_text(&UpdateState::Latest { current });
+                    this.notify_toast(Some(&text), Some(TOAST_STAYS), cx);
+                }
+                Err(error) => {
+                    this.notify_toast(None, None, cx);
+                    this.update = Some(UpdateState::Failed { error });
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Takes the update found; on success the app starts again as it.
+    fn install(&mut self, cx: &mut Context<Self>) {
+        let Some(UpdateState::Available { latest, .. }) = self.update.clone() else {
+            return;
+        };
+        self.update = Some(UpdateState::Installing { latest });
+        cx.notify();
+        let apply = self.updates.apply;
+        let applied = cx.background_executor().spawn(async move { apply() });
+        cx.spawn(async move |this, cx| {
+            let applied = applied.await;
+            let _ = this.update(cx, |this, cx| match applied {
+                Ok(()) => (this.updates.restart)(),
+                Err(error) => {
+                    this.update = Some(UpdateState::Failed { error });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Where the update stands, over the page: a newer version with the button to take it,
+    /// taking it, or why it failed.
+    fn update_notice(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let update = self.update.as_ref()?;
+        let told = view::update_text(update);
+        Some(match update {
+            UpdateState::Failed { .. } => {
+                widgets::error(theme, "update-error", told).into_any_element()
+            }
+            UpdateState::Available { .. } => widgets::notice(theme, "update", told)
+                .flex()
+                .items_center()
+                .child(
+                    widgets::outlined_button(theme, "install", "更新して再起動", true)
+                        .ml(SP_3)
+                        .on_click(cx.listener(|this, _, _, cx| this.install(cx))),
+                )
+                .into_any_element(),
+            _ => widgets::notice(theme, "update", told).into_any_element(),
+        })
     }
 
     /// A name as the game draws it (a plate's PNG: its ink bright on black) as a picture in
@@ -1654,8 +1754,30 @@ impl Rio {
         .into_any_element()
     }
 
-    /// The settings, in the tabs' place: theme, game overlay, data folder, and current version.
+    /// Whether the app update banner is currently offering its primary `更新して再起動` button.
+    pub(super) fn update_has_primary(&self) -> bool {
+        matches!(self.update, Some(UpdateState::Available { .. }))
+    }
+
+    /// The settings, in the tabs' place: the update first (as in Aoi), the theme, the game
+    /// overlay, and where the records are kept.
     fn settings_page(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let update = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(SP_3)
+            .mb(SP_4)
+            .child(
+                widgets::outlined_button(theme, "check", "アップデートを確認", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.check_update(cx))),
+            )
+            .child(
+                div()
+                    .id("app-version")
+                    .debug_selector(|| "app-version".to_owned())
+                    .child(widgets::quiet(theme, format!("今のバージョン v{VERSION}"))),
+            );
         let themes = ThemeChoice::ALL.into_iter().map(|(choice, name)| {
             widgets::choice(
                 theme,
@@ -1688,6 +1810,8 @@ impl Rio {
         let records = self.core.places.database.display().to_string();
         scroll("settings", &self.content)
             .pb(px(56.))
+            .child(group(theme, "アップデート", None))
+            .child(update)
             .child(group(theme, "テーマ", None))
             .child(div().flex().flex_wrap().gap(SP_1).mb(SP_4).children(themes))
             .child(group(theme, "ゲーム画面のオーバーレイ", None))
@@ -1727,14 +1851,6 @@ impl Rio {
                                 (this.system_opener)(&data_dir, cx);
                             })),
                     ),
-            )
-            .child(group(theme, "バージョン", None))
-            .child(
-                div()
-                    .id("app-version")
-                    .debug_selector(|| "app-version".to_owned())
-                    .mb(SP_4)
-                    .child(widgets::quiet(theme, format!("v{VERSION}"))),
             )
             .into_any_element()
     }
@@ -2125,6 +2241,7 @@ impl Render for Rio {
             Status::Failed(message) => Some(widgets::error(&theme, "read-error", message.clone())),
             _ => None,
         };
+        let update = self.update_notice(&theme, cx);
         let menu = self.student_menu(&theme, cx);
         let not_kept =
             (self.not_kept.clone()).map(|message| widgets::error(&theme, "keep-error", message));
@@ -2198,6 +2315,7 @@ impl Render for Rio {
                     .px(SP_3)
                     .children(failure)
                     .children(not_kept)
+                    .children(update)
                     // Shared bounded LRU image cache: keeps hot icons across tab switches
                     // while capping CPU RAM and GPUI's GPU atlas to a single page.
                     .child(

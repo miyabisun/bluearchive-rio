@@ -383,11 +383,34 @@ pub fn fought_at(fought: &Fought) -> String {
 const MINUTES: i64 = 15 * 60;
 const HOURS: i64 = 3 * 3600;
 
+/// Where checking for an update and taking it stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateState {
+    Checking,
+    Latest { current: String },
+    Available { current: String, latest: String },
+    Installing { latest: String },
+    Failed { error: String },
+}
+
+/// Where checking for an update and taking it stands, as the window tells it (Aoi's words).
+pub fn update_text(update: &UpdateState) -> String {
+    match update {
+        UpdateState::Checking => "アップデートを確認しています…".to_owned(),
+        UpdateState::Latest { current } => format!("最新のバージョンです（{current}）"),
+        UpdateState::Available { current, latest } => {
+            format!("{latest} があります（今 {current}）")
+        }
+        UpdateState::Installing { latest } => format!("{latest} に更新しています…"),
+        UpdateState::Failed { error } => format!("アップデートできませんでした: {error}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Out, Tone, basis, fared, fared_parts, fought_at, kept_at, left_out, offered, out, reported,
-        stands, status_view,
+        Out, Tone, UpdateState, basis, fared, fared_parts, fought_at, kept_at, left_out, offered,
+        out, reported, stands, status_view, update_text,
     };
     use crate::{
         source::Reported,
@@ -798,5 +821,38 @@ mod tests {
         assert!(tip.contains("D2: S") && tip.contains("シュン"));
         assert!(tip.contains("D3: 6") && tip.contains("遮蔽なし"));
         assert!(tip.contains("D4: H") && tip.contains("ヒナ"));
+    }
+
+    #[test]
+    fn update_text_formats_all_states() {
+        assert_eq!(
+            update_text(&UpdateState::Checking),
+            "アップデートを確認しています…"
+        );
+        assert_eq!(
+            update_text(&UpdateState::Latest {
+                current: "v0.2.8".to_owned()
+            }),
+            "最新のバージョンです（v0.2.8）"
+        );
+        assert_eq!(
+            update_text(&UpdateState::Available {
+                current: "v0.2.7".to_owned(),
+                latest: "v0.2.8".to_owned(),
+            }),
+            "v0.2.8 があります（今 v0.2.7）"
+        );
+        assert_eq!(
+            update_text(&UpdateState::Installing {
+                latest: "v0.2.8".to_owned()
+            }),
+            "v0.2.8 に更新しています…"
+        );
+        assert_eq!(
+            update_text(&UpdateState::Failed {
+                error: "timeout".to_owned()
+            }),
+            "アップデートできませんでした: timeout"
+        );
     }
 }

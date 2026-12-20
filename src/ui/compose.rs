@@ -191,7 +191,7 @@ impl Rio {
         } else {
             "編成登録"
         };
-        let register_primary = missing.is_none();
+        let register_primary = missing.is_none() && !self.update_has_primary();
         let register = widgets::outlined_button(theme, "register", label, register_primary)
             .when_some(missing, |button, how| {
                 button

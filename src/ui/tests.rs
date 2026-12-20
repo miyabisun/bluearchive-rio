@@ -12,10 +12,10 @@ use gpui::{
     MouseDownEvent, MouseUpEvent, Pixels, TestAppContext, VisualTestContext, px, size,
 };
 
-use super::{Rio, Sub, Tab, text_input::TextInput, theme::Theme};
+use super::{Rio, Sub, Tab, Updates, text_input::TextInput, theme::Theme};
 use crate::{
     Squad,
-    app::{Core, Places, Snapshot, VERSION},
+    app::{Core, Places, Snapshot, UpdateCheck, VERSION},
     draft::Draft,
     opponent::Front,
     settings::{Settings, ThemeChoice},
@@ -503,25 +503,110 @@ fn the_overlay_starts_off_and_its_choice_is_kept(cx: &mut TestAppContext) {
     );
 }
 
+fn answering(rio: &Entity<Rio>, vcx: &mut VisualTestContext, updates: Updates) {
+    rio.update(vcx, |rio, _| rio.updates = updates);
+}
+
+/// How often the app was started again as the version taken.
+static RESTARTS: AtomicUsize = AtomicUsize::new(0);
+
 #[gpui::test]
-fn the_settings_show_version_without_github_update_check(cx: &mut TestAppContext) {
-    let (_, _core, vcx) = open(cx);
+fn the_settings_check_for_an_update_and_take_it(cx: &mut TestAppContext) {
+    let (rio, _core, vcx) = open(cx);
+    fn found(latest: Option<&str>) -> UpdateCheck {
+        UpdateCheck {
+            current: "v0.1.0".to_owned(),
+            latest: latest.map(str::to_owned),
+        }
+    }
+    answering(
+        &rio,
+        vcx,
+        Updates {
+            check: || Ok(found(None)),
+            ..Updates::default()
+        },
+    );
     click(vcx, "settings-button");
-    assert!(
-        !has(vcx, "check"),
-        "GitHub self-update check button is not shown"
-    );
-    let (theme, version) = (
+    let (check, version, theme) = (
+        bounds(vcx, "check").expect("the button to check"),
+        bounds(vcx, "app-version").expect("the current version display"),
         bounds(vcx, "choice-theme-ライト").expect("the theme's choices"),
-        bounds(vcx, "app-version").expect("the version display"),
+    );
+    assert!(check.top() < theme.top(), "the update is the page's first");
+    assert!(
+        version.top() < theme.top(),
+        "current version stays beside the update button"
     );
     assert!(
-        theme.top() < version.top(),
-        "theme controls appear above version info"
-    );
-    assert!(
-        shows(vcx, &format!("v{VERSION}")),
+        shows(vcx, &format!("今のバージョン v{VERSION}")),
         "current app version is shown in settings"
+    );
+    click(vcx, "check");
+    assert!(
+        shows(vcx, "最新のバージョンです（v0.1.0）"),
+        "up to date, a toast says so"
+    );
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_secs(4));
+    vcx.run_until_parked();
+    assert!(!shows(vcx, "最新のバージョンです（v0.1.0）"), "and goes");
+
+    answering(
+        &rio,
+        vcx,
+        Updates {
+            check: || Ok(found(Some("v0.1.1"))),
+            apply: || Err("書き込めませんでした".to_owned()),
+            restart: || {},
+        },
+    );
+    click(vcx, "check");
+    assert!(
+        shows(vcx, "v0.1.1 があります（今 v0.1.0）"),
+        "a newer version stays in the page"
+    );
+    click(vcx, "tab:履歴");
+    assert!(has(vcx, "install"), "over a tab too, with the button");
+    click(vcx, "install");
+    assert!(
+        shows(vcx, "アップデートできませんでした: 書き込めませんでした"),
+        "a failure says why"
+    );
+    assert!(!has(vcx, "install"));
+
+    answering(
+        &rio,
+        vcx,
+        Updates {
+            check: || Ok(found(Some("v0.1.1"))),
+            apply: || Ok(()),
+            restart: || {
+                RESTARTS.fetch_add(1, Ordering::Relaxed);
+            },
+        },
+    );
+    click(vcx, "settings-button");
+    click(vcx, "check");
+    click(vcx, "install");
+    assert_eq!(
+        RESTARTS.load(Ordering::Relaxed),
+        1,
+        "taken, the app starts again as it"
+    );
+
+    answering(
+        &rio,
+        vcx,
+        Updates {
+            check: || Err("通信できませんでした".to_owned()),
+            ..Updates::default()
+        },
+    );
+    click(vcx, "check");
+    assert!(
+        shows(vcx, "アップデートできませんでした: 通信できませんでした"),
+        "a check that fails says why"
     );
 }
 
@@ -2489,7 +2574,7 @@ fn settings_sheet_sync_bias_policy_and_clear_work_offline(cx: &mut TestAppContex
         snapshot.opponent = Some(opp);
     });
 
-    // Settings (`☰`) holds only app-level controls (`テーマ`, `ゲーム画面のオーバーレイ`, `記録の保存先`, `バージョン`),
+    // Settings (`☰`) holds only app-level controls (`アップデート`, `テーマ`, `ゲーム画面のオーバーレイ`, `記録の保存先`),
     // while spreadsheet import lives in `tab:外部編成`.
     click(vcx, "settings-button");
     assert!(!has(vcx, "sheet-url") && has(vcx, "open-data-dir"));

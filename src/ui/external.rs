@@ -207,7 +207,7 @@ impl Rio {
         } else {
             "今すぐ更新"
         };
-        let sync_primary = sync_blocked.is_none();
+        let sync_primary = sync_blocked.is_none() && !self.update_has_primary();
         let sync_button = widgets::outlined_button(theme, "sheet-sync", sync_label, sync_primary)
             .when_some(sync_blocked, |button, why| {
                 button
@@ -472,7 +472,7 @@ impl Rio {
             Err(_) => "追加",
         };
         let add_blocked = edit_check.err();
-        let save_primary = add_blocked.is_none();
+        let save_primary = add_blocked.is_none() && !self.update_has_primary();
         let add_btn = widgets::outlined_button(theme, "alias-add", save_label, save_primary)
             .when_some(add_blocked, |btn, why| {
                 btn.tab_stop(false)

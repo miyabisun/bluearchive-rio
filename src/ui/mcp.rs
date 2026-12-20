@@ -32,7 +32,7 @@ use crate::{
     source::{Reported, Source},
     store::{Amended, Who},
     tier::Tier,
-    view,
+    view::{self, UpdateState},
     watch::{Choice, Opponent, Status},
 };
 
@@ -375,6 +375,36 @@ fn filter_json(query: &str, filter: &Filter) -> Value {
         "attacks": filter.attacks.iter().copied().map(attack_str).collect::<Vec<_>>(),
         "armors": filter.armors.iter().copied().map(armor_str).collect::<Vec<_>>(),
     })
+}
+
+fn update_state_json(update: &UpdateState) -> Value {
+    match update {
+        UpdateState::Checking => json!({
+            "kind": "checking",
+            "text": view::update_text(update),
+        }),
+        UpdateState::Latest { current } => json!({
+            "kind": "latest",
+            "current": current,
+            "text": view::update_text(update),
+        }),
+        UpdateState::Available { current, latest } => json!({
+            "kind": "available",
+            "current": current,
+            "latest": latest,
+            "text": view::update_text(update),
+        }),
+        UpdateState::Installing { latest } => json!({
+            "kind": "installing",
+            "latest": latest,
+            "text": view::update_text(update),
+        }),
+        UpdateState::Failed { error } => json!({
+            "kind": "failed",
+            "error": error,
+            "text": view::update_text(update),
+        }),
+    }
 }
 
 fn resolve_rest(roster: &[Student], raw: &Value) -> Result<[i64; 3], ValidationError> {
@@ -1071,6 +1101,7 @@ impl Rio {
                 "toast": self.toast.as_ref().map(|s| s.as_ref()),
                 "can_undo_delete": self.undo.is_some(),
                 "menu_open": self.menu.is_some(),
+                "update_state": self.update.as_ref().map(update_state_json),
             },
             "available_actions": available_actions_json(
                 opponent.is_some(),
