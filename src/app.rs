@@ -108,41 +108,6 @@ pub fn places() -> Result<Places, String> {
     })
 }
 
-/// The app's version and the newer one the latest release brings, if any.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UpdateCheck {
-    pub current: String,
-    pub latest: Option<String>,
-}
-
-/// Asks GitHub for the latest release (see `update`); blocks on the network.
-pub fn check_update() -> Result<UpdateCheck, String> {
-    let tag = update::latest()?;
-    Ok(UpdateCheck {
-        current: format!("v{VERSION}"),
-        latest: update::update_of(&tag, VERSION).map(|u| u.version),
-    })
-}
-
-/// Puts the latest release in place of the running exe; blocks on the network. The caller
-/// starts the new exe and ends this one.
-pub fn apply_update() -> Result<(), String> {
-    let tag = update::latest()?;
-    let update = update::update_of(&tag, VERSION).ok_or("最新のバージョンです")?;
-    update::install(&update)
-}
-
-/// Starts the exe now in place (the new version) and ends this one at once, as Aoi does:
-/// asked to quit through its event loop instead, Aoi's old version once kept its window open
-/// beside the new one (2026-11-07). The battles are in SQLite and the settings are written
-/// whole or not at all, so nothing is left half kept.
-pub fn restart() -> ! {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).spawn();
-    }
-    std::process::exit(0);
-}
-
 /// Why a formation the user registered could not be kept or taken away.
 fn not_kept(error: rusqlite::Error) -> String {
     format!("登録した編成を保存できません: {error}")

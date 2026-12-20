@@ -243,22 +243,6 @@ pub fn quiet(theme: &Theme, message: impl Into<SharedString>) -> Div {
         .child(text(message))
 }
 
-/// A quiet notice over the page, found by its id.
-pub fn notice(theme: &Theme, id: &str, message: impl Into<SharedString>) -> Stateful<Div> {
-    let message = message.into();
-    let selector = id.to_owned();
-    div()
-        .id(SharedString::from(id.to_owned()))
-        .debug_selector(move || selector.clone())
-        .role(Role::Status)
-        .aria_label(message.clone())
-        .flex_none()
-        .mb(px(16.))
-        .text_size(FS_SM)
-        .text_color(theme.muted)
-        .child(text(message))
-}
-
 /// A button drawn by its outline: the accent's for the page's main action.
 pub fn outlined_button(theme: &Theme, id: &str, label: &str, primary: bool) -> Stateful<Div> {
     let (border, color) = if primary {
