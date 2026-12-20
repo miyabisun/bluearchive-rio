@@ -388,7 +388,7 @@ impl PlateCache {
     }
 }
 
-/// How the window asks for the latest release and takes it: Forgejo Releases in the app,
+/// How the window asks for the latest release and takes it: GitHub Releases in the app,
 /// a test's own in the tests.
 #[derive(Clone, Copy)]
 pub struct Updates {

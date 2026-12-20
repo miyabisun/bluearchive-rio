@@ -115,7 +115,7 @@ pub struct UpdateCheck {
     pub latest: Option<String>,
 }
 
-/// Checks the configured Forgejo Releases repository for a newer version; blocks on the network.
+/// Checks the configured GitHub Releases repository for a newer version; blocks on the network.
 pub fn check_update() -> Result<UpdateCheck, String> {
     let repo = update::repository();
     let tag = update::latest_in(&repo)?;

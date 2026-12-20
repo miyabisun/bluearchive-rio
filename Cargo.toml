@@ -3,7 +3,7 @@ name = "bluearchive-rio"
 version = "0.2.8"
 edition = "2024"
 license = "MIT"
-repository = "https://git.sis.jp/miyabisun/bluearchive-rio"
+repository = "https://github.com/miyabisun/bluearchive-rio"
 
 [dependencies]
 # GPUI is published as weekly snapshots of Zed (gpui-pre); any snapshot may change its API, so the

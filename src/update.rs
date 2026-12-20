@@ -1,9 +1,10 @@
-//! Updating the app from its Forgejo Releases page: the latest release's exe, checked against
-//! the SHA-256 published beside it, takes the running exe's place, which is kept aside until
-//! the next start.
+//! Updating the app from its GitHub Releases page, as Aoi (bluearchive-aoi) does: the latest
+//! release's exe, checked against the SHA-256 published beside it, takes the running exe's
+//! place, which is kept aside until the next start.
 //!
-//! The latest release is resolved from `/releases/latest` (HTTP 303 redirect to
-//! `/releases/tag/vX.Y.Z`, or HTTP 404 when no release is published yet).
+//! The latest release is resolved from `/releases/latest` (redirect to `/releases/tag/vX.Y.Z`,
+//! or redirect to `/releases` / HTTP 404 when no release is published yet) rather than GitHub's
+//! REST API, avoiding unauthenticated rate limits.
 
 use std::{
     fmt::Write as _,
@@ -13,8 +14,8 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
-/// Default Forgejo repository URL.
-pub const REPOSITORY: &str = "https://git.sis.jp/miyabisun/bluearchive-rio";
+/// Default GitHub repository URL.
+pub const REPOSITORY: &str = "https://github.com/miyabisun/bluearchive-rio";
 /// Optional environment variable that overrides `REPOSITORY` (active in release builds too).
 pub const UPDATE_URL_ENV: &str = "BLUEARCHIVE_RIO_UPDATE_URL";
 /// Release executable asset name and its accompanying SHA-256 suffix.
@@ -116,22 +117,28 @@ fn get(url: &str) -> Result<ureq::Response, String> {
 }
 
 /// Resolves the latest published release tag from `repository`'s `/releases/latest`.
-/// Returns `Ok(None)` when `/releases/latest` responds with HTTP 404 (no release published yet).
+/// Returns `Ok(None)` when no release is published yet (redirect to `/releases` or HTTP 404).
 pub fn latest_in(repository: &str) -> Result<Option<String>, String> {
     let base = normalize_repository(repository).ok_or_else(|| "更新元 URL が空です".to_owned())?;
     let page = format!("{base}/releases/latest");
+    let releases = format!("{base}/releases");
     match ureq::head(&page)
         .set("User-Agent", "bluearchive-rio")
         .call()
     {
-        Ok(response) => tag_of_in(&base, response.get_url())
-            .map(|tag| Some(tag.to_owned()))
-            .ok_or_else(|| {
-                format!(
+        Ok(response) => {
+            let resolved = response.get_url();
+            if let Some(tag) = tag_of_in(&base, resolved) {
+                Ok(Some(tag.to_owned()))
+            } else if resolved.trim_end_matches('/') == releases {
+                Ok(None)
+            } else {
+                Err(format!(
                     "公開されたリリースが見つかりません（{} へ転送）",
-                    response.get_url()
-                )
-            }),
+                    resolved
+                ))
+            }
+        }
         Err(ureq::Error::Status(404, response))
             if response.get_url().trim_end_matches('/') == page =>
         {
@@ -280,6 +287,7 @@ mod tests {
                     let (status, headers, body) = responder(&path);
                     let reason = match status {
                         200 => "OK",
+                        302 => "Found",
                         303 => "See Other",
                         404 => "Not Found",
                         500 => "Internal Server Error",
@@ -320,8 +328,8 @@ mod tests {
     #[test]
     fn normalize_repository_trims_whitespace_and_trailing_slashes() {
         assert_eq!(
-            normalize_repository("https://git.sis.jp/miyabisun/bluearchive-rio/"),
-            Some("https://git.sis.jp/miyabisun/bluearchive-rio".to_owned())
+            normalize_repository("https://github.com/miyabisun/bluearchive-rio/"),
+            Some("https://github.com/miyabisun/bluearchive-rio".to_owned())
         );
         assert_eq!(
             normalize_repository("  https://example.test/org/rio///  "),
@@ -345,20 +353,20 @@ mod tests {
     #[test]
     fn tag_of_requires_exact_repository_prefix_and_rejects_other_repositories() {
         let page = |rest: &str| format!("{REPOSITORY}/releases{rest}");
-        assert_eq!(tag_of(&page("/tag/v0.2.8")), Some("v0.2.8"));
+        assert_eq!(tag_of(&page("/tag/v0.2.9")), Some("v0.2.9"));
         assert_eq!(tag_of(&page("")), None);
         assert_eq!(tag_of(&page("/latest")), None);
         assert_eq!(tag_of(&page("/tag/")), None);
         assert_eq!(tag_of(&page("/tag/nightly")), None);
-        assert_eq!(tag_of(&page("/tag/v0.2.8/extra")), None);
-        assert_eq!(tag_of(&page("/tag/v0.2.8?foo=1")), None);
-        assert_eq!(tag_of(&page("/tag/v+0.2.8")), None);
+        assert_eq!(tag_of(&page("/tag/v0.2.9/extra")), None);
+        assert_eq!(tag_of(&page("/tag/v0.2.9?foo=1")), None);
+        assert_eq!(tag_of(&page("/tag/v+0.2.9")), None);
         assert_eq!(
-            tag_of("https://git.sis.jp/miyabisun/bluearchive-aoi/releases/tag/v9.0.0"),
+            tag_of("https://github.com/miyabisun/bluearchive-aoi/releases/tag/v9.0.0"),
             None
         );
         assert_eq!(
-            tag_of("https://git.sis.jp/miyabisun/bluearchive-rio-evil/releases/tag/v9.0.0"),
+            tag_of("https://github.com/miyabisun/bluearchive-rio-evil/releases/tag/v9.0.0"),
             None
         );
         assert_eq!(
@@ -375,17 +383,17 @@ mod tests {
     }
 
     #[test]
-    fn update_of_builds_forgejo_asset_urls_for_newer_versions_only() {
-        let update = update_of("v0.2.8", "0.2.7").expect("newer release");
-        assert_eq!(update.version, "v0.2.8");
-        let files = format!("{REPOSITORY}/releases/download/v0.2.8");
+    fn update_of_builds_github_asset_urls_for_newer_versions_only() {
+        let update = update_of("v0.2.9", "0.2.8").expect("newer release");
+        assert_eq!(update.version, "v0.2.9");
+        let files = format!("{REPOSITORY}/releases/download/v0.2.9");
         assert_eq!(update.exe, format!("{files}/{ASSET}"));
         assert_eq!(update.sha, format!("{files}/{ASSET}.sha256"));
         assert!(update_of("v0.2.100", "0.2.99").is_some());
-        assert_eq!(update_of("v0.2.7", "0.2.7"), None);
-        assert_eq!(update_of("v0.2.6", "0.2.7"), None);
+        assert_eq!(update_of("v0.2.8", "0.2.8"), None);
+        assert_eq!(update_of("v0.2.7", "0.2.8"), None);
 
-        let custom = update_of_in("https://mirror.example/rio/", "v0.3.0", "0.2.8")
+        let custom = update_of_in("https://mirror.example/rio/", "v0.3.0", "0.2.9")
             .expect("custom repository update");
         assert_eq!(
             custom.exe,
@@ -403,21 +411,57 @@ mod tests {
     }
 
     #[test]
-    fn latest_in_follows_forgejo_303_redirect_with_relative_location() {
+    fn latest_in_follows_github_302_redirect_to_release_tag() {
+        let server = TestServer::start(Arc::new(|path| match path {
+            "/miyabisun/bluearchive-rio/releases/latest" => (
+                302,
+                vec![(
+                    "Location".to_owned(),
+                    "/miyabisun/bluearchive-rio/releases/tag/v0.2.9".to_owned(),
+                )],
+                Vec::new(),
+            ),
+            "/miyabisun/bluearchive-rio/releases/tag/v0.2.9" => (200, vec![], Vec::new()),
+            _ => (404, vec![], Vec::new()),
+        }));
+        let repo = format!("{}/miyabisun/bluearchive-rio/", server.base);
+        assert_eq!(latest_in(&repo), Ok(Some("v0.2.9".to_owned())));
+    }
+
+    #[test]
+    fn latest_in_follows_303_redirect_with_relative_location() {
         let server = TestServer::start(Arc::new(|path| match path {
             "/miyabisun/bluearchive-rio/releases/latest" => (
                 303,
                 vec![(
                     "Location".to_owned(),
-                    "/miyabisun/bluearchive-rio/releases/tag/v0.2.8".to_owned(),
+                    "/miyabisun/bluearchive-rio/releases/tag/v0.2.9".to_owned(),
                 )],
                 Vec::new(),
             ),
-            "/miyabisun/bluearchive-rio/releases/tag/v0.2.8" => (200, vec![], Vec::new()),
+            "/miyabisun/bluearchive-rio/releases/tag/v0.2.9" => (200, vec![], Vec::new()),
             _ => (404, vec![], Vec::new()),
         }));
         let repo = format!("{}/miyabisun/bluearchive-rio/", server.base);
-        assert_eq!(latest_in(&repo), Ok(Some("v0.2.8".to_owned())));
+        assert_eq!(latest_in(&repo), Ok(Some("v0.2.9".to_owned())));
+    }
+
+    #[test]
+    fn latest_in_treats_unpublished_releases_redirect_as_ok_none() {
+        let server = TestServer::start(Arc::new(|path| match path {
+            "/miyabisun/bluearchive-rio/releases/latest" => (
+                302,
+                vec![(
+                    "Location".to_owned(),
+                    "/miyabisun/bluearchive-rio/releases".to_owned(),
+                )],
+                Vec::new(),
+            ),
+            "/miyabisun/bluearchive-rio/releases" => (200, vec![], Vec::new()),
+            _ => (404, vec![], Vec::new()),
+        }));
+        let repo = format!("{}/miyabisun/bluearchive-rio", server.base);
+        assert_eq!(latest_in(&repo), Ok(None));
     }
 
     #[test]
@@ -425,6 +469,27 @@ mod tests {
         let server = TestServer::start(Arc::new(|_path| (404, vec![], b"Not Found".to_vec())));
         let repo = format!("{}/miyabisun/bluearchive-rio", server.base);
         assert_eq!(latest_in(&repo), Ok(None));
+    }
+
+    #[test]
+    fn latest_in_rejects_redirect_to_another_repository_releases_page() {
+        let server = TestServer::start(Arc::new(|path| match path {
+            "/miyabisun/bluearchive-rio/releases/latest" => (
+                302,
+                vec![(
+                    "Location".to_owned(),
+                    "/miyabisun/bluearchive-aoi/releases".to_owned(),
+                )],
+                Vec::new(),
+            ),
+            "/miyabisun/bluearchive-aoi/releases" => (200, vec![], Vec::new()),
+            _ => (404, vec![], Vec::new()),
+        }));
+        let repo = format!("{}/miyabisun/bluearchive-rio", server.base);
+        assert!(
+            latest_in(&repo).is_err(),
+            "redirect to another repo's /releases must be rejected"
+        );
     }
 
     #[test]
