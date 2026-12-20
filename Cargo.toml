@@ -1,6 +1,6 @@
 [package]
 name = "bluearchive-rio"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2024"
 license = "MIT"
 repository = "https://git.sis.jp/miyabisun/bluearchive-rio"
