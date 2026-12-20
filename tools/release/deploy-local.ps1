@@ -46,7 +46,7 @@ function Get-InstalledRioProcesses([string]$targetFull) {
   })
 }
 
-$running = Get-InstalledRioProcesses $installFull
+$running = @(Get-InstalledRioProcesses $installFull)
 $wasRunning = ($running.Count -gt 0)
 
 if ($wasRunning) {
@@ -58,19 +58,19 @@ if ($wasRunning) {
   }
   $deadline = (Get-Date).AddSeconds(5)
   while ((Get-Date) -lt $deadline) {
-    if ((Get-InstalledRioProcesses $installFull).Count -eq 0) { break }
+    if (@(Get-InstalledRioProcesses $installFull).Count -eq 0) { break }
     Start-Sleep -Milliseconds 200
   }
-  $remaining = Get-InstalledRioProcesses $installFull
+  $remaining = @(Get-InstalledRioProcesses $installFull)
   foreach ($procInfo in $remaining) {
     Stop-Process -Id $procInfo.ProcessId -Force -ErrorAction SilentlyContinue
   }
   $deadline = (Get-Date).AddSeconds(5)
   while ((Get-Date) -lt $deadline) {
-    if ((Get-InstalledRioProcesses $installFull).Count -eq 0) { break }
+    if (@(Get-InstalledRioProcesses $installFull).Count -eq 0) { break }
     Start-Sleep -Milliseconds 200
   }
-  if ((Get-InstalledRioProcesses $installFull).Count -gt 0) {
+  if (@(Get-InstalledRioProcesses $installFull).Count -gt 0) {
     throw "Could not stop running bluearchive-rio.exe at $installFull"
   }
 }
