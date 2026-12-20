@@ -177,6 +177,7 @@ pub(crate) fn spot(size: (u32, u32), scale: f32, point: (f32, f32)) -> (f32, f32
 
 /// The point of the measured screen that lies at a point of a screen of `size` drawn at
 /// `scale` with vertical `anchor`: `spot_at` the other way.
+#[cfg(any(windows, test))]
 pub(crate) fn measured_at(
     (width, height): (u32, u32),
     scale: f32,
@@ -194,6 +195,7 @@ pub(crate) fn measured_at(
 
 /// The point of the measured screen that lies at a point of a screen of `size` drawn at
 /// `scale`: `spot` the other way.
+#[cfg(any(windows, test))]
 pub(crate) fn measured(size: (u32, u32), scale: f32, point: (f32, f32)) -> (f32, f32) {
     measured_at(size, scale, point, Anchor::Middle)
 }

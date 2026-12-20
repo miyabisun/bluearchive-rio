@@ -39,6 +39,7 @@ const DROP_CROSS: Rgba<u8> = Rgba([255, 230, 235, 240]);
 /// Frame stroke width, outer glow radius, and text plate spacing on the measured screen.
 const FRAME: f32 = 5.5;
 const GLOW_RADIUS: f32 = 13.0;
+#[cfg(windows)]
 const PLATE_GLOW_RADIUS: f32 = 10.0;
 const PLATE_PAD_X: f32 = 0.44;
 const PLATE_BAR_HALF: f32 = 4.0;
@@ -1922,14 +1923,13 @@ mod cpu {
 
     use super::{
         BACKING, BEFORE, BoxSpec, DONE, DROP, DROP_CROSS, FRAME, GLASS, GLOW_RADIUS, GUESS,
-        ICON_GROUND, MAX_ICON_CACHE, PICK, PLATE_BAR_HALF, PLATE_BAR_INSET, PLATE_GLOW_RADIUS,
-        PLATE_PAD_X, ROWS_TALL, SLANT, SWAP_HEAD_HALF, SWAP_HEAD_LONG, SWAP_OVER,
-        SWAP_SHAFT_RADIUS, VEIL, WHITE_CORE, from_premul_bgra, glow_falloff, role_accent,
-        to_premul_bgra,
+        ICON_GROUND, MAX_ICON_CACHE, PICK, PLATE_BAR_HALF, PLATE_BAR_INSET, PLATE_PAD_X, ROWS_TALL,
+        SLANT, SWAP_HEAD_HALF, SWAP_HEAD_LONG, SWAP_OVER, SWAP_SHAFT_RADIUS, VEIL, WHITE_CORE,
+        from_premul_bgra, glow_falloff, role_accent, to_premul_bgra,
     };
     use crate::{
         guide::{Mark, SEEK_SIDE, Shape, Way, Words},
-        history::{Area, scale, spot},
+        history::{scale, spot},
     };
 
     const WORDS: [&[u8]; 10] = [
@@ -2071,9 +2071,10 @@ mod cpu {
     fn cached_icon(student: i64, side: u32) -> Option<Arc<CachedIcon>> {
         {
             let mut cache = ASSET_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some((t, icon)) = cache.icons.get_mut(&(student, side)) {
-                cache.tick = cache.tick.wrapping_add(1);
-                *t = cache.tick;
+            let AssetCache { tick, icons } = &mut *cache;
+            if let Some((t, icon)) = icons.get_mut(&(student, side)) {
+                *tick = tick.wrapping_add(1);
+                *t = *tick;
                 return Some(Arc::clone(icon));
             }
         }

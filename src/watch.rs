@@ -9,13 +9,15 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8},
     },
     time::{Duration, Instant},
 };
 
 use image::RgbImage;
 
+#[cfg(windows)]
+use crate::store::Who;
 use crate::{
     guide::{self, Mark},
     history::{Plate, Reader},
@@ -24,10 +26,10 @@ use crate::{
     live::LiveState,
     name,
     opponent::Front,
-    ranking::{self, RankingTracker, ShownRow},
+    ranking::ShownRow,
     sheet::SheetBiasPolicy,
     standby::{Sight, Team},
-    store::{Counsel, Kept, RankingSnapshot, Store, Who},
+    store::{Counsel, Kept, RankingSnapshot, Store},
     tier::Tier,
 };
 
@@ -74,6 +76,7 @@ pub struct Opponent {
     pub held: Option<Vec<i64>>,
 }
 
+#[cfg(windows)]
 impl Opponent {
     /// What was counselled, in a line for the trail: the front, whether the game names the
     /// opponent, hides the name or told none, and where the first defense stands (so a
@@ -963,7 +966,7 @@ pub fn inspect_gpu(
 ) -> ReadScreen {
     use crate::{
         history::{self, Anchor, LIKE, TITLE_SIZE, ink, likeness, shape},
-        opponent, standby,
+        opponent, ranking, standby,
     };
 
     // Phase 1: read record, list, opponent/formation, standby, and ranking title ROIs in ONE GPU sync.
@@ -1099,6 +1102,7 @@ fn run(
 ) -> Result<(), String> {
     use std::sync::{
         PoisonError,
+        atomic::Ordering,
         mpsc::{RecvTimeoutError, channel},
     };
 
@@ -1111,6 +1115,7 @@ fn run(
         listing::{Shows, Up},
         live::{CaptureBackend, FrameObservation, RecognitionDiagnostics},
         overlay::Overlay,
+        ranking::RankingTracker,
         trail::Trail,
     };
 

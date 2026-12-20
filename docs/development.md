@@ -39,7 +39,7 @@ cargo test --locked
 
 ## Rust バージョンの追従・自動リリースとローカル差し替え
 
-このリポジトリの Rust バージョンは固定し続けず、GitHub Actions の `windows-latest` ランナーが搭載する最新の安定版へ追従します。バージョン番号の記載箇所は `rust-toolchain.toml` の 1 か所だけです。
+ビルドに使う Rust は `rust-toolchain.toml` で指定し、GitHub Actions の `windows-latest` ランナーが搭載する最新の安定版へ追従します。`Cargo.toml` の `rust-version` は最低対応バージョンで、自動追従の対象外です。
 
 | 目的 | コマンド | 動作 |
 | --- | --- | --- |

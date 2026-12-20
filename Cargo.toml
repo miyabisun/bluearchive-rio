@@ -2,7 +2,9 @@
 name = "bluearchive-rio"
 version = "0.2.9"
 edition = "2024"
+rust-version = "1.100.1"
 license = "MIT"
+description = "Tracks battles and recommends attack teams for Blue Archive's Tactical Challenge on Windows"
 repository = "https://github.com/miyabisun/bluearchive-rio"
 
 [dependencies]
@@ -24,7 +26,7 @@ ureq = "2"
 unicode-segmentation = "1"
 sha2 = "0.10"
 
-[target."cfg(windows)".dependencies]
+[target.'cfg(windows)'.dependencies]
 windows = { version = "0.61.3", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
@@ -42,9 +44,7 @@ raw-window-handle = "0.6"
 windows-capture = "1.5"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Storage_Xps", "Win32_System_Console", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
 
-# Reading tests decode and scan whole screenshots; unoptimized they crawl. No incremental
-# history and no debug info for the dependencies: in Aoi they piled up to 109GB in
-# target/debug (2026-10-14); panics keep their line numbers.
+# Optimize screenshot tests and limit build size while keeping line numbers in panics.
 [profile.dev]
 opt-level = 2
 incremental = false

@@ -83,20 +83,8 @@ mod mem {
 
 #[cfg(not(windows))]
 mod mem {
-    #[derive(Clone, Copy, Debug)]
-    pub struct MemSample {
-        pub ws_bytes: usize,
-        pub private_bytes: usize,
-        pub peak_ws_bytes: usize,
-    }
-
-    pub fn report(label: &str) -> MemSample {
+    pub fn report(label: &str) {
         println!("  {label:<44} (OS memory counters available on Windows)");
-        MemSample {
-            ws_bytes: 0,
-            private_bytes: 0,
-            peak_ws_bytes: 0,
-        }
     }
 }
 
