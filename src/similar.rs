@@ -668,34 +668,6 @@ fn armor_matchup_front(
     (adj, fit)
 }
 
-/// Weighted `(wins, battles)` in quarter-battle units, matching `store::ranked_with`:
-/// own battles = 4, manual reported = 2, sheet stats = 2, sheet biased = 1 under `Weighted` or 0.
-fn weighted_quarters(tried: &Tried, bias: SheetBiasPolicy) -> (u64, u64) {
-    let told = tried
-        .reported
-        .map_or((0, 0), |told| (told.wins, told.battles));
-    let (sheet_wins, sheet_battles) = match &tried.sheet {
-        Some(sheet) => {
-            let (bw, bb) = match bias {
-                SheetBiasPolicy::Weighted => (
-                    u64::from(sheet.biased_wins),
-                    u64::from(sheet.biased_battles),
-                ),
-                SheetBiasPolicy::ReferenceOnly | SheetBiasPolicy::Exclude => (0, 0),
-            };
-            (
-                u64::from(sheet.stats_wins) * 2 + bw,
-                u64::from(sheet.stats_battles) * 2 + bb,
-            )
-        }
-        None => (0, 0),
-    };
-    (
-        u64::from(tried.wins) * 4 + u64::from(told.0) * 2 + sheet_wins,
-        u64::from(tried.battles) * 4 + u64::from(told.1) * 2 + sheet_battles,
-    )
-}
-
 /// Whether `tried` has any eligible winning evidence under `bias`.
 fn has_winning_evidence(tried: &Tried, bias: SheetBiasPolicy) -> bool {
     if tried.wins > 0 || tried.registered {
@@ -710,20 +682,18 @@ fn has_winning_evidence(tried: &Tried, bias: SheetBiasPolicy) -> bool {
     }
 }
 
-/// Confidence-adjusted win-rate score (`0..=100`) consistent with `store::ranked_with`.
+/// Confidence-adjusted win-rate score (`0..=100`) using the shared 95% Wilson lower bound
+/// (`store::wilson_lower_bound`) so inferred rankings match `store::ranked_with`.
 fn win_rate_score(tried: &Tried, bias: SheetBiasPolicy) -> i32 {
-    let (wins, battles) = weighted_quarters(tried, bias);
-    if battles > 0 {
-        // Prior of 0.5 battles (2 quarters: 1 win / 2 quarters = 50%) tempers 1-battle noise
-        // while keeping high-volume high-win-rate attacks ahead.
-        let shrunk = (wins * 100 + 100) / (battles + 2);
-        return shrunk.min(100) as i32;
+    let (wins, battles) = crate::store::weighted_quarters(tried, bias);
+    if let Some(lb) = crate::store::wilson_lower_bound(wins, battles) {
+        return (lb * 100.0).round().clamp(0.0, 100.0) as i32;
     }
     if tried.registered {
-        65
+        30
     } else {
         // Reference-only biased spreadsheet record under `SheetBiasPolicy::ReferenceOnly`.
-        45
+        12
     }
 }
 
@@ -778,14 +748,10 @@ struct BestCandidate {
 }
 
 fn compare_inferred(a: &InferredAttack, b: &InferredAttack, bias: SheetBiasPolicy) -> Ordering {
-    let (aw, ab) = weighted_quarters(&a.tried, bias);
-    let (bw, bb) = weighted_quarters(&b.tried, bias);
     b.score
         .cmp(&a.score)
         .then(b.basis.similarity.cmp(&a.basis.similarity))
-        .then((bw * ab).cmp(&(aw * bb)))
-        .then(bb.cmp(&ab))
-        .then(b.tried.registered.cmp(&a.tried.registered))
+        .then_with(|| crate::store::compare_tried(&a.tried, &b.tried, bias))
         .then(a.tried.attack.cmp(&b.tried.attack))
 }
 
@@ -1198,5 +1164,25 @@ mod tests {
         assert_eq!(inferred[0].basis.signature, "3c / 3 / 6c / 7c");
         assert!(inferred[0].basis.reasons.contains(&"D1 一致".to_owned()));
         assert!(inferred[0].basis.reasons.contains(&"SP 1一致".to_owned()));
+    }
+
+    #[test]
+    fn inferred_ranking_prefers_proven_multi_battle_record_over_single_win() {
+        let index = StudentIndex::snapshot();
+        let target = [13010, 10005, 10006, 10002, 20016, 20027];
+        let similar = [13010, 10005, 10006, 10000, 20016, 20027];
+        // Two identical-type attacks against the same similar defense: 6戦5勝 vs 1戦1勝.
+        let proven = [10005, 10006, 10007, 10008, 20016, 20027];
+        let lucky = [10005, 10006, 10007, 10012, 20016, 20027];
+        let pool = vec![DefensePoolEntry {
+            defense: similar,
+            attacks: vec![tried(lucky, 1, 1), tried(proven, 5, 6)],
+        }];
+        let inferred = infer_for_defense(target, &[], &pool, SheetBiasPolicy::Weighted, &index);
+        assert_eq!(inferred[0].tried.attack, proven);
+        assert!(
+            win_rate_score(&tried(proven, 5, 6), SheetBiasPolicy::Weighted)
+                > win_rate_score(&tried(lucky, 1, 1), SheetBiasPolicy::Weighted)
+        );
     }
 }

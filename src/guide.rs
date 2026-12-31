@@ -404,33 +404,62 @@ pub(crate) const SEEK_SIDE: f32 = 100.0;
 const SEEK_UP: (f32, f32) = (2232.0, 455.0);
 const SEEK_DOWN: (f32, f32) = (2232.0, 918.0);
 
+/// Whether a sequence of ranked cards does not contradict the list's `Rank` order:
+/// no earlier card strictly ranks after a later card.
+fn ranks_monotonic(ranks: &[&Rank]) -> bool {
+    for i in 0..ranks.len() {
+        for j in (i + 1)..ranks.len() {
+            if ranks[i].against(ranks[j]) == Some(Ordering::Greater) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// The way to a student the list does not show, from the cards it shows (in its order),
 /// the students known to stand `first` in it (those placed when the dialog opened, see
 /// `Lead`) and the students' ranks.
 pub fn way(student: i64, cards: &[i64], first: &[i64], rank: &HashMap<i64, Rank>) -> Way {
-    // One of those standing first out of sight is above, and with one of them in sight
-    // the list is at its top.
+    // One of those standing first out of sight is above.
     if first.contains(&student) {
         return Way::Up;
     }
-    if cards.iter().any(|card| first.contains(card)) {
+    // Leading cards must only stand at the prefix of `cards`; any appearing after a
+    // non-leading card means the visible list disagrees with the assumed Lead + Rank order.
+    let leading = cards.iter().take_while(|card| first.contains(card)).count();
+    let tail = &cards[leading..];
+    if tail.iter().any(|card| first.contains(card)) {
+        return Way::Either;
+    }
+    let tail_ranks: Vec<&Rank> = tail.iter().filter_map(|card| rank.get(card)).collect();
+    if !ranks_monotonic(&tail_ranks) {
+        return Way::Either;
+    }
+    // With leading cards at the top and a Rank-consistent tail, any other student stands below.
+    if leading > 0 {
         return Way::Down;
     }
-    let of = |student: Option<&i64>| student.and_then(|student| rank.get(student));
-    let (Some(own), Some(first), Some(last)) =
-        (of(Some(&student)), of(cards.first()), of(cards.last()))
-    else {
+    let Some(own) = rank.get(&student) else {
         return Way::Either;
     };
-    // The cards in sight are a stretch of the order, and the student is not among them:
-    // before its last card, the student stands before all of it; after its first, after
-    // all of it. Told both (the ranks are not the list's), or neither, the way is not known.
-    match (own.against(first), own.against(last)) {
-        (Some(Ordering::Less) | None, Some(Ordering::Less)) | (Some(Ordering::Less), None) => {
-            Way::Up
+    if tail_ranks.is_empty() {
+        return Way::Either;
+    }
+    // Compare against every ranked visible card so a single unranked card at the list's edge
+    // cannot jitter Up/Down into Either.
+    let mut any_before = false;
+    let mut any_after = false;
+    for card in tail_ranks {
+        match own.against(card) {
+            Some(Ordering::Less) => any_before = true,
+            Some(Ordering::Greater) => any_after = true,
+            Some(Ordering::Equal) | None => {}
         }
-        (Some(Ordering::Greater), Some(Ordering::Greater) | None)
-        | (None, Some(Ordering::Greater)) => Way::Down,
+    }
+    match (any_before, any_after) {
+        (true, false) => Way::Up,
+        (false, true) => Way::Down,
         _ => Way::Either,
     }
 }
@@ -1027,6 +1056,9 @@ const CHANGE_HALF: f32 = 231.0;
 /// The dialog is taken to have closed when it was not read for this long, and to have
 /// opened under Rio's eyes when frames without it were read for this long before it.
 const AWAY: Duration = Duration::from_secs(2);
+/// Window after the dialog opens during which newly readable `placed` slots from fade-in
+/// frames are merged into the opening `Lead` if they form a strict superset.
+const OPEN_SETTLE: Duration = Duration::from_millis(500);
 
 /// What is known of the team as it stood when the formation dialog opened: each tab's
 /// list shows its students of that team first, whatever is picked afterwards. A dialog
@@ -1041,6 +1073,10 @@ pub struct Visit {
     /// When the dialog was read last, and since when frames without it were read after.
     seen: Option<Instant>,
     apart: Option<Instant>,
+    /// When the current dialog was seen to open (for fade-in `placed` settling).
+    opened_at: Option<Instant>,
+    /// Set when a confirmed non-formation screen was read, so reopening immediately resets `leads`.
+    closed_confirmed: bool,
 }
 
 impl Visit {
@@ -1049,19 +1085,54 @@ impl Visit {
         self.apart.get_or_insert(now);
     }
 
+    /// A confirmed non-formation screen (such as Standby or Opponent) was read, so any
+    /// prior formation dialog has definitely closed.
+    pub fn closed(&mut self) {
+        self.seen = None;
+        self.apart = None;
+        self.opened_at = None;
+        self.closed_confirmed = true;
+    }
+
     /// What is known of the students the open tab's list shows first, given a reading of
     /// the dialog `now` and the roll its list is ordered by.
     pub fn enter(&mut self, shown: &Formation, roll: &Roll, now: Instant) -> &Lead {
-        if self.seen.is_none_or(|seen| now.duration_since(seen) > AWAY) {
-            let (strikers, specials) = shown.placed.split_at(4);
-            let team = |placed: &[Option<i64>]| {
-                Lead::all(&placed.iter().flatten().copied().collect::<Vec<_>>())
+        let (strikers, specials) = shown.placed.split_at(4);
+        let placed_ids =
+            |placed: &[Option<i64>]| -> Vec<i64> { placed.iter().flatten().copied().collect() };
+        let fresh =
+            self.closed_confirmed || self.seen.is_none_or(|seen| now.duration_since(seen) > AWAY);
+        if fresh {
+            let opened = self.closed_confirmed
+                || self
+                    .apart
+                    .is_some_and(|since| now.duration_since(since) > AWAY);
+            let lead_of = |ids: Vec<i64>| {
+                if ids.is_empty() {
+                    // Never lock an empty Lead on a fade-in frame where team slots are unreadable.
+                    Lead::default()
+                } else {
+                    Lead::all(&ids)
+                }
             };
-            let opened = |since| now.duration_since(since) > AWAY;
-            self.leads = match self.apart.is_some_and(opened) {
-                true => [team(strikers), team(specials)],
+            self.leads = match opened {
+                true => [lead_of(placed_ids(strikers)), lead_of(placed_ids(specials))],
                 false => [Lead::default(), Lead::default()],
             };
+            self.opened_at = opened.then_some(now);
+            self.closed_confirmed = false;
+        } else if let Some(opened_at) = self.opened_at
+            && now.duration_since(opened_at) <= OPEN_SETTLE
+        {
+            for (lead, ids) in self
+                .leads
+                .iter_mut()
+                .zip([placed_ids(strikers), placed_ids(specials)])
+            {
+                if ids.len() > lead.known.len() && lead.known.iter().all(|id| ids.contains(id)) {
+                    *lead = Lead::all(&ids);
+                }
+            }
         }
         (self.seen, self.apart) = (Some(now), None);
         let lead = &mut self.leads[usize::from(shown.tab == Tab::Special)];
@@ -2399,5 +2470,80 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn way_returns_either_when_visible_cards_violate_rank_order() {
+        let ranks: HashMap<i64, Rank> = [
+            (10, rank(90, 5, 40)),
+            (11, rank(90, 5, 34)), // Hoshino-like target
+            (12, rank(90, 5, 31)), // Shun-like target
+            (13, rank(90, 5, 25)),
+            (14, rank(90, 5, 20)),
+        ]
+        .into();
+        // Ascending / reversed sort (bond 20 before bond 25): even though target (34) ranks
+        // before both, the visible stretch contradicts Rank order, so way must be Either.
+        assert_eq!(way(11, &[14, 13], &[], &ranks), Way::Either);
+        assert_eq!(way(12, &[14, 13, 10], &[], &ranks), Way::Either);
+        // Partially unsorted (e.g. favorites or weapon-star sort): 25 before 40 before 20.
+        assert_eq!(way(11, &[13, 10, 14], &[], &ranks), Way::Either);
+        // Leading team member appearing after a non-leading card contradicts Lead + Rank.
+        assert_eq!(way(12, &[10, 14, 11], &[14], &ranks), Way::Either);
+        // Leading prefix followed by an out-of-order tail also contradicts Rank order.
+        assert_eq!(way(12, &[14, 13, 10], &[14], &ranks), Way::Either);
+    }
+
+    #[test]
+    fn way_uses_all_ranked_cards_when_an_edge_card_has_no_rank() {
+        let ranks: HashMap<i64, Rank> = [
+            (11, rank(90, 5, 34)),
+            (13, rank(90, 5, 25)),
+            (14, rank(90, 5, 20)),
+        ]
+        .into();
+        // Unknown student 999 at first or last edge must not drop Up/Down into Either.
+        assert_eq!(way(11, &[999, 13, 14], &[], &ranks), Way::Up);
+        assert_eq!(way(11, &[13, 14, 999], &[], &ranks), Way::Up);
+        assert_eq!(way(14, &[999, 11, 13], &[], &ranks), Way::Down);
+    }
+
+    #[test]
+    fn visit_handles_fade_in_and_immediate_reopen_after_confirmed_close() {
+        let (start, mut visit, roll) = (Instant::now(), Visit::default(), apart());
+        visit.away(start);
+        let t0 = start + Duration::from_secs(3);
+
+        // Frame 0 (fade-in): team slots not readable yet (all None) -> must NOT lock empty Lead.
+        let fade_empty = dialog([None, None, None, None], grid(12..24));
+        assert_eq!(*visit.enter(&fade_empty, &roll, t0), Lead::default());
+
+        // Frame 1 (+40ms): partial fade-in reads 1 striker, then Frame 2 (+80ms) reads all 4.
+        let partial = dialog([Some(1), None, None, None], grid(12..24));
+        assert_eq!(
+            *visit.enter(&partial, &roll, t0 + Duration::from_millis(40)),
+            Lead::all(&[1])
+        );
+        let full = dialog([Some(1), Some(2), Some(3), Some(4)], grid(12..24));
+        assert_eq!(
+            *visit.enter(&full, &roll, t0 + Duration::from_millis(80)),
+            Lead::all(&[1, 2, 3, 4])
+        );
+
+        // User removes striker 3 -> lead stays frozen as the opening team.
+        let removed = dialog([Some(1), Some(2), None, Some(4)], grid(12..24));
+        assert_eq!(
+            *visit.enter(&removed, &roll, t0 + Duration::from_secs(1)),
+            Lead::all(&[1, 2, 3, 4])
+        );
+
+        // Confirmed close (e.g. Standby screen read) followed by reopen only 500ms later (< AWAY)
+        // with a different team -> must immediately capture the new team, not stale [1,2,3,4].
+        visit.closed();
+        let reopened_team = dialog([Some(10), Some(11), Some(12), Some(13)], grid(12..24));
+        assert_eq!(
+            *visit.enter(&reopened_team, &roll, t0 + Duration::from_millis(1500)),
+            Lead::all(&[10, 11, 12, 13])
+        );
     }
 }

@@ -1202,6 +1202,7 @@ fn run(
     // snapshot's students give their schools and names.
     let students = crate::cached_students();
     let mut roll = guide::Roll::default();
+    let mut roll_mtime: Option<std::time::SystemTime> = None;
     // The list of records: how long it is up, and what it told from frame to frame.
     let mut up = Up::default();
     let mut listing = Listing::default();
@@ -1709,8 +1710,10 @@ fn run(
             ReadScreen::Formation(shown) => (None, Some(shown)),
             _ => (None, None),
         };
-        if forming_ref.is_none() {
-            visit.away(now);
+        match &last_read {
+            ReadScreen::Formation(_) => {}
+            ReadScreen::Other => visit.away(now),
+            _ => visit.closed(),
         }
         if dialog.is_some() {
             screen = Some(Screen::Opponent);
@@ -1725,9 +1728,15 @@ fn run(
                     && named_alike(known.name.as_ref(), name.as_ref())
                     && known.counsel.holds(clock())
             };
+            let aoi_mtime = || {
+                aoi::latest()
+                    .and_then(|path| std::fs::metadata(path).ok())
+                    .and_then(|meta| meta.modified().ok())
+            };
             if !counselled.as_ref().is_some_and(same) {
                 let held = aoi::held().ok();
                 roll = guide::roll(held.as_deref().unwrap_or_default(), students);
+                roll_mtime = aoi_mtime();
                 let bias = SheetBiasPolicy::from_u8(sheet_bias.load(Ordering::Relaxed));
                 let counsel = store
                     .counsel_with(&front, Who::of(name.as_ref()), clock(), bias)
@@ -1742,6 +1751,13 @@ fn run(
                 live.set_opponent(Some(&opponent));
                 report(status.clone(), Some(Update::Opponent(opponent.clone())));
                 counselled = Some(opponent);
+            } else if forming_ref.is_some() {
+                let current_mtime = aoi_mtime();
+                if current_mtime != roll_mtime {
+                    let held = aoi::held().ok();
+                    roll = guide::roll(held.as_deref().unwrap_or_default(), students);
+                    roll_mtime = current_mtime;
+                }
             }
             if let Some(opponent) = &counselled {
                 let chosen = chosen.lock().unwrap_or_else(PoisonError::into_inner);

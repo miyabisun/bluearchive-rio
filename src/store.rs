@@ -190,66 +190,98 @@ pub struct Tried {
     pub sheet: Option<SheetRecord>,
 }
 
+/// Weighted `(wins, battles)` in quarter-battle units: own battles (both user attacks and
+/// challenger battles against the user's defense) = 4, manually introduced records = 2,
+/// unbiased spreadsheet battles (`統計 = TRUE`) = 2, and biased spreadsheet battles
+/// (`統計 = FALSE`) = 1 under `SheetBiasPolicy::Weighted` (or 0 otherwise).
+pub(crate) fn weighted_quarters(tried: &Tried, bias: SheetBiasPolicy) -> (u64, u64) {
+    let told = tried
+        .reported
+        .map_or((0, 0), |told| (told.wins, told.battles));
+    let (sheet_wins, sheet_battles) = match &tried.sheet {
+        Some(sheet) => {
+            let (bw, bb) = match bias {
+                SheetBiasPolicy::Weighted => (
+                    u64::from(sheet.biased_wins),
+                    u64::from(sheet.biased_battles),
+                ),
+                SheetBiasPolicy::ReferenceOnly | SheetBiasPolicy::Exclude => (0, 0),
+            };
+            (
+                u64::from(sheet.stats_wins) * 2 + bw,
+                u64::from(sheet.stats_battles) * 2 + bb,
+            )
+        }
+        None => (0, 0),
+    };
+    (
+        u64::from(tried.wins) * 4 + u64::from(told.0) * 2 + sheet_wins,
+        u64::from(tried.battles) * 4 + u64::from(told.1) * 2 + sheet_battles,
+    )
+}
+
+/// 95% confidence Wilson score lower bound (`z = 1.96`) on weighted `(wins, battles)` in
+/// quarter-battle units (`n = battles_quarters / 4.0`). Returns `None` when there are no
+/// rated battles (`battles_quarters == 0`).
+///
+/// Using a confidence lower bound prevents 1-battle lucky wins (`1戦1勝`) from outranking
+/// battle-tested counters that include losses (`6戦5勝`, `5戦4勝`, `7戦5勝`, `3戦2勝`).
+pub(crate) fn wilson_lower_bound(wins_quarters: u64, battles_quarters: u64) -> Option<f64> {
+    if battles_quarters == 0 {
+        return None;
+    }
+    const Z: f64 = 1.96;
+    const Z2: f64 = Z * Z;
+    let n = battles_quarters as f64 / 4.0;
+    let p = (wins_quarters as f64 / battles_quarters as f64).clamp(0.0, 1.0);
+    let denom = 1.0 + Z2 / n;
+    let center = p + Z2 / (2.0 * n);
+    let margin = Z * ((p * (1.0 - p) + Z2 / (4.0 * n)) / n).sqrt();
+    Some(((center - margin) / denom).clamp(0.0, 1.0))
+}
+
+/// Orders two attacks under `bias`: higher 95% Wilson lower bound first, then more weighted
+/// battles (or fewer losses when both have zero wins), then manually registered before
+/// biased-only unrated records.
+pub(crate) fn compare_tried(
+    one: &Tried,
+    other: &Tried,
+    bias: SheetBiasPolicy,
+) -> std::cmp::Ordering {
+    let ((wins, battles), (other_wins, other_battles)) =
+        (weighted_quarters(one, bias), weighted_quarters(other, bias));
+    match (
+        wilson_lower_bound(wins, battles),
+        wilson_lower_bound(other_wins, other_battles),
+    ) {
+        (Some(score), Some(other_score)) => other_score.total_cmp(&score).then_with(|| {
+            if wins == 0 && other_wins == 0 {
+                battles.cmp(&other_battles)
+            } else {
+                other_battles.cmp(&battles)
+            }
+        }),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => other.registered.cmp(&one.registered).then_with(|| {
+            let bw = |t: &Tried| t.sheet.as_ref().map_or(0, |s| s.biased_wins);
+            bw(other).cmp(&bw(one))
+        }),
+    }
+}
+
 /// The attacks, the one likeliest to win first, using the default bias policy.
 pub fn ranked(attacks: Vec<Tried>) -> Vec<Tried> {
     ranked_with(attacks, SheetBiasPolicy::default())
 }
 
-/// The attacks, the one likeliest to win first under `bias`. The share an attack is taken
-/// to win weights the user's own battles at 1, manually introduced records and unbiased
-/// spreadsheet battles (`統計 = TRUE`) at 1/2, and biased spreadsheet battles
-/// (`統計 = FALSE`) at 1/4 under `SheetBiasPolicy::Weighted` (or 0 otherwise).
-/// Of the same share, the one with more weighted battles comes first; then in the order
-/// given (the caller gives the newest first). An attack with no rated battle stands after
-/// those that have one.
+/// The attacks, the one likeliest to win first under `bias`, ranked by the 95% Wilson score
+/// lower bound on weighted `(wins, battles)` (`weighted_quarters`). Of the same score, the
+/// one with more weighted battles comes first; then in the order given (the caller gives the
+/// newest first). An attack with no rated battle stands after those that have one.
 pub fn ranked_with(mut attacks: Vec<Tried>, bias: SheetBiasPolicy) -> Vec<Tried> {
-    /// Wins and battles in quarters: own=4, reported=2, sheet stats=2, sheet biased=1 or 0.
-    fn quarters(tried: &Tried, bias: SheetBiasPolicy) -> (u64, u64) {
-        let told = tried
-            .reported
-            .map_or((0, 0), |told| (told.wins, told.battles));
-        let (sheet_wins, sheet_battles) = match &tried.sheet {
-            Some(sheet) => {
-                let (bw, bb) = match bias {
-                    SheetBiasPolicy::Weighted => (
-                        u64::from(sheet.biased_wins),
-                        u64::from(sheet.biased_battles),
-                    ),
-                    SheetBiasPolicy::ReferenceOnly | SheetBiasPolicy::Exclude => (0, 0),
-                };
-                (
-                    u64::from(sheet.stats_wins) * 2 + bw,
-                    u64::from(sheet.stats_battles) * 2 + bb,
-                )
-            }
-            None => (0, 0),
-        };
-        (
-            u64::from(tried.wins) * 4 + u64::from(told.0) * 2 + sheet_wins,
-            u64::from(tried.battles) * 4 + u64::from(told.1) * 2 + sheet_battles,
-        )
-    }
     // Stable: those nothing tells apart stay as given.
-    attacks.sort_by(|one, other| {
-        let ((wins, battles), (other_wins, other_battles)) =
-            (quarters(one, bias), quarters(other, bias));
-        // The larger share first: wins / battles against the other's, without dividing.
-        // One with no rated battle stands after rated ones; among unrated attacks,
-        // manually registered precedes sheet-only, then more biased wins first.
-        (other_wins * battles)
-            .cmp(&(wins * other_battles))
-            .then(other_battles.cmp(&battles))
-            .then_with(|| {
-                if battles == 0 && other_battles == 0 {
-                    other.registered.cmp(&one.registered).then_with(|| {
-                        let bw = |t: &Tried| t.sheet.as_ref().map_or(0, |s| s.biased_wins);
-                        bw(other).cmp(&bw(one))
-                    })
-                } else {
-                    std::cmp::Ordering::Equal
-                }
-            })
-    });
+    attacks.sort_by(|one, other| compare_tried(one, other, bias));
     attacks
 }
 
@@ -2943,7 +2975,9 @@ mod tests {
 
     use image::{GrayImage, Luma};
 
-    use super::{Amended, Ground, Likely, Moment, Player, Registered, Store, Tried, Who, ranked};
+    use super::{
+        Amended, Ground, Likely, Moment, Player, Registered, Store, Tried, Who, ranked, ranked_with,
+    };
     use crate::{
         history::{Battle, Fighter, Party, Plate},
         list::{Ago, Row, Unit},
@@ -3853,10 +3887,11 @@ mod tests {
 
     #[test]
     fn what_is_told_of_an_attack_counts_half_of_what_the_user_fought() {
-        // Told to win eighteen of twenty, the user lost with it: three times, it still
-        // stands over the user's two of three, (0 + 9) / (3 + 10) > 2 / 3; four times, under
-        // it, 9 / 14 < 2 / 3. Counted whole, what was told would keep it first.
-        let own = tried(1, (2, 3), None, false);
+        // Told to win eighteen of twenty (weighted 9/10), the user lost with it: after three
+        // losses (9/13, Wilson LB ~0.424) it still stands over own 7/10 (LB ~0.397); after
+        // four losses (9/14, LB ~0.388) it drops under 7/10. Counted whole, 18/24 (LB ~0.551)
+        // would keep it first.
+        let own = tried(1, (7, 10), None, false);
         let thrice = tried(2, (0, 3), Some((18, 20)), true);
         assert_eq!(firsts(ranked(vec![own.clone(), thrice])), [2, 1]);
         let four_times = tried(2, (0, 4), Some((18, 20)), true);
@@ -3938,19 +3973,19 @@ mod tests {
             ],
             "the opponent's own first; of the registered, the one more players use"
         );
-        // By the share each is taken to win: the two that won every battle (the one with
-        // more battles first), the one told to win 0.9, the one that lost its battle but is
-        // told to win, (0 + 4.5) / (1 + 5); last the one nothing tells of. None is dropped.
+        // By the 95% Wilson lower bound on weighted records: 18/20 told (0.596), then
+        // 0/1 own + 9/10 told (4.5/6, 0.358), then 2/2 own (0.342), then 1/1 own (0.207);
+        // last the unrated registration. None is dropped.
         let attacks: Vec<_> = (counsel.likely[1].attacks.iter())
             .map(|tried| (tried.attack[0], tried.wins, tried.battles, tried.registered))
             .collect();
         assert_eq!(
             attacks,
             [
-                (10000, 2, 2, true),
-                (15000, 1, 1, false),
                 (8, 0, 0, true),
                 (16000, 0, 1, true),
+                (10000, 2, 2, true),
+                (15000, 1, 1, false),
                 (7, 0, 0, true),
             ]
         );
@@ -3960,11 +3995,11 @@ mod tests {
         assert_eq!(
             reported,
             [
-                None,
-                None,
                 Reported::new(20, 18),
                 Reported::new(10, 9),
-                None
+                None,
+                None,
+                None,
             ]
         );
     }
@@ -6384,5 +6419,235 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn confidence_ranking_puts_proven_multi_battle_attacks_ahead_of_one_win_noise() {
+        use crate::sheet::SheetBiasPolicy;
+        use crate::store::SheetRecord;
+
+        let sheet_tried = |first: i64, sw: u32, sb: u32, bw: u32, bb: u32| Tried {
+            attack: [first, 10001, 10002, 10003, 10004, 10005],
+            wins: 0,
+            battles: 0,
+            registered: false,
+            reported: None,
+            sheet: Some(SheetRecord {
+                stats_battles: sb,
+                stats_wins: sw,
+                biased_battles: bb,
+                biased_wins: bw,
+                video_urls: Vec::new(),
+            }),
+        };
+
+        let attacks = vec![
+            tried(1, (1, 1), None, false), // 1戦1勝
+            tried(2, (5, 6), None, false), // 6戦5勝
+            tried(3, (4, 5), None, false), // 5戦4勝
+            tried(4, (5, 7), None, false), // 7戦5勝
+            tried(5, (2, 3), None, false), // 3戦2勝
+            tried(6, (2, 2), None, false), // 2戦2勝
+            tried(7, (1, 2), None, false), // 2戦1勝
+            sheet_tried(8, 1, 1, 0, 0),    // シート 1戦1勝
+            sheet_tried(9, 0, 0, 1, 1),    // シート参考 1戦1勝 (biased)
+            tried(10, (0, 1), None, true), // 1戦0勝 (registered)
+            tried(11, (0, 0), None, true), // unrated registered
+        ];
+        let order = firsts(ranked_with(attacks, SheetBiasPolicy::Weighted));
+        let pos = |id: i64| order.iter().position(|&x| x == id).unwrap();
+
+        // Proven multi-battle records must all beat 1-win noise (own, sheet, biased).
+        assert!(pos(2) < pos(6), "6戦5勝 should outrank 2戦2勝: {order:?}");
+        assert!(pos(2) < pos(1), "6戦5勝 should outrank 1戦1勝: {order:?}");
+        assert!(pos(3) < pos(1), "5戦4勝 should outrank 1戦1勝: {order:?}");
+        assert!(pos(4) < pos(1), "7戦5勝 should outrank 1戦1勝: {order:?}");
+        assert!(pos(5) < pos(1), "3戦2勝 should outrank 1戦1勝: {order:?}");
+        assert!(
+            pos(5) < pos(8),
+            "3戦2勝 should outrank sheet 1戦1勝: {order:?}"
+        );
+        assert!(
+            pos(5) < pos(9),
+            "3戦2勝 should outrank biased 1戦1勝: {order:?}"
+        );
+        // 1戦1勝 still outranks 2戦1勝 (50%), 1戦0勝 (0%), and unrated.
+        assert!(pos(1) < pos(7), "1戦1勝 should outrank 2戦1勝: {order:?}");
+        assert!(pos(7) < pos(10), "2戦1勝 should outrank 1戦0勝: {order:?}");
+        assert!(
+            pos(10) < pos(11),
+            "rated 1戦0勝 should outrank unrated: {order:?}"
+        );
+    }
+
+    #[test]
+    fn cloned_user_defense_surfaces_challenger_wins_and_losses_in_counsel() {
+        use crate::{
+            sheet::{ParseResult, SheetBattle, SheetBiasPolicy},
+            view,
+        };
+
+        let store = store();
+        let def_second = 20001;
+        let defense = [20000, def_second, 20002, 20003, 20004, 20005];
+        let mut dmg = 1000u32;
+        let mut next_dmg = || {
+            dmg += 100;
+            dmg
+        };
+
+        // 1. Challengers attack the user's own defense (`user_attacked = false`, `defender = me`).
+        //    - Challenger A (11000): 6 battles (5 wins = defense losses, 1 loss = defense win) -> 6戦5勝
+        //    - Challenger B (12000): 3 battles (2 wins, 1 loss) -> 3戦2勝
+        //    - Challenger C (13000): 2 battles (0 wins, 2 losses = user held twice) -> 2戦0勝
+        //    - Anonymous challenger D (14000): 2 battles (1 win, 1 loss) -> 2戦1勝
+        let mut record_defense = |atk_first: i64, atk_won: bool, anon: bool, days: i64| {
+            let mut b = attacked(next_dmg(), def_second);
+            b.attacker.team[0].student = atk_first;
+            b.attacker_won = atk_won;
+            if anon {
+                b.attacker.plate = None;
+            }
+            days_ago(&store, days, &b);
+        };
+        for won in [true, true, true, true, true, false] {
+            record_defense(11000, won, false, 10);
+        }
+        for won in [true, true, false] {
+            record_defense(12000, won, false, 10);
+        }
+        for won in [false, false] {
+            record_defense(13000, won, false, 10);
+        }
+        for won in [true, false] {
+            record_defense(14000, won, true, 10);
+        }
+
+        // 2. Rival (plate 5) clones the user's defense; user attacks rival with 5 distinct 1戦1勝 teams
+        //    plus 1 loss-only team (15999) and 1 loss on a sheet-winning team (16000).
+        for i in 0..5 {
+            let mut b = against(next_dmg(), 5, def_second);
+            b.attacker.team[0].student = 15000 + i;
+            b.attacker_won = true;
+            days_ago(&store, 1, &b);
+        }
+        let mut user_loss = against(next_dmg(), 5, def_second);
+        user_loss.attacker.team[0].student = 15999;
+        user_loss.attacker_won = false;
+        days_ago(&store, 1, &user_loss);
+
+        let mut sheet_loss = against(next_dmg(), 5, def_second);
+        sheet_loss.attacker.team[0].student = 16000;
+        sheet_loss.attacker_won = false;
+        days_ago(&store, 1, &sheet_loss);
+
+        let sheet_atk_with_loss = [16000, 10001, 10002, 10003, 10004, 10005];
+        let sheet_atk_pure = [16001, 10001, 10002, 10003, 10004, 10005];
+        let mk_sheet = |attack, fp: &str| SheetBattle {
+            attack,
+            defense,
+            attacker_won: true,
+            video_url: None,
+            note: None,
+            version: Some(fp.to_owned()),
+            stats: true,
+            fingerprint: fp.to_owned(),
+        };
+        store
+            .import_sheet_battles(
+                "https://example.com/sheet.csv",
+                &ParseResult {
+                    battles: vec![
+                        mk_sheet(sheet_atk_with_loss, "s1"),
+                        mk_sheet(sheet_atk_with_loss, "s2"),
+                        mk_sheet(sheet_atk_with_loss, "s3"),
+                        mk_sheet(sheet_atk_pure, "p1"),
+                        mk_sheet(sheet_atk_pure, "p2"),
+                        mk_sheet(sheet_atk_pure, "p3"),
+                    ],
+                    duplicates: 0,
+                    skipped: 0,
+                    unresolved: Vec::new(),
+                },
+                NOW,
+            )
+            .unwrap();
+
+        // Raw `attacks_with` must count ALL wins AND losses across both user attacks & defense challengers.
+        let raw = store
+            .attacks_with(defense, SheetBiasPolicy::Weighted)
+            .unwrap();
+        let stats_of = |first: i64| {
+            raw.iter()
+                .find(|t| t.attack[0] == first)
+                .map(|t| (t.wins, t.battles))
+        };
+        assert_eq!(stats_of(11000), Some((5, 6)), "challenger A: 6戦5勝");
+        assert_eq!(stats_of(12000), Some((2, 3)), "challenger B: 3戦2勝");
+        assert_eq!(
+            stats_of(13000),
+            Some((0, 2)),
+            "challenger C: 2戦0勝 (defense holds counted)"
+        );
+        assert_eq!(
+            stats_of(14000),
+            Some((1, 2)),
+            "anonymous challenger D: 2戦1勝"
+        );
+        assert_eq!(stats_of(15999), Some((0, 1)), "user loss-only: 1戦0勝");
+        assert_eq!(
+            stats_of(16000),
+            Some((0, 1)),
+            "user loss on sheet team: 1戦0勝"
+        );
+
+        // Counsel for rival using the cloned defense:
+        let counsel = store
+            .counsel_with(
+                &FRONT,
+                Who::Named(&plate(5)),
+                NOW,
+                SheetBiasPolicy::Weighted,
+            )
+            .unwrap();
+        let likely = counsel
+            .likely
+            .iter()
+            .find(|l| l.rest == [def_second, 20002, 20003])
+            .expect("cloned defense is in likely");
+        let offered: Vec<i64> = view::offered(&likely.attacks, None, &[])
+            .into_iter()
+            .map(|(t, _)| t.attack[0])
+            .collect();
+
+        // Top 5 MUST include proven challengers (6戦5勝, 3戦2勝) ahead of 1戦1勝 noise,
+        // and MUST NOT include 0-win attacks (13000, 15999).
+        assert_eq!(
+            offered[0], 11000,
+            "6戦5勝 challenger must rank #1: {offered:?}"
+        );
+        assert!(
+            offered.contains(&12000),
+            "3戦2勝 challenger must appear in top 5 ahead of 1戦1勝: {offered:?}"
+        );
+        assert!(
+            !likely
+                .attacks
+                .iter()
+                .any(|t| t.attack[0] == 13000 || t.attack[0] == 15999),
+            "0-win attacks must not be recommended"
+        );
+        // The team with a user loss (1戦0勝 + シート 3戦3勝) must rank strictly below pure シート 3戦3勝.
+        let pos_all = |first: i64| {
+            likely
+                .attacks
+                .iter()
+                .position(|t| t.attack[0] == first)
+                .unwrap()
+        };
+        assert!(
+            pos_all(16001) < pos_all(16000),
+            "user loss must penalize ranking vs pure sheet 3戦3勝"
+        );
     }
 }
