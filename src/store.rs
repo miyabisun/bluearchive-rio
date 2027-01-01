@@ -241,8 +241,9 @@ pub(crate) fn wilson_lower_bound(wins_quarters: u64, battles_quarters: u64) -> O
 }
 
 /// Orders two attacks under `bias`: higher 95% Wilson lower bound first, then more weighted
-/// battles (or fewer losses when both have zero wins), then manually registered before
-/// biased-only unrated records.
+/// battles (or fewer losses when both have zero wins), then local records (own battles or manual
+/// registrations) ahead of external spreadsheet-only records on exact ties, then manually
+/// registered before biased-only unrated records.
 pub(crate) fn compare_tried(
     one: &Tried,
     other: &Tried,
@@ -250,6 +251,7 @@ pub(crate) fn compare_tried(
 ) -> std::cmp::Ordering {
     let ((wins, battles), (other_wins, other_battles)) =
         (weighted_quarters(one, bias), weighted_quarters(other, bias));
+    let local = |t: &Tried| t.battles > 0 || t.registered;
     match (
         wilson_lower_bound(wins, battles),
         wilson_lower_bound(other_wins, other_battles),
@@ -258,7 +260,9 @@ pub(crate) fn compare_tried(
             if wins == 0 && other_wins == 0 {
                 battles.cmp(&other_battles)
             } else {
-                other_battles.cmp(&battles)
+                other_battles
+                    .cmp(&battles)
+                    .then_with(|| local(other).cmp(&local(one)))
             }
         }),
         (Some(_), None) => std::cmp::Ordering::Less,
@@ -316,12 +320,12 @@ pub enum Ground {
     Again,
     /// The opponent defended so within `OWN`.
     Theirs,
-    /// The user registered the defense by hand, with an attack told to win against it: a
-    /// defense going round.
-    Registered,
     /// Players other than the opponent did within `TREND`: the trend. The user is one of
     /// them, a player as any other.
     Trend,
+    /// The user registered the defense by hand, with an attack told to win against it,
+    /// when no recent battle in `TREND` places it in the active trend.
+    Registered,
     /// Only battles before those times tell it.
     Before,
     /// Only external spreadsheet reference records tell it.
@@ -600,10 +604,10 @@ fn likely(
                 (Ground::Again, (0, None))
             } else if theirs.is_some_and(|at| now - at <= OWN) {
                 (Ground::Theirs, (0, theirs))
-            } else if found.registered {
-                (Ground::Registered, (players, last))
             } else if players > 0 {
                 (Ground::Trend, (players, last))
+            } else if found.registered {
+                (Ground::Registered, (0, last))
             } else if theirs.is_some() || last.is_some() {
                 (Ground::Before, (0, theirs.max(last)))
             } else {
@@ -1744,10 +1748,12 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
-        // The defenses the user registered behind the same front.
+        // The defenses the user registered behind the same front, newest registration first.
         let mut registered = self.0.prepare(
-            "SELECT DISTINCT d2, d3, d4 FROM registered
-             WHERE d1 = ?1 AND dsp1 = ?2 AND dsp2 = ?3 ORDER BY id",
+            "SELECT d2, d3, d4 FROM registered
+             WHERE d1 = ?1 AND dsp1 = ?2 AND dsp2 = ?3
+             GROUP BY d2, d3, d4
+             ORDER BY MAX(id) DESC",
         )?;
         let registered: Vec<[i64; 3]> = registered
             .query_map([front.first, specials[0], specials[1]], |row| {
@@ -3468,10 +3474,7 @@ mod tests {
             .collect();
         assert_eq!(
             told,
-            [
-                (62, Ground::Registered, true),
-                (61, Ground::Registered, false)
-            ]
+            [(62, Ground::Trend, true), (61, Ground::Trend, false)]
         );
     }
 
@@ -3967,11 +3970,11 @@ mod tests {
             grounds,
             [
                 (32, Ground::Theirs, false),
-                (31, Ground::Registered, true),
-                (33, Ground::Registered, true),
+                (31, Ground::Trend, true),
                 (34, Ground::Trend, false),
+                (33, Ground::Registered, true),
             ],
-            "the opponent's own first; of the registered, the one more players use"
+            "the opponent's own first, then active trend (including registered ones with recent battles), then battle-less registrations"
         );
         // By the 95% Wilson lower bound on weighted records: 18/20 told (0.596), then
         // 0/1 own + 9/10 told (4.5/6, 0.358), then 2/2 own (0.342), then 1/1 own (0.207);
@@ -6648,6 +6651,116 @@ mod tests {
         assert!(
             pos_all(16001) < pos_all(16000),
             "user loss must penalize ranking vs pure sheet 3戦3勝"
+        );
+    }
+
+    #[test]
+    fn active_user_defense_and_trend_outrank_stale_manual_registrations() {
+        let store = store();
+        let def = |second: i64| [20000, second, 20002, 20003, 20004, 20005];
+        // Six stale manual registrations with zero real battles behind the same front.
+        for second in 70..76 {
+            store
+                .register(
+                    [10000 + second, 10001, 10002, 10003, 10004, 10005],
+                    def(second),
+                    &bare(),
+                )
+                .unwrap();
+        }
+        // User's active defense (79) attacked 2 days ago, and another player's trend defense (78)
+        // fought 1 day ago: both MUST appear in `likely` ahead of stale battle-less registrations.
+        days_ago(&store, 2, &attacked(100, 79));
+        days_ago(&store, 1, &against(200, 3, 78));
+
+        let counsel = store.counsel(&FRONT, Who::Untold, NOW).unwrap();
+        let summary: Vec<(i64, Ground, bool)> = counsel
+            .likely
+            .iter()
+            .map(|l| (l.rest[0], l.ground, l.mine))
+            .collect();
+        assert_eq!(summary.len(), super::SHOWN);
+        assert_eq!(summary[0], (78, Ground::Trend, false));
+        assert_eq!(summary[1], (79, Ground::Trend, true));
+        // Remaining 3 slots hold the newest manual registrations (`ORDER BY MAX(id) DESC`).
+        assert_eq!(
+            &summary[2..],
+            [
+                (75, Ground::Registered, false),
+                (74, Ground::Registered, false),
+                (73, Ground::Registered, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn own_real_battles_beat_tied_external_sheet_records_despite_newer_import_timestamp() {
+        use crate::sheet::{ParseResult, SheetBattle, SheetBiasPolicy};
+
+        let store = store();
+        let defense = [20000, 81, 20002, 20003, 20004, 20005];
+        let own_3_2 = [11001, 10001, 10002, 10003, 10004, 10005];
+        let sheet_6_4 = [11002, 10001, 10002, 10003, 10004, 10005];
+        let own_1_1 = [11003, 10001, 10002, 10003, 10004, 10005];
+        let sheet_2_2 = [11004, 10001, 10002, 10003, 10004, 10005];
+
+        // Record older own defense battles: 3戦2勝 (wq=8, bq=12) and 1戦1勝 (wq=4, bq=4).
+        let mut dmg = 100u32;
+        for won in [true, true, false] {
+            dmg += 1;
+            let mut b = attacked(dmg, 81);
+            b.attacker.team[0].student = own_3_2[0];
+            b.attacker_won = won;
+            days_ago(&store, 20, &b);
+        }
+        dmg += 1;
+        let mut b = attacked(dmg, 81);
+        b.attacker.team[0].student = own_1_1[0];
+        b.attacker_won = true;
+        days_ago(&store, 20, &b);
+
+        // Import newer spreadsheet rows with identical Wilson + weighted quarters:
+        // シート 6戦4勝 (wq=8, bq=12) and シート 2戦2勝 (wq=4, bq=4).
+        let mk = |attack, won, fp: &str| SheetBattle {
+            attack,
+            defense,
+            attacker_won: won,
+            video_url: None,
+            note: None,
+            version: None,
+            stats: true,
+            fingerprint: fp.to_owned(),
+        };
+        store
+            .import_sheet_battles(
+                "https://example.com/sheet.csv",
+                &ParseResult {
+                    battles: vec![
+                        mk(sheet_6_4, true, "a1"),
+                        mk(sheet_6_4, true, "a2"),
+                        mk(sheet_6_4, true, "a3"),
+                        mk(sheet_6_4, true, "a4"),
+                        mk(sheet_6_4, false, "a5"),
+                        mk(sheet_6_4, false, "a6"),
+                        mk(sheet_2_2, true, "b1"),
+                        mk(sheet_2_2, true, "b2"),
+                    ],
+                    duplicates: 0,
+                    skipped: 0,
+                    unresolved: Vec::new(),
+                },
+                NOW,
+            )
+            .unwrap();
+
+        let ranked = store
+            .attacks_with(defense, SheetBiasPolicy::Weighted)
+            .unwrap();
+        let order: Vec<i64> = ranked.iter().map(|t| t.attack[0]).collect();
+        assert_eq!(
+            order,
+            [own_3_2[0], sheet_6_4[0], own_1_1[0], sheet_2_2[0]],
+            "own real battles must win exact Wilson + weighted-battle ties over external sheet rows"
         );
     }
 }

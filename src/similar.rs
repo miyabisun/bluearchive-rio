@@ -16,7 +16,9 @@ use crate::{Armor, Attack, Role, Student, opponent::Front, sheet::SheetBiasPolic
 pub const MIN_SIMILARITY: u8 = 55;
 
 /// Maximum number of inferred attack candidates kept before UI filtering (`view::offered_inferred`).
-pub const MAX_INFERRED: usize = 15;
+/// Kept well above `SHOWN` so barred or unheld students in top inferred teams do not starve usable
+/// candidates.
+pub const MAX_INFERRED: usize = 50;
 
 /// Special opening-movement behavior codes matching the public spreadsheet's `読んで` convention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

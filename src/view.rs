@@ -237,25 +237,36 @@ fn offer_by<'a, T>(
             .iter()
             .any(|student| out(*student, held, barred).any())
     };
-    let of = |kind: bool| {
-        let mut others = 0;
-        items
-            .iter()
-            .filter(move |item| aside(item) == kind)
-            .filter(move |item| {
-                let registered = tried_of(item).registered;
-                others += usize::from(!registered);
-                registered || others <= SHOWN
-            })
-            .map(move |item| (item, kind))
-    };
-    of(false).chain(of(true)).collect()
+    let mut usable = Vec::new();
+    let mut excluded = Vec::new();
+    let mut usable_unregistered = 0usize;
+    let mut excluded_unregistered = 0usize;
+    for item in items {
+        let registered = tried_of(item).registered;
+        if aside(item) {
+            if registered {
+                excluded.push((item, true));
+            } else if usable_unregistered < SHOWN && excluded_unregistered < SHOWN {
+                excluded_unregistered += 1;
+                excluded.push((item, true));
+            }
+        } else if registered {
+            usable.push((item, false));
+        } else if usable_unregistered < SHOWN {
+            usable_unregistered += 1;
+            usable.push((item, false));
+        }
+    }
+    usable.extend(excluded);
+    usable
 }
 
 /// The attacks as the window offers them, each with whether it is set aside (one of its
 /// students is left out): those the user can take first, then those set aside, each kind in
 /// the order given. Of a kind, those the user registered are all offered, and `SHOWN` of
-/// the others at most: what was registered against the defense is never dropped.
+/// the others at most: what was registered against the defense is never dropped. Non-registered
+/// set-aside attacks are only surfaced when they ranked ahead of the `SHOWN`-th usable attack
+/// so low-ranked excluded entries never clutter a full set of stronger usable candidates.
 pub fn offered<'a>(
     attacks: &'a [Tried],
     held: Option<&[i64]>,
@@ -559,10 +570,19 @@ mod tests {
             [(90, false), (1, false), (80, false), (7, false)],
             "nobody left out: the order given"
         );
-        // Five of each kind at most: an attack set aside never takes a usable one's place.
-        let many: Vec<Tried> = (10..17).chain(90..97).map(tried).collect();
+        // Five usable attacks at most; excluded attacks ranked below the fifth usable attack
+        // are omitted rather than cluttering the list with weak excluded candidates.
+        let weaker_excluded: Vec<Tried> = (10..17).chain(90..97).map(tried).collect();
         let held: Vec<i64> = (1..20).collect();
-        let told = firsts(offered(&many, Some(&held), &[]));
+        assert_eq!(
+            firsts(offered(&weaker_excluded, Some(&held), &[])),
+            [10, 11, 12, 13, 14].map(|first| (first, false)),
+            "excluded attacks ranked below the 5th usable attack are not surfaced"
+        );
+        // Excluded attacks ranked ahead of the fifth usable attack are surfaced below the five
+        // usable attacks (capped at five) and never take a usable attack's place.
+        let stronger_excluded: Vec<Tried> = (90..97).chain(10..17).map(tried).collect();
+        let told = firsts(offered(&stronger_excluded, Some(&held), &[]));
         assert_eq!(
             told,
             [10, 11, 12, 13, 14]
@@ -572,9 +592,9 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         // Those the user registered are all told beside the five, where they rank: none of
-        // them is dropped, and none takes another's place.
-        let mut many: Vec<Tried> = (10..19).chain(90..99).map(tried).collect();
-        for registered in [1, 8, 9, 17] {
+        // them is dropped (even when ranked past the 5th usable), and none takes another's place.
+        let mut many: Vec<Tried> = (90..99).chain(10..19).map(tried).collect();
+        for registered in [0, 8, 10, 17] {
             many[registered].registered = true;
         }
         let told = firsts(offered(&many, Some(&held), &[]));
@@ -586,6 +606,21 @@ mod tests {
                 .chain([90, 91, 92, 93, 94, 95, 98].map(|first| (first, true)))
                 .collect::<Vec<_>>(),
             "11 and 18, 90 and 98 are registered"
+        );
+        // A registered excluded attack ranked below five usable attacks is still kept while
+        // non-registered excluded attacks beside it are omitted.
+        let mut tail_reg: Vec<Tried> = (10..16).chain([90, 91]).map(tried).collect();
+        tail_reg[7].registered = true;
+        assert_eq!(
+            firsts(offered(&tail_reg, Some(&held), &[])),
+            [
+                (10, false),
+                (11, false),
+                (12, false),
+                (13, false),
+                (14, false),
+                (91, true),
+            ]
         );
     }
 
